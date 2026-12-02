@@ -326,6 +326,40 @@ impl State {
         failed
     }
 
+    /// Занять слот под запись `id`, если он свободен.
+    ///
+    /// Возвращает `Some(id)` — слотов нет (и `id` уже поставлен в очередь),
+    /// `None` — слот занят этой записью, можно стартовать передачу.
+    ///
+    /// ⛔ Проверка и занятие в ОДНОЙ блокировке: снаружи между ними успевал
+    /// влезть второй вызов, и лимит пробивался.
+    pub fn claim_slot(&self, id: &str) -> Option<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let busy = inner
+            .downloads
+            .values()
+            .filter(|record| record.status == "running")
+            .count();
+        if busy >= self.max_active() {
+            if let Some(record) = inner.downloads.get(id) {
+                let entry = (
+                    id.to_owned(),
+                    record.user.clone(),
+                    record.remote_path.clone(),
+                    record.size,
+                );
+                if !inner.pending.iter().any(|e| e.0 == id) {
+                    inner.pending.push(entry);
+                }
+            }
+            return Some(id.to_owned());
+        }
+        if let Some(record) = inner.downloads.get_mut(id) {
+            record.status = "running".to_owned();
+        }
+        None
+    }
+
     pub fn bump_completed(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.completed_total += 1;
