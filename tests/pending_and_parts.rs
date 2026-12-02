@@ -1,0 +1,127 @@
+//! Очередь ожидания переживает рестарт; `.part` от обрывов вычищаются.
+
+use slskrd::state::{DownloadRecord, State};
+
+fn record(id: &str, status: &str) -> DownloadRecord {
+    DownloadRecord {
+        id: id.to_owned(),
+        user: "peer".to_owned(),
+        remote_path: format!("music/{id}.flac"),
+        size: 10,
+        status: status.to_owned(),
+        bytes_downloaded: 0,
+        local_path: None,
+        error: None,
+        created_at: 1,
+    }
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "slskrd-pending-{}-{name}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn pending_survives_a_restart() {
+    let dir = temp_dir("restart");
+    let mut state = State::default();
+    state.put_download(record("a", "queued"));
+    state.put_download(record("b", "running"));
+    state.push_pending("a".into(), "peer".into(), "a.flac".into(), 10);
+    state.push_pending("b".into(), "peer".into(), "b.flac".into(), 10);
+
+    let store = slskrd::store::Store::new(&dir);
+    store.save_state(&state);
+
+    // «Рестарт»: новый демон читает тот же каталог.
+    let fresh_store = slskrd::store::Store::new(&dir);
+    let mut fresh = State::default();
+    for saved in fresh_store.load() {
+        fresh.put_download(saved);
+    }
+    let restored = fresh.restore_pending(fresh_store.load_pending());
+
+    assert_eq!(restored, 2, "обе ожидающие загрузки должны вернуться");
+    assert_eq!(fresh.pending_len(), 2);
+    assert_eq!(
+        fresh.download("b").unwrap().status,
+        "queued",
+        "running после падения не может остаться running"
+    );
+}
+
+#[test]
+fn finished_downloads_are_not_restored_into_the_queue() {
+    let dir = temp_dir("finished");
+    let mut state = State::default();
+    state.put_download(record("done", "succeeded"));
+    state.push_pending("done".into(), "peer".into(), "done.flac".into(), 10);
+
+    let store = slskrd::store::Store::new(&dir);
+    store.save_state(&state);
+
+    let mut fresh = State::default();
+    for saved in store.load() {
+        fresh.put_download(saved);
+    }
+    let restored = fresh.restore_pending(store.load_pending());
+
+    assert_eq!(restored, 0, "завершённую загрузку в очередь не возвращаем");
+    assert_eq!(fresh.pending_len(), 0);
+}
+
+#[test]
+fn interrupted_transfers_are_marked_failed() {
+    let mut state = State::default();
+    state.put_download(record("dead", "running"));
+    state.put_download(record("alive", "running"));
+    state.push_pending("alive".into(), "peer".into(), "alive.flac".into(), 10);
+
+    let failed = state.fail_interrupted();
+
+    assert_eq!(failed, 1, "только та, которой нет в очереди");
+    assert_eq!(state.download("dead").unwrap().status, "failed");
+    assert_eq!(state.download("alive").unwrap().status, "running");
+}
+
+#[test]
+fn stale_part_files_are_removed_and_fresh_ones_kept() {
+    let dir = temp_dir("parts");
+    // Свежий .part — его могут ещё докачивать, не трогаем.
+    std::fs::write(dir.join("now.flac.1234.part"), b"x").unwrap();
+    let old = dir.join("old.flac.5678.part");
+    std::fs::write(&old, b"x").unwrap();
+    // Состарить файл: время в прошлом через утилиту touch.
+    let _ = std::process::Command::new("touch")
+        .args(["-d", "3 days ago"])
+        .arg(&old)
+        .status();
+
+    let removed = slskrd::engine::clean_stale_parts(dir.to_str().unwrap(), 86_400);
+
+    assert_eq!(removed, 1);
+    assert!(!old.exists(), "старый .part должен быть удалён");
+    assert!(dir.join("now.flac.1234.part").exists(), "свежий не трогаем");
+}
+
+#[test]
+fn plain_files_are_never_touched() {
+    let dir = temp_dir("plain");
+    let file = dir.join("track.flac");
+    std::fs::write(&file, b"x").unwrap();
+    let _ = std::process::Command::new("touch")
+        .args(["-d", "10 days ago"])
+        .arg(&file)
+        .status();
+
+    let removed = slskrd::engine::clean_stale_parts(dir.to_str().unwrap(), 86_400);
+
+    assert_eq!(removed, 0);
+    assert!(file.exists(), "готовый файл не мусор");
+}
