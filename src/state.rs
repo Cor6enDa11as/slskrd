@@ -242,23 +242,33 @@ impl State {
 
     /// Взять следующую загрузку из очереди, если есть свободный слот.
     ///
-    /// Занятым слотом считается ЛЮБАЯ незавершённая передача — и `queued`,
-    /// и `running`: иначе только что стартовавшие записи не учитывались,
-    /// и очередь выдавала больше загрузок, чем позволяет лимит.
+    /// Слот считается ЗАНЯТЫМ, как только очередь его выдала: запись
+    /// переводится в `running` в той же блокировке. Иначе два вызова подряд
+    /// видят «свободно» и выдают по загрузке каждый — лимит 3 превращается
+    /// в 4–5 одновременных передач.
     pub fn take_pending_for_slot(&self) -> Option<(String, String, String, u64)> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.pending.is_empty() {
             return None;
         }
-        let active = inner
+        // ⚠️ Считать только `running`. `queued` брать нельзя: `start_download`
+        // создаёт запись в `queued` ещё до постановки в очередь, и такая
+        // «заготовка» навсегда съест слот. Двойную выдачу предотвращает метод
+        // ниже: выданная запись сразу становится `running`.
+        let busy = inner
             .downloads
             .values()
             .filter(|record| record.status == "running")
             .count();
-        if active >= self.max_active() {
+        if busy >= self.max_active() {
             return None;
         }
-        Some(inner.pending.remove(0))
+        let entry = inner.pending.remove(0);
+        if let Some(record) = inner.downloads.get_mut(&entry.0) {
+            // Слот занят с этой секунды, даже если передача стартует позже.
+            record.status = "running".to_owned();
+        }
+        Some(entry)
     }
 
     pub fn pending_len(&self) -> usize {

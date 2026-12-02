@@ -44,7 +44,7 @@ pub struct Engine {
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
         let (tx, rx) = mpsc::sync_channel(1024);
-        let state = Arc::new(State::default());
+        let state = State::default();
 
         std::fs::create_dir_all(&config.download_dir)
             .map_err(|error| format!("mkdir {}: {error}", config.download_dir))?;
@@ -60,12 +60,15 @@ impl Engine {
         // История загрузок переживает перезапуск демона.
         let state_dir = std::path::PathBuf::from(&config.state_dir);
         let store = Store::new(&state_dir);
+        // Заполнение и подрезка меняют структуру состояния — делаем это ДО
+        // того, как оно уйдёт в Arc и станет доступно HTTP.
         for record in store.load() {
             state.put_download(record);
         }
         // Старая история могла накопиться до сотен записей — подрезаем на старте.
         state.trim_history(200);
         store.save_state(&state);
+        let state = Arc::new(state);
 
         let mut client = Client::with_settings(settings);
         client
@@ -597,6 +600,9 @@ impl Engine {
 
 /// Стартовать из очереди столько загрузок, сколько позволяет лимит слотов.
 fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Config) {
+    // ⚠️ Слот занимается здесь, в момент выдачи из очереди: `take_pending_for_slot`
+    // переводит запись в `queued` в той же блокировке. Иначе два соседних
+    // вызова видят «всего один running» и выдают по загрузке каждый.
     while let Some((id, user, remote_path, size)) = state.take_pending_for_slot() {
         match start_download(client, state, store, config, &user, &remote_path, size, false) {
             Ok(_) => {}
