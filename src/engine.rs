@@ -7,8 +7,17 @@ use std::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use slskrd::state::{DownloadRecord, SearchHit, State};
-use slskrd::store::Store;
+use crate::state::{DownloadRecord, SearchHit, State};
+use crate::store::Store;
+
+/// Команда вместе с меткой постановки в очередь.
+///
+/// Без метки HTTP ждёт молча и отвечает «движок не ответил» без причины.
+/// С меткой он получает «движок занят N секунд» — и понимает, что делать.
+pub struct Queued {
+    pub command: Command,
+    pub queued_at: std::time::Instant,
+}
 
 /// Команды, которые HTTP-слой передаёт движку. Движок библиотеки блокирующий,
 /// поэтому он живёт в отдельном потоке, а общение идёт каналами.
@@ -33,7 +42,10 @@ pub enum Command {
 }
 
 pub struct Engine {
-    tx: mpsc::SyncSender<Command>,
+    /// Приоритетная очередь: старт загрузки. Долгий поиск здесь не стоит.
+    tx_urgent: mpsc::SyncSender<Queued>,
+    /// Обычная очередь: поиск.
+    tx_normal: mpsc::SyncSender<Queued>,
     pub state: Arc<State>,
     config: Config,
     store: Store,
@@ -43,7 +55,10 @@ pub struct Engine {
 
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
-        let (tx, rx) = mpsc::sync_channel(1024);
+        // ⛔ Одна очередь на всё — долгий поиск задерживает скачивание.
+        // Две: urgent (скачать) и normal (искать).
+        let (tx_urgent, rx_urgent) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let (tx_normal, rx_normal) = mpsc::sync_channel(QUEUE_CAPACITY);
         let state = State::default();
 
         std::fs::create_dir_all(&config.download_dir)
@@ -68,7 +83,6 @@ impl Engine {
         // Старая история могла накопиться до сотен записей — подрезаем на старте.
         state.trim_history(200);
         store.save_state(&state);
-        let state = Arc::new(state);
 
         let mut client = Client::with_settings(settings);
         client
@@ -78,6 +92,7 @@ impl Engine {
         info!("вход выполнен: {}", config.username);
 
         let cancel = client.cancel_handle();
+        let state = Arc::new(state);
         let state_for_worker = state.clone();
         let worker_config = config.clone();
         let store_for_worker = store.clone();
@@ -86,11 +101,21 @@ impl Engine {
         // под HTTP — так демон держится в считанных десятках мегабайт.
         std::thread::Builder::new()
             .name("slskrd-engine".to_owned())
-            .spawn(move || run_engine(client, rx, state_for_worker, store_for_worker, worker_config))
+            .spawn(move || {
+                run_engine(
+                    client,
+                    rx_urgent,
+                    rx_normal,
+                    state_for_worker,
+                    store_for_worker,
+                    worker_config,
+                )
+            })
             .map_err(|error| format!("spawn engine: {error}"))?;
 
         Ok(Self {
-            tx,
+            tx_urgent,
+            tx_normal,
             state,
             config,
             store,
@@ -101,9 +126,7 @@ impl Engine {
 
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(Command::Search { query, reply })
-            .map_err(|_| "движок остановлен".to_owned())?;
+        self.enqueue(&self.tx_normal, Command::Search { query, reply })?;
         rx.await.map_err(|_| "движок не ответил".to_owned())
     }
 
@@ -114,24 +137,52 @@ impl Engine {
         size: u64,
     ) -> Result<String, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(Command::Download {
+        self.enqueue(
+            &self.tx_urgent,
+            Command::Download {
                 user,
                 remote_path,
                 size,
                 reply,
-            })
-            .map_err(|_| "движок остановлен".to_owned())?;
+            },
+        )?;
         rx.await
             .map_err(|_| "движок не ответил".to_owned())
             .and_then(|inner| inner)
     }
 
+    /// Положить команду в канал, не блокируя tokio-воркер.
+    ///
+    /// ⛔ `SyncSender::send` блокирующий: при полном канале он замораживает
+    /// воркер и с ним весь HTTP (так у нас уже «висели» загрузки на нуле).
+    /// `try_send` превращает «канал полон» во внятную ошибку немедленно.
+    fn enqueue(&self, tx: &mpsc::SyncSender<Queued>, command: Command) -> Result<(), String> {
+        tx.try_send(Queued {
+            command,
+            queued_at: std::time::Instant::now(),
+        })
+        .map_err(|error| match error {
+            mpsc::TrySendError::Full(_) => "очередь движка переполнена".to_owned(),
+            mpsc::TrySendError::Disconnected(_) => "движок остановлен".to_owned(),
+        })
+    }
+
     pub async fn shutdown(&self) {
-        let _ = self.tx.send(Command::Shutdown);
+        let _ = self.enqueue(&self.tx_urgent, Command::Shutdown);
         self.cancel.cancel();
     }
 }
+
+/// Сколько команда может прождать в очереди, прежде чем считается протухшей.
+///
+/// Ориентир — самые долгие операции: поиск 15 с, автоподбор до пяти попыток
+/// по 60 с. 300 с покрывает и то, и другое, а настоящий завис виден за пять
+/// минут, а не за десять.
+const COMMAND_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Ёмкость каждого канала. Реальный трафик — единицы команд в минуту;
+/// маленькая ёмкость делает переполнение заметным сразу, а не «потом».
+const QUEUE_CAPACITY: usize = 128;
 
 fn parse_server(value: &str) -> Result<PeerAddress, String> {
     let (host, port) = value
@@ -141,9 +192,46 @@ fn parse_server(value: &str) -> Result<PeerAddress, String> {
     Ok(PeerAddress::new(host.to_owned(), port))
 }
 
+/// Забрать следующую команду: сначала приоритетная очередь, потом обычная.
+///
+/// `None` — команды не пришло за отведённое время (движок простаивает),
+/// `Some(None)` — обе очереди закрыты, пора выходить.
+pub fn next_command(
+    urgent: &mpsc::Receiver<Queued>,
+    normal: &mpsc::Receiver<Queued>,
+    wait: std::time::Duration,
+) -> Option<Option<Queued>> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        // Приоритет проверяем КАЖДЫЙ раз: пока ждали обычную, могла прийти срочная.
+        match urgent.try_recv() {
+            Ok(queued) => return Some(Some(queued)),
+            Err(mpsc::TryRecvError::Disconnected) => return Some(None),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match normal.recv_timeout(left.min(std::time::Duration::from_millis(200))) {
+            Ok(queued) => return Some(Some(queued)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Обычная очередь закрыта — но приоритетная могла остаться живой.
+                return match urgent.try_recv() {
+                    Ok(queued) => Some(Some(queued)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                };
+            }
+        }
+    }
+}
+
 fn run_engine(
     mut client: Client,
-    mut rx: mpsc::Receiver<Command>,
+    rx_urgent: mpsc::Receiver<Queued>,
+    rx_normal: mpsc::Receiver<Queued>,
     state: Arc<State>,
     store: Store,
     config: Config,
@@ -169,9 +257,14 @@ fn run_engine(
 
         // Ждём команду не дольше секунды: освободившийся слот должен
         // подхватываться из очереди даже без новых запросов от API.
-        let command = match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok(command) => command,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        let queued = match next_command(
+            &rx_urgent,
+            &rx_normal,
+            std::time::Duration::from_millis(500),
+        ) {
+            Some(Some(queued)) => queued,
+            Some(None) => break,
+            None => {
                 // Лениво подтягиваем пиров не чаще, чем раз в минуту.
                 if last_scan.elapsed() >= std::time::Duration::from_secs(60) {
                     last_scan = std::time::Instant::now();
@@ -190,9 +283,19 @@ fn run_engine(
                 }
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
-        match command {
+        // Протухшая команда: клиент уже не ждёт «старые» данные, а движок
+        // был занят чем-то долгим. Отвечаем отказом и не исполняем.
+        let waited = queued.queued_at.elapsed();
+        if waited > COMMAND_MAX_WAIT {
+            warn!(
+                "команда прождала {:.0} с в очереди — отказ (движок был занят)",
+                waited.as_secs_f64()
+            );
+            reject_stale(queued.command, waited);
+            continue;
+        }
+        match queued.command {
             Command::Search { query, reply } => {
                 let hits = match search(&mut client, &query, &config) {
                     Ok(hits) => {
@@ -572,15 +675,16 @@ impl Engine {
         let (reply, rx) = std::sync::mpsc::channel();
         // Через канал движка: поиск и старт загрузки должны идти в его потоке,
         // а не в tokio-воркере (иначе ватчер остаётся с мёртвым соединением).
-        self.tx
-            .send(Command::DownloadBest {
+        self.enqueue(
+            &self.tx_urgent,
+            Command::DownloadBest {
                 query,
                 want_lossless,
                 reply,
-            })
-            .map_err(|_| "движок остановлен".to_owned())?;
-        rx.recv_timeout(std::time::Duration::from_secs(180))
-            .map_err(|_| "автоподбор не ответил за 180 секунд".to_owned())?
+            },
+        )?;
+        rx.recv_timeout(COMMAND_MAX_WAIT)
+            .map_err(|_| "автоподбор не ответил: движок занят".to_owned())?
     }
 
     /// Отменить активную загрузку. Пока передача идёт в потоке движка,
@@ -669,4 +773,24 @@ fn newest_matching(dir: &str, name: &str) -> Option<std::path::PathBuf> {
                     .unwrap_or(false)
         })
         .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+/// Ответить отказом тому, кто ждёт результат протухшей команды.
+fn reject_stale(command: Command, waited: std::time::Duration) {
+    let reason = format!("движок занят {:.0} с — команда устарела", waited.as_secs_f64());
+    match command {
+        Command::Search { reply, .. } => {
+            // У поиска ответ — просто список: пустой означает «ничего не нашли».
+            // Отказ виден в журнале; клиент не должен ждать ещё раз.
+            warn!("устаревший поиск отклонён: {reason}");
+            let _ = reply.send(Vec::new());
+        }
+        Command::Download { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::DownloadBest { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::Shutdown => {}
+    }
 }
