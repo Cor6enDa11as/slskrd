@@ -1,0 +1,75 @@
+//! Лимит слотов: проверка и занятие должны быть атомарны.
+
+use slskrd::state::{DownloadRecord, State};
+
+fn record(id: &str, status: &str) -> DownloadRecord {
+    DownloadRecord {
+        id: id.to_owned(),
+        user: "peer".to_owned(),
+        remote_path: format!("music/{id}.flac"),
+        size: 10,
+        status: status.to_owned(),
+        bytes_downloaded: 0,
+        local_path: None,
+        error: None,
+        created_at: 1,
+    }
+}
+
+#[test]
+fn claim_slot_takes_a_free_slot() {
+    let state = State::default();
+    state.set_max_active(2);
+    state.put_download(record("a", "queued"));
+
+    assert_eq!(state.claim_slot("a"), None, "слот свободен");
+    assert_eq!(state.download("a").unwrap().status, "running");
+    assert_eq!(state.active_count(), 1);
+}
+
+#[test]
+fn claim_slot_over_limit_queues_instead_of_starting() {
+    // ⛔ Регресс на живом прогоне: лимит 3, а стартовали 4–6 передач, потому
+    // что лимит проверялся ВЫЗЫВАЮЩИМ отдельно от занятия слота.
+    let state = State::default();
+    state.set_max_active(1);
+    state.put_download(record("a", "queued"));
+    state.put_download(record("b", "queued"));
+
+    assert_eq!(state.claim_slot("a"), None);
+    assert_eq!(
+        state.claim_slot("b"),
+        Some("b".to_owned()),
+        "слотов нет — запись должна уйти в очередь"
+    );
+    assert_eq!(state.download("b").unwrap().status, "queued");
+    assert_eq!(state.pending_len(), 1);
+    assert_eq!(state.active_count(), 1);
+}
+
+#[test]
+fn claim_slot_does_not_queue_twice() {
+    let state = State::default();
+    state.set_max_active(1);
+    state.put_download(record("a", "queued"));
+    state.put_download(record("b", "queued"));
+    state.claim_slot("a");
+
+    state.claim_slot("b");
+    state.claim_slot("b");
+    assert_eq!(state.pending_len(), 1, "дубли в очереди не появляются");
+}
+
+#[test]
+fn a_failed_transfer_frees_its_slot() {
+    let state = State::default();
+    state.set_max_active(1);
+    state.put_download(record("a", "queued"));
+    state.put_download(record("b", "queued"));
+    state.claim_slot("a");
+    state.claim_slot("b");
+
+    state.update_download("a", |r| r.status = "failed".into());
+
+    assert_eq!(state.claim_slot("c"), None, "слот освободился");
+}

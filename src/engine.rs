@@ -354,8 +354,7 @@ fn run_engine(
                 size,
                 reply,
             } => {
-                let busy = state.active_count() >= state.max_active();
-                match start_download(&client, &state, &store, &config, &user, &remote_path, size, busy) {
+                match start_download(&client, &state, &store, &config, &user, &remote_path, size, false) {
                     Ok(id) => {
                         let _ = reply.send(Ok(id));
                     }
@@ -448,11 +447,17 @@ fn start_download(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     };
+    // ⛔ Слот занимается ЗДЕСЬ и атомарно. Раньше проверка лимита стояла
+    // снаружи (`active_count() >= max_active()`), поэтому два вызова подряд
+    // видели «свободно» и стартовали обе — при лимите 3 шло 6 передач.
     state.put_download(record);
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
         store.save_state(state);
         return Ok(id);
+    }
+    if let Some(failed_id) = state.claim_slot(&id) {
+        return Err(format!("свободных слотов нет (ожидает {failed_id})"));
     }
 
     let (_download, mut updates) = client
