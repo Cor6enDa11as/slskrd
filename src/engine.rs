@@ -51,6 +51,8 @@ pub struct Engine {
     store: Store,
     cancel: CancelHandle,
     live: std::sync::Mutex<Vec<(String, CancelHandle)>>,
+    /// Момент старта — для аптайма в `/api/stats`.
+    started_at: std::time::Instant,
 }
 
 impl Engine {
@@ -59,7 +61,7 @@ impl Engine {
         // Две: urgent (скачать) и normal (искать).
         let (tx_urgent, rx_urgent) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (tx_normal, rx_normal) = mpsc::sync_channel(QUEUE_CAPACITY);
-        let state = State::default();
+        let mut state = State::default();
 
         std::fs::create_dir_all(&config.download_dir)
             .map_err(|error| format!("mkdir {}: {error}", config.download_dir))?;
@@ -82,7 +84,22 @@ impl Engine {
         }
         // Старая история могла накопиться до сотен записей — подрезаем на старте.
         state.trim_history(200);
+        // Очередь ожидания переживает рестарт: без этого поставленные, но не
+        // начатые загрузки просто исчезали.
+        let restored = state.restore_pending(store.load_pending());
+        if restored > 0 {
+            info!("очередь восстановлена после рестарта: {restored}");
+        }
+        let interrupted = state.fail_interrupted();
+        if interrupted > 0 {
+            warn!("помечено прерванными ({interrupted}): передача умерла вместе с процессом");
+        }
         store.save_state(&state);
+        // Мусор от прошлых обрывов: .part, которым уже не суждено докачаться.
+        let removed = clean_stale_parts(&config.download_dir, STALE_PART_SECONDS);
+        if removed > 0 {
+            info!("удалено недокачанных .part на старте: {removed}");
+        }
 
         let mut client = Client::with_settings(settings);
         client
@@ -121,6 +138,7 @@ impl Engine {
             store,
             cancel,
             live: std::sync::Mutex::new(Vec::new()),
+            started_at: std::time::Instant::now(),
         })
     }
 
@@ -540,6 +558,7 @@ fn start_download(
                                     record.local_path =
                                         Some(file.to_string_lossy().into_owned());
                                 });
+                                state_for_updates.bump_completed();
                                 info!("[library] готово: {} ({} байт)", file.display(), sz);
                             }
                             None => warn!(
@@ -671,6 +690,35 @@ fn pick_and_start(
 }
 
 impl Engine {
+    /// Служебные числа для `/api/stats`.
+    ///
+    /// Потоки и память читаются из `/proc/self` — без сторонних крейтов.
+    pub fn stats(&self) -> serde_json::Value {
+        let threads = std::fs::read_dir("/proc/self/task")
+            .map(|dir| dir.count())
+            .unwrap_or(0);
+        let rss_kb = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find(|line| line.starts_with("VmRSS:"))
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        serde_json::json!({
+            "uptime_seconds": self.started_at.elapsed().as_secs(),
+            "threads": threads,
+            "rss_bytes": rss_kb.saturating_mul(1024),
+            "active_downloads": self.state.active_count(),
+            "pending": self.state.pending_len(),
+            "total_downloads": self.state.downloads().len(),
+            "completed_total": self.state.completed_total(),
+            "max_active_downloads": self.state.max_active(),
+            "last_error": self.state.last_error(),
+        })
+    }
+
     pub fn public_config(&self) -> crate::config::PublicConfig<'_> {
         self.config.public()
     }
@@ -818,6 +866,41 @@ impl PeerBacklog {
             dropped: self.dropped.take(),
         }
     }
+}
+
+/// Возраст `.part`, после которого файл считается мусором обрыва.
+///
+/// Библиотека не удаляет недокачанное сама: обрыв пира оставлял файл навсегда
+/// и диск копился «битыми flac» на разборе. Сутки — с большим запасом: живая
+/// загрузка столько не качается.
+const STALE_PART_SECONDS: u64 = 24 * 60 * 60;
+
+/// Удалить `.part` старше `max_age_secs`. Возвращает число удалённых.
+pub fn clean_stale_parts(dir: &str, max_age_secs: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_part = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
+        if !is_part {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age.as_secs() > max_age_secs);
+        if old_enough && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Число потоков в сотнях (для лога; на слабой ARM это видно до EAGAIN).

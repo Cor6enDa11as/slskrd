@@ -31,6 +31,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
     Router::new()
         .route("/", get(crate::web::index))
         .route("/api/status", get(status))
+        .route("/api/stats", get(stats))
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
         .route("/api/downloads/cancel", post(cancel_download_body))
@@ -207,4 +208,19 @@ async fn search(
         )
             .into_response(),
     }
+}
+
+/// Служебные числа: потоки, аптайм, память, очередь.
+///
+/// Зачем: всё это раньше читалось только снаружи (`/proc/<pid>/task`,
+/// `systemctl show`, `memory.stat`). Теперь видно одним `curl`.
+async fn stats(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let snapshot = state.engine.stats();
+    Json(json!(snapshot)).into_response()
 }

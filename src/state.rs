@@ -33,6 +33,8 @@ pub struct Inner {
     pub downloads: HashMap<String, DownloadRecord>,
     /// Очередь ожидающих слотов: (id, user, remote_path, size).
     pub pending: Vec<(String, String, String, u64)>,
+    /// Сколько загрузок доехало в этом процессе (для `/api/stats`).
+    pub completed_total: u64,
     /// Только счётчик последнего поиска: сами результаты держать в памяти
     /// незачем — их никто не читает, а поиск отдаёт тысячи записей (утечка до 400 МБ).
     pub last_search_count: usize,
@@ -269,6 +271,69 @@ impl State {
             record.status = "running".to_owned();
         }
         Some(entry)
+    }
+
+    /// Снимок очереди — для сохранения на диск.
+    pub fn pending_snapshot(&self) -> Vec<(String, String, String, u64)> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.pending.clone()
+    }
+
+    /// Восстановить очередь после рестарта.
+    ///
+    /// ⛔ Загрузки, которые в момент падения были `running`, уже мертвы —
+    /// передача жила в убитом процессе. Без этой правки они висели бы
+    /// `running` вечно. Возвращаем их в `queued` и ставим в очередь заново.
+    pub fn restore_pending(&mut self, entries: Vec<(String, String, String, u64)>) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut restored = 0usize;
+        for (id, user, remote_path, size) in entries {
+            if inner.pending.iter().any(|entry| entry.0 == id) {
+                continue;
+            }
+            if let Some(record) = inner.downloads.get_mut(&id) {
+                if matches!(record.status.as_str(), "succeeded" | "failed") {
+                    continue;
+                }
+                record.status = "queued".to_owned();
+            }
+            inner.pending.push((id, user, remote_path, size));
+            restored += 1;
+        }
+        restored
+    }
+
+    /// Пометить `running`/`queued` как проваленные при старте, если их нет
+    /// ни в очереди, ни в живых передачах.
+    ///
+    /// ⛔ Без этого после рестарта история показывает «идёт», хотя передача
+    /// умерла вместе с процессом.
+    pub fn fail_interrupted(&mut self) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let in_queue: std::collections::HashSet<String> = inner
+            .pending
+            .iter()
+            .map(|entry| entry.0.clone())
+            .collect();
+        let mut failed = 0usize;
+        for (id, record) in inner.downloads.iter_mut() {
+            if record.status == "running" && !in_queue.contains(id) {
+                record.status = "failed".to_owned();
+                record.error = Some("прервано остановкой демона".to_owned());
+                failed += 1;
+            }
+        }
+        failed
+    }
+
+    pub fn bump_completed(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.completed_total += 1;
+    }
+
+    pub fn completed_total(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.completed_total
     }
 
     pub fn pending_len(&self) -> usize {

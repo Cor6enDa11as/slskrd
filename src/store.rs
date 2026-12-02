@@ -10,12 +10,14 @@ use crate::state::DownloadRecord;
 #[derive(Clone)]
 pub struct Store {
     path: PathBuf,
+    pending_path: PathBuf,
 }
 
 impl Store {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             path: state_dir.join("downloads.json"),
+            pending_path: state_dir.join("pending.json"),
         }
     }
 
@@ -37,10 +39,32 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// Снимок текущего состояния загрузок.
+    /// Снимок текущего состояния загрузок + очередь ожидания.
+    ///
+    /// ⛔ Очередь (`pending`) жила только в памяти: любой рестарт — и десять
+    /// поставленных загрузок пропадали. Теперь она рядом с историей.
     pub fn save_state(&self, state: &crate::state::State) {
         let records = state.downloads();
         self.save(&records);
+        self.save_pending(&state.pending_snapshot());
+    }
+
+    /// Прочитать сохранённую очередь (пусто, если файла нет или он битый).
+    pub fn load_pending(&self) -> Vec<(String, String, String, u64)> {
+        let Ok(text) = std::fs::read_to_string(&self.pending_path) else {
+            return Vec::new();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    fn save_pending(&self, pending: &[(String, String, String, u64)]) {
+        let Ok(text) = serde_json::to_string(pending) else {
+            return;
+        };
+        let tmp = self.pending_path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.pending_path);
+        }
     }
 
     pub fn save(&self, records: &[DownloadRecord]) {
