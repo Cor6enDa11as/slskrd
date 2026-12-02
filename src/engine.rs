@@ -246,8 +246,8 @@ fn run_engine(
     // Поэтому сами подтягиваем пиров лениво: каждые SEEN_AWAY_EVERY секунд
     // просим адрес у всех, кто пришёл после прошлого раза. Запрос у сервера
     // заново запускает создание актора (а он уже есть — регистр обновит его).
-    let seen_away: std::sync::Mutex<std::collections::VecDeque<String>> =
-        std::sync::Mutex::new(std::collections::VecDeque::new());
+    let seen_away: std::sync::Mutex<PeerBacklog> =
+        std::sync::Mutex::new(PeerBacklog::default());
     let mut last_scan = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     loop {
@@ -268,8 +268,18 @@ fn run_engine(
                 // Лениво подтягиваем пиров не чаще, чем раз в минуту.
                 if last_scan.elapsed() >= std::time::Duration::from_secs(60) {
                     last_scan = std::time::Instant::now();
-                    let mut queue = seen_away.lock().unwrap_or_else(|e| e.into_inner());
-                    for user in queue.drain(..).take(30) {
+                    // ⛔ Без потолка список пополнялся всеми пирами из поиска
+                    // (сотни), а разбирался медленнее — рос неограниченно.
+                    let batch = {
+                        let mut backlog = seen_away.lock().unwrap_or_else(|e| e.into_inner());
+                        backlog.take_batch(RECONNECT_PER_MINUTE)
+                    };
+                    if let Some(dropped) = batch.dropped {
+                        warn!(
+                            "ленивое переподключение: отброшено {dropped} имён (список был полон)"
+                        );
+                    }
+                    for user in batch.peers {
                         if let Err(error) = client.connect_peer(&user) {
                             warn!("ленивое переподключение {user}: {error}");
                         }
@@ -300,13 +310,13 @@ fn run_engine(
                 let hits = match search(&mut client, &query, &config) {
                     Ok(hits) => {
                         {
-                            let mut queue =
+                            let mut backlog =
                                 seen_away.lock().unwrap_or_else(|e| e.into_inner());
                             let mut known: std::collections::HashSet<String> =
-                                queue.iter().cloned().collect();
+                                backlog.queue.iter().cloned().collect();
                             for hit in &hits {
                                 if known.insert(hit.user.clone()) {
-                                    queue.push_back(hit.user.clone());
+                                    backlog.push(hit.user.clone());
                                 }
                             }
                         }
@@ -746,6 +756,66 @@ fn supervise_session(client: &mut Client, state: &Arc<State>) {
         Err(error) => {
             warn!("переподключение не удалось: {error} — выходим");
             std::process::exit(3);
+        }
+    }
+}
+
+/// Сколько пиров переспрашивать за один проход (раз в минуту).
+///
+/// Каждый `connect_peer` заставляет библиотеку заново зарегистрировать актора,
+/// и старый завершается. Толпа сразу — тот самый потолок потоков, от которого
+/// лечились; 60 в минуту убирает не меньше, чем создаёт поиск (25–30).
+pub const RECONNECT_PER_MINUTE: usize = 60;
+
+/// Сколько имён хранить в списке ожидания.
+///
+/// Список пополняется ВСЕМИ пирами из поиска (сотни), а разбирается по 60 в
+/// минуту — без потолка он рос бы неограниченно. Старые имена всё равно
+/// протухли: их акторы уже отпущены или уйдут сами.
+pub const BACKLOG_MAX: usize = 500;
+
+/// Список пиров, которых надо переспросить, чтобы отпустить их потоки.
+///
+/// Отдельная структура, а не `VecDeque`: у неё есть потолок и учёт отброшенных.
+#[derive(Default)]
+pub struct PeerBacklog {
+    pub queue: std::collections::VecDeque<String>,
+    /// Сколько имён выкинули в последнем пополнении (для лога).
+    pub dropped: Option<usize>,
+}
+
+/// Пачка, которую движок переспросит прямо сейчас.
+pub struct ReconnectBatch {
+    pub peers: Vec<String>,
+    pub dropped: Option<usize>,
+}
+
+impl PeerBacklog {
+    /// Добавить пира; при переполнении выкидываются самые старые.
+    pub fn push(&mut self, user: String) {
+        self.queue.push_back(user);
+        while self.queue.len() > BACKLOG_MAX {
+            self.queue.pop_front();
+            self.dropped = Some(self.dropped.unwrap_or(0) + 1);
+        }
+    }
+
+    /// Взять до `limit` имён и очистить учёт отброшенных.
+    ///
+    /// ⚠️ `drain(..).take(limit)` НЕ работает: `drain` осушает вектор целиком,
+    /// и `take` лишь отрезает уже опустевшее — очередь терялась. Поэтому берём
+    /// `pop_front` ровно `limit` раз.
+    pub fn take_batch(&mut self, limit: usize) -> ReconnectBatch {
+        let mut peers = Vec::with_capacity(limit.min(self.queue.len()));
+        for _ in 0..limit {
+            match self.queue.pop_front() {
+                Some(user) => peers.push(user),
+                None => break,
+            }
+        }
+        ReconnectBatch {
+            peers,
+            dropped: self.dropped.take(),
         }
     }
 }
