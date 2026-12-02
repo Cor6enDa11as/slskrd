@@ -1,0 +1,129 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Конфигурация slskrd. Значения подобраны так, чтобы сервис оставался
+/// лёгким: два потока исполнения, небольшие лимиты, никаких фоновых
+/// пересканирований.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_http_bind")]
+    pub http_bind: String,
+    #[serde(default = "default_server_address")]
+    pub server_address: String,
+    #[serde(default = "default_listen_port")]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default = "default_download_dir")]
+    pub download_dir: String,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: String,
+    #[serde(default)]
+    pub share_dirs: Vec<String>,
+    /// Токен API. Пусто — токен не нужен ТОЛЬКО на loopback-адресе:
+    /// демон, выставленный наружу без токена, — открытая дверь для «скачай
+    /// 100 ГБ моим каналом». На non-loopback пустой токен = отказ старта.
+    #[serde(default, skip_serializing)]
+    pub api_token: String,
+    /// Сколько загрузок вести одновременно. Малые значения — чтобы демон не
+    /// занимал память и не выедал канал.
+    #[serde(default = "default_max_active")]
+    pub max_active_downloads: usize,
+    #[serde(default = "default_transfer_timeout")]
+    pub transfer_timeout_seconds: u64,
+    #[serde(default = "default_search_timeout")]
+    pub search_timeout_seconds: u64,
+}
+
+fn default_http_bind() -> String {
+    "127.0.0.1:5030".to_owned()
+}
+fn default_server_address() -> String {
+    "server.slsknet.org:2416".to_owned()
+}
+fn default_listen_port() -> u16 {
+    2234
+}
+fn default_download_dir() -> String {
+    "/var/lib/slskrd/downloads".to_owned()
+}
+fn default_state_dir() -> String {
+    "/var/lib/slskrd".to_owned()
+}
+fn default_max_active() -> usize {
+    3
+}
+fn default_transfer_timeout() -> u64 {
+    300
+}
+fn default_search_timeout() -> u64 {
+    15
+}
+
+impl Config {
+    pub fn load(path: &str) -> Result<Self, String> {
+        let text = std::fs::read_to_string(Path::new(path))
+            .map_err(|error| format!("read {path}: {error}"))?;
+        let mut config: Config =
+            toml::from_str(&text).map_err(|error| format!("parse {path}: {error}"))?;
+        // Пароль можно задавать переменной окружения — так он не попадает в файл.
+        if config.password.is_empty() {
+            if let Ok(password) = std::env::var("SLSKRD_PASSWORD") {
+                config.password = password;
+            }
+        }
+        if config.username.is_empty() {
+            if let Ok(username) = std::env::var("SLSKRD_USERNAME") {
+                config.username = username;
+            }
+        }
+        if config.username.is_empty() || config.password.is_empty() {
+            return Err("нужны username и password (в файле или SLSKRD_USERNAME/SLSKRD_PASSWORD)".to_owned());
+        }
+        // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
+        // трафик, но и запись на диск. На 127.0.0.1 это допустимо (локальный
+        // скрипт), на 0.0.0.0/LAN — нет. Раньше проверка молча пропускала.
+        if config.api_token.trim().is_empty() && !is_loopback_bind(&config.http_bind) {
+            return Err(format!(
+                "http_bind={} снаружи loopback без api_token — задайте токен",
+                config.http_bind
+            ));
+        }
+        Ok(config)
+    }
+}
+
+/// Адрес привязки — только локальный? `127.0.0.1:5030`, `[::1]:5030`,
+/// `localhost:5030` — да; `0.0.0.0`, конкретный IP, пустой хост — нет.
+fn is_loopback_bind(bind: &str) -> bool {
+    let host = match bind.rsplit_once(':') {
+        Some((host, _port)) => host,
+        None => bind,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
+}
+
+/// Публичное представление конфига для `GET /api/config` (без секретов).
+#[derive(Debug, Serialize)]
+pub struct PublicConfig<'a> {
+    pub server_address: &'a str,
+    pub listen_port: u16,
+    pub username: &'a str,
+    pub download_dir: &'a str,
+    pub max_active_downloads: usize,
+}
+
+impl Config {
+    pub fn public(&self) -> PublicConfig<'_> {
+        PublicConfig {
+            server_address: &self.server_address,
+            listen_port: self.listen_port,
+            username: &self.username,
+            download_dir: &self.download_dir,
+            max_active_downloads: self.max_active_downloads,
+        }
+    }
+}

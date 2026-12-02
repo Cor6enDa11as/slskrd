@@ -1,0 +1,28 @@
+# Build
+/target/
+**/*.rs.bk
+
+# Secrets and local data — never commit
+*.toml.local
+.env
+.env.*
+*.pcap
+*.log
+downloads/
+slskrd-dl/
+slskrd.toml
+config.toml
+
+# Backups and editor junk
+*.bak
+*.bak-*
+*.orig
+*.rej
+src.bak-*/
+*.swp
+*~
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/

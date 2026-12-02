@@ -1,0 +1,22 @@
+[Unit]
+Description=slskrd — Soulseek daemon with HTTP API
+Documentation=https://github.com/corben/slskrd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Пароль не хранится в юните: положите его в /etc/slskrd/env
+EnvironmentFile=/etc/slskrd/env
+ExecStart=/usr/local/bin/slskrd /etc/slskrd/slskrd.toml
+Restart=on-failure
+RestartSec=10
+
+# Замер на живом прогоне: ~16 МБ RSS при активной загрузке.
+# Потолок с запасом — если появится утечка, сервис упрётся и это будет видно.
+MemoryMax=96M
+TasksMax=64
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

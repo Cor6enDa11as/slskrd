@@ -1,0 +1,57 @@
+//! Конфиг: валидация токена и границ привязки.
+
+use std::io::Write;
+
+fn load_from(text: &str) -> Result<slskrd::config::Config, String> {
+    let dir = std::env::temp_dir().join(format!("slskrd-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.toml", rand_suffix()));
+    std::fs::File::create(&path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    slskrd::config::Config::load(path.to_str().unwrap())
+}
+
+fn rand_suffix() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    format!("{nanos}")
+}
+
+const BASE: &str = r#"
+username = "tester"
+password = "secret"
+"#;
+
+#[test]
+fn loopback_without_token_is_ok() {
+    let config = load_from(&format!("http_bind = \"127.0.0.1:5030\"\n{BASE}")).unwrap();
+    assert_eq!(config.http_bind, "127.0.0.1:5030");
+    assert!(config.api_token.is_empty());
+}
+
+#[test]
+fn non_loopback_without_token_is_refused() {
+    let error = load_from(&format!("http_bind = \"0.0.0.0:5030\"\n{BASE}")).unwrap_err();
+    assert!(
+        error.contains("api_token"),
+        "ожидали отказ по токену, получили: {error}"
+    );
+}
+
+#[test]
+fn non_loopback_with_token_is_ok() {
+    let config = load_from(&format!("http_bind = \"0.0.0.0:5030\"\napi_token = \"abc\"\n{BASE}"))
+        .unwrap();
+    assert_eq!(config.api_token, "abc");
+}
+
+#[test]
+fn missing_credentials_is_refused() {
+    let error = load_from("http_bind = \"127.0.0.1:5030\"\n").unwrap_err();
+    assert!(error.contains("username"), "получили: {error}");
+}

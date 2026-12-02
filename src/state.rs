@@ -1,0 +1,276 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// Один запрос на скачивание.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub id: String,
+    pub user: String,
+    pub remote_path: String,
+    pub size: u64,
+    /// queued | running | succeeded | failed
+    pub status: String,
+    pub bytes_downloaded: u64,
+    pub local_path: Option<String>,
+    pub error: Option<String>,
+    /// Метка создания (секунды от эпохи): порядок истории и подрезка.
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    pub user: String,
+    pub path: String,
+    pub size: u64,
+    pub free_slot: bool,
+    pub speed: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct Inner {
+    pub downloads: HashMap<String, DownloadRecord>,
+    /// Очередь ожидающих слотов: (id, user, remote_path, size).
+    pub pending: Vec<(String, String, String, u64)>,
+    /// Только счётчик последнего поиска: сами результаты держать в памяти
+    /// незачем — их никто не читает, а поиск отдаёт тысячи записей (утечка до 400 МБ).
+    pub last_search_count: usize,
+    pub last_error: Option<String>,
+}
+
+/// Общее состояние демона. Один мьютекс на всё — состояние маленькое,
+/// а такой доступ не даёт памяти расти незаметно.
+pub struct State {
+    inner: Mutex<Inner>,
+    /// Предел одновременных передач; задаётся при старте из конфига.
+    pub max_active: std::sync::atomic::AtomicUsize,
+}
+
+impl State {
+    pub fn put_download(&self, record: DownloadRecord) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.downloads.insert(record.id.clone(), record);
+    }
+
+    /// Обновить запись и вернуть значение, вычисленное в той же блокировке.
+    /// Без возврата вызывающему пришлось бы перечитывать запись отдельным
+    /// вызовом и рисковать гонкой с watcher'ом.
+    pub fn update_download_with<R, F: FnOnce(&mut DownloadRecord) -> R>(
+        &self,
+        id: &str,
+        f: F,
+    ) -> Option<R> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.downloads.get_mut(id).map(f)
+    }
+
+    pub fn update_download<F: FnOnce(&mut DownloadRecord)>(&self, id: &str, f: F) {
+        let _ = self.update_download_with(id, f);
+    }
+
+    pub fn download(&self, id: &str) -> Option<DownloadRecord> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.downloads.get(id).cloned()
+    }
+
+    /// Обрезать историю: держим не больше `keep` записей, выкидывая самые старые
+    /// ЗАВЕРШЁННЫЕ. Незавершённые (queued/running) не трогаем никогда.
+    pub fn trim_history(&self, keep: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.downloads.len() <= keep {
+            return;
+        }
+        let mut finished: Vec<(String, u64)> = inner
+            .downloads
+            .iter()
+            .filter(|(_, record)| {
+                matches!(record.status.as_str(), "succeeded" | "failed")
+            })
+            .map(|(id, record)| (id.clone(), record.created_at))
+            .collect();
+        finished.sort_by_key(|(_, created_at)| *created_at);
+        let excess = inner.downloads.len().saturating_sub(keep);
+        for (id, _) in finished.into_iter().take(excess) {
+            inner.downloads.remove(&id);
+        }
+    }
+
+    pub fn downloads(&self) -> Vec<DownloadRecord> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut all: Vec<_> = inner.downloads.values().cloned().collect();
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all
+    }
+
+    /// Сколько передач реально идёт. Ожидающие в очереди слот НЕ занимают —
+    /// иначе лимит «съедается» очередью и разгрузка не начинается никогда.
+    pub fn active_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .downloads
+            .values()
+            .filter(|r| r.status == "running")
+            .count()
+    }
+
+    pub fn set_search(&self, hits: Vec<SearchHit>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_search_count = hits.len();
+    }
+
+    /// Сколько файлов нашёл последний поиск. Самих результатов держать в памяти
+    /// незачем: поиск отдаёт тысячи записей, и это раздувало процесс до сотен МБ.
+    pub fn search(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_search_count
+    }
+
+    pub fn set_error(&self, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_error = error;
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.last_error.clone()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DownloadRequest {
+    /// Пир. Если не задан — сервис сам найдёт лучшего по свободному слоту.
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(rename = "remotePath", alias = "remote_path", alias = "path")]
+    pub remote_path: String,
+    #[serde(default)]
+    pub size: u64,
+    /// Предпочитать lossless (FLAC/APE/WV/AIFF) при автоподборе.
+    #[serde(default)]
+    pub want_lossless: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchRequest {
+    #[serde(rename = "query", alias = "searchText", alias = "search_text")]
+    pub query: String,
+}
+
+/// Представление загрузки в формате slskd: клиенты ждут `Id/Username/Filename/State`
+/// с заглавной буквы. Наш родной набор вложен через `flatten`, чтобы старые
+/// потребители API не сломались.
+#[derive(Debug, Serialize)]
+pub struct SlskdDownload<'a> {
+    #[serde(rename = "Id")]
+    pub id: &'a str,
+    #[serde(rename = "Username")]
+    pub username: &'a str,
+    #[serde(rename = "Filename")]
+    pub filename: &'a str,
+    #[serde(rename = "State")]
+    pub state: &'a str,
+    #[serde(rename = "BytesTransferred")]
+    pub bytes_transferred: u64,
+    #[serde(rename = "Size")]
+    pub size: u64,
+    #[serde(rename = "PercentComplete")]
+    pub percent: f64,
+    #[serde(rename = "ErrorMessage")]
+    pub error_message: Option<&'a str>,
+    #[serde(flatten)]
+    pub native: &'a DownloadRecord,
+}
+
+impl<'a> SlskdDownload<'a> {
+    pub fn of(record: &'a DownloadRecord) -> Self {
+        let state = match record.status.as_str() {
+            "queued" => "Queued, Remotely",
+            "running" => "InProgress",
+            "succeeded" => "Completed, Succeeded",
+            "failed" => "Completed, Errored",
+            other => other,
+        };
+        let percent = if record.size > 0 {
+            (record.bytes_downloaded as f64 / record.size as f64) * 100.0
+        } else {
+            0.0
+        };
+        Self {
+            id: &record.id,
+            username: &record.user,
+            filename: &record.remote_path,
+            state,
+            bytes_transferred: record.bytes_downloaded,
+            size: record.size,
+            percent,
+            error_message: record.error.as_deref(),
+            native: record,
+        }
+    }
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            max_active: std::sync::atomic::AtomicUsize::new(3),
+        }
+    }
+}
+
+impl State {
+    pub fn set_max_active(&self, value: usize) {
+        self.max_active
+            .store(value.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn max_active(&self) -> usize {
+        self.max_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Поставить загрузку в очередь ожидания.
+    pub fn push_pending(&self, id: String, user: String, remote_path: String, size: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.pending.push((id, user, remote_path, size));
+    }
+
+    /// Взять следующую загрузку из очереди, если есть свободный слот.
+    ///
+    /// Занятым слотом считается ЛЮБАЯ незавершённая передача — и `queued`,
+    /// и `running`: иначе только что стартовавшие записи не учитывались,
+    /// и очередь выдавала больше загрузок, чем позволяет лимит.
+    pub fn take_pending_for_slot(&self) -> Option<(String, String, String, u64)> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.pending.is_empty() {
+            return None;
+        }
+        let active = inner
+            .downloads
+            .values()
+            .filter(|record| record.status == "running")
+            .count();
+        if active >= self.max_active() {
+            return None;
+        }
+        Some(inner.pending.remove(0))
+    }
+
+    pub fn pending_len(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.pending.len()
+    }
+
+    /// Убрать из очереди конкретную загрузку (отмена до старта).
+    pub fn drop_pending(&self, id: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let before = inner.pending.len();
+        inner.pending.retain(|entry| entry.0 != id);
+        inner.pending.len() != before
+    }
+}
