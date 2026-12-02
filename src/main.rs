@@ -4,10 +4,10 @@
 //! этот проект — надстройка: конфиг, состояние, очередь и HTTP API.
 
 mod api;
-mod engine;
 mod web;
 
 use slskrd::config::{self, Config};
+use slskrd::engine;
 
 use std::sync::Arc;
 
