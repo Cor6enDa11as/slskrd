@@ -320,3 +320,27 @@ fn cancelling_a_queued_download_frees_its_queue_slot() {
     assert!(state.drop_pending("ждёт"));
     assert_eq!(state.pending_len(), 0, "очередь освобождена");
 }
+
+#[test]
+fn taking_a_slot_removes_the_record_from_the_queue() {
+    // ⛔ Регрессия (ревью Kimi): свободная ветка `claim_slot` оставляла запись в
+    // `pending`, и она жила одновременно как running и как элемент очереди —
+    // `take_pending_for_slot` выдавал её повторно и запускал вторую передачу.
+    let state = State::default();
+    state.set_max_active(3);
+    state.put_download(record("запись", "u", "/p", "queued"));
+    state.push_pending("запись".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    assert_eq!(state.pending_len(), 1);
+
+    assert!(state.claim_slot("запись").is_none(), "слот свободен");
+    assert_eq!(state.download("запись").unwrap().status, "running");
+    assert_eq!(
+        state.pending_len(),
+        0,
+        "занятие слота обязано снимать запись с очереди"
+    );
+    assert!(
+        state.take_pending_for_slot().is_none(),
+        "второй раз та же запись не выдаётся"
+    );
+}
