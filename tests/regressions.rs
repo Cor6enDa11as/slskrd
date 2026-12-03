@@ -164,3 +164,25 @@ fn begin_or_reuse_starts_a_new_record_after_completion() {
     let again = state.begin_or_reuse("id2".to_owned(), "pear", "Music\\a.flac", 10);
     assert_eq!(again, "id2", "завершённая не блокирует новую загрузку");
 }
+
+#[test]
+fn terminal_records_are_never_handed_to_the_library() {
+    // ⛔ Регрессия (ревью ChatGPT): `client.cancel_download(...)` стоял внутри
+    // аргумента `finish_if_running`, а аргументы вычисляются ДО вызова — отмена
+    // уходила в библиотеку ещё до проверки статуса, в том числе для передачи,
+    // которая уже завершилась (`Completed` приходит до переименования `.part`).
+    // Контракт теперь такой: сначала атомарно отбираем запись, и только если
+    // отбор удался — трогаем библиотеку.
+    let state = State::default();
+    for status in ["succeeded", "failed", "cancelled"] {
+        state.put_download(record(&format!("запись-{status}"), "u", "/p", status));
+        assert!(
+            !state.finish_if_running(&format!("запись-{status}"), "failed", None),
+            "{status}: библиотеку трогать нельзя"
+        );
+        assert!(
+            !state.cancel_if_active(&format!("запись-{status}"), "отменено".to_owned()),
+            "{status}: отменять нельзя"
+        );
+    }
+}
