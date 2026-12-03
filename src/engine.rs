@@ -1098,15 +1098,21 @@ fn cancel_download(
     store: &Store,
     ask: &DeferredCancel,
 ) -> Result<(), String> {
-    // Если загрузка ждала слота — она не стартовала, библиотеке её не знают.
-    let library_had_it = if ask.was_queued {
-        false
+    // ⛔ Сначала АТОМАРНО отбираем запись, и только потом трогаем библиотеку.
+    // Иначе (как раньше) `cancel_download` уходил в библиотеку ещё до проверки
+    // статуса — в том числе для передачи, которая уже завершилась, а по
+    // контракту `Completed` приходит ДО переименования `.part`.
+    // Ревью Gemini (двойная блокировка) и ChatGPT (порядок вызова).
+    let label = if ask.was_queued {
+        "отменено пользователем (была в очереди)"
     } else {
-        client.cancel_download(&ask.user, &ask.path)
+        "отменено пользователем"
     };
-    // ⛔ Проверка статуса и запись — в ОДНОЙ блокировке (`cancel_if_active`).
-    // Раздельные `download()` + `update_download()` оставляли окно, где ватчер
-    // успевал поставить `succeeded`, и отмена затирала успех. Ревью Gemini.
+    if !state.cancel_if_active(&ask.id, label.to_owned()) {
+        // Уже терминальная — библиотеку не трогаем.
+        return Ok(());
+    }
+    let library_had_it = !ask.was_queued && client.cancel_download(&ask.user, &ask.path);
     let label = if library_had_it {
         "отменено пользователем"
     } else if ask.was_queued {
@@ -1116,7 +1122,9 @@ fn cancel_download(
         // но и притворяться, что отменили, нечестно.
         "отменено пользователем (передача уже не шла)"
     };
-    state.cancel_if_active(&ask.id, label.to_owned());
+    state.update_download(&ask.id, |record| {
+        record.error = Some(label.to_owned());
+    });
     store.save_state(state);
     Ok(())
 }
@@ -1299,20 +1307,31 @@ fn cancel_stuck(
     store: &Store,
     ask: &DeferredCancel,
 ) -> Result<(), String> {
-    // ⛔ Передача могла завершиться между `stalled_running` и этой строкой.
-    // `finish_if_running` проверяет статус и меняет его в ОДНОЙ блокировке:
-    // иначе мы затирали `succeeded` на `failed` — файл скачан, а в истории провал.
-    let stopped = state.finish_if_running(
+    // ⛔ Порядок важен: сначала АТОМАРНО забираем запись из `running`, и только
+    // потом трогаем библиотеку.
+    //
+    // Раньше `client.cancel_download(...)` стоял ВНУТРИ аргумента
+    // `finish_if_running`, а аргументы вычисляются ДО вызова. Значит отмена
+    // уходила в библиотеку ещё до проверки статуса — в том числе для передачи,
+    // которая уже завершилась. По контракту библиотеки `Completed` приходит
+    // ДО финального переименования `.part`, так что отмена могла навредить
+    // финализации готового файла. Найдено ревью ChatGPT.
+    let claimed = state.finish_if_running(
         &ask.id,
         "failed",
-        Some(if client.cancel_download(&ask.user, &ask.path) {
-            "остановлено: нет прогресса".to_owned()
-        } else {
-            "остановлено: нет прогресса (передача в библиотеке уже не шла)".to_owned()
-        }),
+        Some("остановлено: нет прогресса".to_owned()),
     );
-    if stopped {
-        store.save_state(state);
+    if !claimed {
+        // Запись уже терминальная: трогать библиотеку нельзя, это не наша передача.
+        return Ok(());
     }
+    let library_had_it = client.cancel_download(&ask.user, &ask.path);
+    if !library_had_it {
+        state.update_download(&ask.id, |record| {
+            record.error =
+                Some("остановлено: нет прогресса (передача в библиотеке уже не шла)".to_owned());
+        });
+    }
+    store.save_state(state);
     Ok(())
 }
