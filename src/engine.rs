@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::state::{DownloadRecord, SearchHit, State};
+use crate::state::{SearchHit, State};
 use crate::store::Store;
 
 /// Команда вместе с меткой постановки в очередь.
@@ -522,26 +522,67 @@ fn start_download(
     size: u64,
     defer: bool,
 ) -> Result<String, String> {
+    start_download_claimed(client, state, store, config, user, remote_path, size, defer, None)
+}
+
+/// То же, но с явно заданной записью.
+///
+/// `existing = Some(id)` — запись УЖЕ создана и выдана из очереди
+/// (`take_pending_for_slot` перевёл её в `running`). Для такой записи нельзя
+/// звать `begin_or_reuse`: она найдёт её же (running), вставит копию с тем же
+/// id и СБРОСИТ статус в `queued` — прогресс и удержание слота теряются.
+/// Найдено ревью Claude.
+#[allow(clippy::too_many_arguments)]
+fn start_download_claimed(
+    client: &Client,
+    state: &Arc<State>,
+    store: &Store,
+    config: &Config,
+    user: &str,
+    remote_path: &str,
+    size: u64,
+    defer: bool,
+    existing: Option<String>,
+) -> Result<String, String> {
     // ⛔ Повтор того же файла с того же пира — всегда дубль: пир не отдаст его
     // быстрее, а провал запишется дважды. На живом замере было 8 пар повторов
     // по три штуки (агентские повторы fetch). Отдаём id уже идущей загрузки.
     // ⛔ Проверка дубля и вставка — в ОДНОЙ блокировке (`begin_or_reuse`).
     // Раздельные `find_active` + `put_download` оставляли окно: два
     // параллельных запроса оба видели «дубля нет» и создавали по загрузке.
-    let id = state.begin_or_reuse(uuid::Uuid::new_v4().to_string(), user, remote_path, size);
-    // Если вернулся чужой id — этот файл уже качается, второй раз не стартуем.
-    if state.download(&id).map(|r| r.status) != Some("queued".to_owned()) {
-        return Ok(id);
-    }
+    let from_queue = existing.is_some();
+    let id = match existing {
+        // Запись заведена и слот уже взят очередью: ничего не вставляем.
+        Some(id) => id,
+        None => {
+            let id = state.begin_or_reuse(
+                uuid::Uuid::new_v4().to_string(),
+                user,
+                remote_path,
+                size,
+            );
+            // Вернулся чужой id — этот файл уже качается, второй раз не стартуем.
+            if state.download(&id).map(|r| r.status) != Some("queued".to_owned()) {
+                return Ok(id);
+            }
+            id
+        }
+    };
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
         store.save_state(state);
         return Ok(id);
     }
-    if let Some(holder_id) = state.claim_slot(&id) {
-        // ⛔ `holder_id` — ДЕРЖАТЕЛЬ слота, а не эта запись: имя `failed_id`
-        // читалось так, будто «ожидает» саму отклонённую загрузку.
-        return Err(format!("свободных слотов нет (занят {holder_id})"));
+    if !from_queue {
+        if let Some(holder_id) = state.claim_slot(&id) {
+            // ⛔ Слотов нет — но запись УЖЕ в очереди (`claim_slot` её положил).
+            // Раньше это отдавалось как ошибка без сохранения: агент не получал
+            // id, а после рестарта запись и место в очереди пропадали. Это
+            // очередь, а не отказ. Найдено ревью Claude.
+            store.save_state(state);
+            debug!("загрузка {id} поставлена в очередь (держит {holder_id})");
+            return Ok(id);
+        }
     }
 
     // ⛔ Слот уже занят (claim_slot выше), поэтому отказ библиотеки НЕ должен
@@ -920,7 +961,20 @@ fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Confi
     // переводит запись в `queued` в той же блокировке. Иначе два соседних
     // вызова видят «всего один running» и выдают по загрузке каждый.
     while let Some((id, user, remote_path, size)) = state.take_pending_for_slot() {
-        match start_download(client, state, store, config, &user, &remote_path, size, false) {
+        // ⛔ Запись взята из очереди и УЖЕ в `running`: передаём её id явно,
+        // иначе `begin_or_reuse` перезапишет её копией и сбросит статус.
+        // Найдено ревью Claude.
+        match start_download_claimed(
+            client,
+            state,
+            store,
+            config,
+            &user,
+            &remote_path,
+            size,
+            false,
+            Some(id.clone()),
+        ) {
             Ok(_) => {}
             Err(error) => {
                 state.update_download(&id, |record| {
