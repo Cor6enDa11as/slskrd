@@ -6,7 +6,7 @@
 mod api;
 mod web;
 
-use slskrd::config::{self, Config};
+use slskrd::config::Config;
 use slskrd::engine;
 
 use std::sync::Arc;
