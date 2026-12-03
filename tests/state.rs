@@ -137,6 +137,10 @@ fn a_new_pending_entry_is_not_blocked_by_finished_history() {
     state.set_max_active(1);
     state.put_download(record("done", "succeeded", 1));
     state.put_download(record("fail", "failed", 2));
+    // ⛔ Запись для элемента очереди обязательна: `take_pending_for_slot`
+    // отбрасывает элементы без живой `queued`-записи (иначе передача пошла бы
+    // вне лимита слотов и без истории — найдено ревью Claude).
+    state.put_download(record("p1", "queued", 3));
     state.push_pending("p1".into(), "peer".into(), "a.flac".into(), 10);
 
     assert!(state.take_pending_for_slot().is_some());
