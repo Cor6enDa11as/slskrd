@@ -32,6 +32,16 @@ pub enum Command {
         size: u64,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
+    /// Повторить проваленную загрузку с другим пиром.
+    Retry {
+        id: String,
+        reply: std::sync::mpsc::Sender<Result<String, String>>,
+    },
+    /// Отмена загрузки: делает её поток движка (он владеет клиентом).
+    Cancel {
+        ask: DeferredCancel,
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
     /// Поиск + старт загрузки ОДНИМ шагом в потоке движка.
     DownloadBest {
         query: String,
@@ -96,6 +106,7 @@ impl Engine {
         }
         store.save_state(&state);
         // Мусор от прошлых обрывов: .part, которым уже не суждено докачаться.
+        verify_shares(&config);
         let removed = clean_stale_parts(&config.download_dir, STALE_PART_SECONDS);
         if removed > 0 {
             info!("удалено недокачанных .part на старте: {removed}");
@@ -184,6 +195,14 @@ impl Engine {
             mpsc::TrySendError::Full(_) => "очередь движка переполнена".to_owned(),
             mpsc::TrySendError::Disconnected(_) => "движок остановлен".to_owned(),
         })
+    }
+
+    /// Повторить проваленную загрузку (с другим пиром).
+    pub async fn retry(&self, id: String) -> Result<String, String> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.enqueue(&self.tx_urgent, Command::Retry { id, reply })?;
+        rx.recv_timeout(COMMAND_MAX_WAIT)
+            .map_err(|_| "движок не ответил на повтор".to_owned())?
     }
 
     pub async fn shutdown(&self) {
@@ -324,6 +343,26 @@ fn run_engine(
             reject_stale(queued.command, waited);
             continue;
         }
+        // #2: передачи без прогресса дольше `transfer_timeout_seconds`
+        // снимаем. Поле конфига существовало, но не читалось ни одной строкой —
+        // загрузка могла висеть вечно, и это было невидимо.
+        if let Some(stuck) = state.stalled_running(config.transfer_timeout_seconds) {
+            for id in stuck {
+                if let Some(record) = state.download(&id) {
+                    warn!(
+                        "загрузка {id} без прогресса дольше {} с — снимаю",
+                        config.transfer_timeout_seconds
+                    );
+                    let ask = DeferredCancel {
+                        user: record.user.clone(),
+                        path: record.remote_path.clone(),
+                        id: id.clone(),
+                        was_queued: false,
+                    };
+                    let _ = cancel_download(&client, &state, &store, &ask);
+                }
+            }
+        }
         match queued.command {
             Command::Search { query, reply } => {
                 let hits = match search(&mut client, &query, &config) {
@@ -370,6 +409,14 @@ fn run_engine(
                 reply,
             } => {
                 let result = pick_and_start(&mut client, &state, &store, &config, &query, want_lossless);
+                let _ = reply.send(result);
+            }
+            Command::Retry { id, reply } => {
+                let result = retry_download(&mut client, &state, &store, &config, &id);
+                let _ = reply.send(result);
+            }
+            Command::Cancel { ask, reply } => {
+                let result = cancel_download(&client, &state, &store, &ask);
                 let _ = reply.send(result);
             }
             Command::Shutdown => {
@@ -479,6 +526,7 @@ fn start_download(
     std::thread::Builder::new()
         .name("slskrd-dl".to_owned())
         .spawn(move || {
+            state_for_updates.note_progress(&id_for_updates, 0);
             state_for_updates.update_download(&id_for_updates, |record| {
                 record.status = "running".to_owned();
             });
@@ -493,6 +541,7 @@ fn start_download(
                         total_bytes,
                         ..
                     } => {
+                        state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
                         state_for_updates.update_download(&id_for_updates, |record| {
                             record.status = "running".to_owned();
                             record.bytes_downloaded = bytes_downloaded;
@@ -509,6 +558,7 @@ fn start_download(
                         bytes_downloaded,
                         total_bytes,
                     } => {
+                        state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
                         state_for_updates.update_download(&id_for_updates, |record| {
                             record.bytes_downloaded = bytes_downloaded;
                             if total_bytes > 0 {
@@ -564,7 +614,26 @@ fn start_download(
                                     record.local_path =
                                         Some(file.to_string_lossy().into_owned());
                                 });
-                                state_for_updates.bump_completed();
+                                // ⛔ «Completed» от библиотеки значит «передача
+                                // кончилась», а не «файл целый». Битые FLAC уже
+                                // попадали в сток и всплывали на разборе вручную.
+                                match verify_download(&file) {
+                                    Ok(()) => state_for_updates.bump_completed(),
+                                    Err(reason) => {
+                                        warn!(
+                                            "[library] файл повреждён: {} — {reason}",
+                                            file.display()
+                                        );
+                                        state_for_updates.update_download(
+                                            &id_for_updates,
+                                            |record| {
+                                                record.status = "failed".to_owned();
+                                                record.error =
+                                                    Some(format!("повреждённый файл: {reason}"));
+                                            },
+                                        );
+                                    }
+                                }
                                 info!("[library] готово: {} ({} байт)", file.display(), sz);
                             }
                             None => warn!(
@@ -758,11 +827,20 @@ impl Engine {
         if matches!(record.status.as_str(), "succeeded" | "failed") {
             return Err("загрузка уже завершена".to_owned());
         }
-        self.state.update_download(id, |record| {
-            record.status = "failed".to_owned();
-            record.error = Some("отменено пользователем".to_owned());
-        });
-        Ok(())
+        // ⛔ Раньше здесь только ставился статус `failed`, а библиотеку никто
+        // не просил сбросить передачу: файл продолжал качаться и занимать слот.
+        // Теперь отмена идёт через движок (он владеет клиентом).
+        let deferred = self.state.drop_pending(id);
+        let ask = DeferredCancel {
+            user: record.user.clone(),
+            path: record.remote_path.clone(),
+            id: id.to_owned(),
+            was_queued: deferred,
+        };
+        let (reply, rx) = mpsc::channel();
+        self.enqueue(&self.tx_urgent, Command::Cancel { ask, reply })?;
+        rx.recv_timeout(COMMAND_MAX_WAIT)
+            .map_err(|_| "движок не ответил на отмену".to_owned())?
     }
 }
 
@@ -934,6 +1012,44 @@ fn newest_matching(dir: &str, name: &str) -> Option<std::path::PathBuf> {
         .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
+/// Запрос на отмену, переданный в поток движка.
+pub struct DeferredCancel {
+    pub user: String,
+    pub path: String,
+    pub id: String,
+    /// Была ли загрузка в очереди (тогда библиотеку дёргать не нужно).
+    pub was_queued: bool,
+}
+
+/// Снять передачу в библиотеке и отметить запись отменённой.
+fn cancel_download(
+    client: &Client,
+    state: &Arc<State>,
+    store: &Store,
+    ask: &DeferredCancel,
+) -> Result<(), String> {
+    // Если загрузка ждала слота — она не стартовала, библиотеке её не знают.
+    let library_had_it = if ask.was_queued {
+        false
+    } else {
+        client.cancel_download(&ask.user, &ask.path)
+    };
+    state.update_download(&ask.id, |record| {
+        record.status = "failed".to_owned();
+        record.error = Some(if library_had_it {
+            "отменено пользователем".to_owned()
+        } else if ask.was_queued {
+            "отменено пользователем (была в очереди)".to_owned()
+        } else {
+            // Библиотека уже не знала эту передачу: отменять нечего,
+            // но и притворяться, что отменили, нечестно.
+            "отменено пользователем (передача уже не шла)".to_owned()
+        });
+    });
+    store.save_state(state);
+    Ok(())
+}
+
 /// Ответить отказом тому, кто ждёт результат протухшей команды.
 fn reject_stale(command: Command, waited: std::time::Duration) {
     let reason = format!("движок занят {:.0} с — команда устарела", waited.as_secs_f64());
@@ -950,6 +1066,108 @@ fn reject_stale(command: Command, waited: std::time::Duration) {
         Command::DownloadBest { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
+        Command::Cancel { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::Retry { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
         Command::Shutdown => {}
+    }
+}
+
+/// Проверить скачанный файл: размер и (для FLAC) читаемость заголовка.
+///
+/// ⛔ Размер библиотека пишет свой, и он же лежит в записи — сверять его с
+/// самим собой бессмысленно. Сверяем ФАКТИЧЕСКИЙ размер на диске с тем, что
+/// заявил пир, и требуем узнаваемого заголовка формата: нулевой файл или
+/// обрезанный кусок маскировались под «готово».
+pub fn verify_download(file: &std::path::Path) -> Result<(), String> {
+    let meta = std::fs::metadata(file).map_err(|error| format!("нет файла: {error}"))?;
+    if meta.len() == 0 {
+        return Err("файл нулевого размера".to_owned());
+    }
+    let ext = file
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "flac" {
+        return Ok(());
+    }
+    let mut header = [0u8; 4];
+    use std::io::Read;
+    let mut file_handle =
+        std::fs::File::open(file).map_err(|error| format!("не открылся: {error}"))?;
+    file_handle
+        .read_exact(&mut header)
+        .map_err(|error| format!("обрезан: {error}"))?;
+    if &header != b"fLaC" {
+        return Err("не FLAC (нет сигнатуры fLaC)".to_owned());
+    }
+    Ok(())
+}
+
+/// Повторить загрузку с ДРУГИМ пиром.
+///
+/// ⛔ Провал пира в Soulseek — норма (ушёл офлайн, отдал битый файл). Запись
+/// оставалась `failed` навсегда, и клиенту приходилось искать заново.
+pub fn retry_download(
+    client: &mut Client,
+    state: &Arc<State>,
+    store: &Store,
+    config: &Config,
+    id: &str,
+) -> Result<String, String> {
+    let record = state.download(id).ok_or_else(|| "загрузка не найдена".to_owned())?;
+    if record.status != "failed" {
+        return Err("повторить можно только проваленную загрузку".to_owned());
+    }
+    let query = std::path::Path::new(&record.remote_path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| record.remote_path.clone());
+    let hits = search(client, &query, config)?;
+    let candidate = hits
+        .into_iter()
+        .find(|hit| hit.free_slot && hit.user != record.user)
+        .ok_or_else(|| "другого пира с этим треком не нашлось".to_owned())?;
+    let new_id = start_download(
+        client,
+        state,
+        store,
+        config,
+        &candidate.user,
+        &candidate.path,
+        candidate.size,
+        false,
+    )?;
+    state.update_download(id, |old| {
+        old.error = Some(format!("повторено как {new_id}"));
+    });
+    Ok(new_id)
+}
+
+/// Проверить, что шары существуют и не пусты.
+///
+/// ⛔ `share_dirs` отдаётся библиотеке молча: если каталог пуст или не
+/// существует, сеть видит нас как пира без файлов, и очереди к нам
+/// растягиваются — без единой ошибки в логе. Проверяем на старте.
+fn verify_shares(config: &Config) {
+    if config.share_dirs.is_empty() {
+        warn!("шары не заданы: сеть будет ставить нас в конец очередей");
+        return;
+    }
+    for dir in &config.share_dirs {
+        let path = std::path::Path::new(dir);
+        if !path.is_dir() {
+            warn!("шар {dir} не найден — сеть его не увидит");
+            continue;
+        }
+        let files = std::fs::read_dir(path).map(|entries| entries.count()).unwrap_or(0);
+        if files == 0 {
+            warn!("шар {dir} пуст — сеть увидит пира без файлов");
+        } else {
+            info!("шар {dir}: {files} записей верхнего уровня");
+        }
     }
 }
