@@ -77,3 +77,22 @@ fn a_failed_transfer_frees_its_slot() {
 
     assert_eq!(state.claim_slot("c"), None, "слот освободился");
 }
+
+#[test]
+fn slot_holder_is_deterministic() {
+    // ⛔ Регрессия (ревью Qwen): держатель слота выбирался через `.find()` по
+    // `HashMap` — порядок не гарантирован, и один и тот же запрос при тех же
+    // данных называл РАЗНЫЕ id. Берём самого раннего по `created_at`.
+    let state = State::default();
+    state.set_max_active(2);
+    let mut first = record("поздняя", "running");
+    first.created_at = 200;
+    let mut second = record("ранняя", "running");
+    second.created_at = 100;
+    state.put_download(first);
+    state.put_download(second);
+    state.put_download(record("новая", "queued"));
+
+    let holder = state.claim_slot("новая").expect("слотов нет");
+    assert_eq!(holder, "ранняя", "держатель — самая ранняя загрузка");
+}
