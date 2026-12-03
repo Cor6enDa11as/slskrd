@@ -162,6 +162,42 @@ pub struct CancelRequest {
 pub struct SearchRequest {
     #[serde(rename = "query", alias = "searchText", alias = "search_text")]
     pub query: String,
+    /// Сколько результатов вернуть. По умолчанию 50.
+    ///
+    /// ⛔ Полный выхлоп поиска — мегабайты JSON (8 000 файлов). Агенту
+    /// столько не влезет в контекст, а человеку не нужно. Сортировка и
+    /// обрезка на сервере, чтобы клиент не ждал лишнего.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Отсечь дубли одного трека от разных пиров/альбомов.
+    #[serde(default)]
+    pub dedupe: bool,
+    /// Только lossless (FLAC/APE/WV/AIFF).
+    #[serde(default)]
+    pub lossless_only: bool,
+    /// Только пиры со свободным слотом (иначе ждать в очереди).
+    #[serde(default)]
+    pub free_slot_only: bool,
+}
+
+/// «Найди и скачай» одной командой — основной путь для агентов.
+#[derive(Debug, Deserialize)]
+pub struct FetchRequest {
+    #[serde(rename = "query", alias = "searchText", alias = "search_text")]
+    pub query: String,
+    /// Предпочитать lossless (по умолчанию да: агенты обычно хотят качество).
+    #[serde(default = "default_true")]
+    pub lossless: bool,
+    /// Сколько секунд ждать завершения, прежде чем вернуть id для опроса.
+    #[serde(default = "default_fetch_wait")]
+    pub wait_seconds: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_fetch_wait() -> u64 {
+    60
 }
 
 /// Представление загрузки в формате slskd: клиенты ждут `Id/Username/Filename/State`
