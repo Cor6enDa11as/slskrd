@@ -37,6 +37,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/downloads/cancel", post(cancel_download_body))
         .route("/api/downloads/:id", get(get_download))
         .route("/api/downloads/:id", delete(cancel_download))
+        .route("/api/downloads/:id/retry", post(retry_download))
         .route("/api/searches", post(search))
         .route("/api/fetch", post(fetch))
         .with_state(state)
@@ -395,4 +396,26 @@ async fn stats(
     }
     let snapshot = state.engine.stats();
     Json(json!(snapshot)).into_response()
+}
+
+/// Повторить проваленную загрузку с другим пиром.
+///
+/// ⛔ В Soulseek провал пира — обычное дело. Без этой ручки запись оставалась
+/// `failed` навсегда и клиенту приходилось искать трек заново.
+async fn retry_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.retry(id.clone()).await {
+        Ok(new_id) => Json(json!({"retried": id, "downloadId": new_id})).into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": error, "code": "retry_failed"})),
+        )
+            .into_response(),
+    }
 }

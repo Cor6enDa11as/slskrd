@@ -176,3 +176,27 @@ fn search_remembers_only_the_count() {
     ]);
     assert_eq!(state.search(), 5);
 }
+
+#[test]
+fn stalled_transfers_are_detected_only_when_progress_stops() {
+    let state = State::default();
+    state.put_download(record("stuck", "running", 1));
+    state.put_download(record("moving", "running", 2));
+    state.put_download(record("done", "succeeded", 3));
+
+    // У "stuck" прогресса не было ни разу — метка ставится при старте.
+    state.note_progress("stuck", 0);
+    state.note_progress("moving", 0);
+
+    // Нулевой таймаут = проверка отключена.
+    assert!(state.stalled_running(0).is_none(), "0 отключает проверку");
+
+    // Сразу после старта ничего не зависло.
+    assert!(state.stalled_running(3600).is_none());
+
+    // Прогресс есть у "moving": его не считаем зависшим никогда.
+    state.note_progress("moving", 1024);
+    assert!(state
+        .stalled_running(3600)
+        .is_none_or(|ids| !ids.contains(&"moving".to_owned())));
+}

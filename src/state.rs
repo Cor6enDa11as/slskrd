@@ -35,6 +35,9 @@ pub struct Inner {
     pub pending: Vec<(String, String, String, u64)>,
     /// Сколько загрузок доехало в этом процессе (для `/api/stats`).
     pub completed_total: u64,
+    /// id -> (последний замеченный объём, когда он изменился).
+    /// Нужно, чтобы отличить медленную загрузку от зависшей.
+    pub progress: HashMap<String, (u64, std::time::Instant)>,
     /// Только счётчик последнего поиска: сами результаты держать в памяти
     /// незачем — их никто не читает, а поиск отдаёт тысячи записей (утечка до 400 МБ).
     pub last_search_count: usize,
@@ -394,6 +397,44 @@ impl State {
             record.status = "running".to_owned();
         }
         None
+    }
+
+    /// Отметить прогресс загрузки. Вызывается на каждом событии передачи.
+    pub fn note_progress(&self, id: &str, bytes: u64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match inner.progress.get(id) {
+            Some((seen, _)) if *seen == bytes => {}
+            _ => {
+                inner
+                    .progress
+                    .insert(id.to_owned(), (bytes, std::time::Instant::now()));
+            }
+        }
+    }
+
+    /// Загрузки, у которых объём не менялся дольше `timeout_secs`.
+    ///
+    /// `timeout_secs == 0` отключает проверку (так конфиг может сказать
+    /// «доверяю библиотеке»). Возвращает id — их снимает движок.
+    pub fn stalled_running(&self, timeout_secs: u64) -> Option<Vec<String>> {
+        if timeout_secs == 0 {
+            return None;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let limit = std::time::Duration::from_secs(timeout_secs);
+        let stalled: Vec<String> = inner
+            .downloads
+            .iter()
+            .filter(|(_, record)| record.status == "running")
+            .filter(|(id, _)| {
+                inner
+                    .progress
+                    .get(*id)
+                    .is_some_and(|(_, at)| at.elapsed() > limit)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        (!stalled.is_empty()).then_some(stalled)
     }
 
     pub fn bump_completed(&self) {
