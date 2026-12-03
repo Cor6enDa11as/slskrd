@@ -5,6 +5,11 @@ use std::io::Write;
 fn load_from(text: &str) -> Result<slskrd::config::Config, String> {
     let dir = std::env::temp_dir().join(format!("slskrd-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // ⛔ Суффикс из `subsec_nanos()` у двух параллельных тестов совпадал, если
+    // они писали в одну микросекунду: файлы перезаписывали друг друга, и тест
+    // мог прочитать ЧУЖОЙ конфиг. Наблюдали флейк:
+    // `non_loopback_with_token_is_ok: left: "" right: "abc"` при зелёном
+    // одиночном прогоне. Путь обязан быть уникальным на вызов.
     let path = dir.join(format!("{}.toml", rand_suffix()));
     std::fs::File::create(&path)
         .unwrap()
@@ -13,13 +18,20 @@ fn load_from(text: &str) -> Result<slskrd::config::Config, String> {
     slskrd::config::Config::load(path.to_str().unwrap())
 }
 
+/// Уникальное имя файла на КАЖДЫЙ вызов, а не «часы с точностью до нано».
+///
+/// Уникальность обеспечивается счётчиком+потоком: время для этого не годится,
+/// две параллельные записи укладываются в один тик.
 fn rand_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
-    format!("{nanos}")
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos}-{seq}")
 }
 
 const BASE: &str = r#"
