@@ -85,3 +85,22 @@ fn unknown_expected_size_skips_the_length_check() {
     // 0 = размер неизвестен: сверять не с чем, остаётся только сигнатура.
     assert!(slskrd::engine::verify_download_sized(&path, 0).is_ok());
 }
+
+#[test]
+fn overwritten_size_does_not_mask_a_short_file() {
+    // ⛔ Регрессия из ревью: библиотека перезаписывает `size` тем, что пир
+    // сообщил в ходе передачи, поэтому оборванная загрузка даёт равные
+    // `size` и `bytes_downloaded`. Сверка обязана идти по `expected_size`
+    // (размер из каталога пира) — иначе усечённый FLAC проходит как целый.
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0u8; 35]);
+    let path = temp_file("masked.flac", &bytes);
+
+    // Как в записи после перезаписи: size = 39 (совпадает с файлом),
+    // expected_size = 131 (то, что заявлял каталог пира).
+    let expected_from_catalog = 131_u64;
+    assert!(
+        slskrd::engine::verify_download_sized(&path, expected_from_catalog).is_err(),
+        "обрезка обязана ловиться по размеру из каталога"
+    );
+}
