@@ -10,7 +10,7 @@ use axum::{
 use serde_json::json;
 
 use crate::engine::Engine;
-use slskrd::state::{CancelRequest, DownloadRequest, SearchRequest, SlskdDownload};
+use slskrd::state::{CancelRequest, DownloadRequest, FetchRequest, SearchRequest, SlskdDownload};
 
 #[derive(Clone)]
 struct ApiState {
@@ -38,6 +38,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/downloads/:id", get(get_download))
         .route("/api/downloads/:id", delete(cancel_download))
         .route("/api/searches", post(search))
+        .route("/api/fetch", post(fetch))
         .with_state(state)
 }
 
@@ -200,13 +201,184 @@ async fn search(
         )
             .into_response();
     }
+    // ⛔ Полный выхлоп — мегабайты JSON (8 000 файлов на «korn»). Обрезаем и
+    // сортируем на сервере: агенту нужны лучшие кандидаты, а не простыня.
+    let limit = request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT);
+    let dedupe = request.dedupe;
+    let lossless_only = request.lossless_only;
+    let free_slot_only = request.free_slot_only;
     match state.engine.search(request.query).await {
-        Ok(hits) => Json(json!({ "results": hits })).into_response(),
+        Ok(all) => {
+            let total_found = all.len();
+            let mut hits: Vec<_> = all
+                .into_iter()
+                .filter(|hit| !free_slot_only || hit.free_slot)
+                .filter(|hit| !lossless_only || is_lossless(&hit.path))
+                .collect();
+            hits.sort_by(|a, b| {
+                b.free_slot
+                    .cmp(&a.free_slot)
+                    .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            });
+            let matched = hits.len();
+            if dedupe {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                hits.retain(|hit| seen.insert(track_key(&hit.path)));
+                // ⚠️ dedupe может отрезать всё: ключ берётся из ИМЕНИ файла.
+            }
+            hits.truncate(limit);
+            Json(json!({
+                "results": hits,
+                "returned": hits.len(),
+                "matched_after_filters": matched,
+                "total_found": total_found,
+            }))
+            .into_response()
+        }
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": error })),
+            Json(json!({ "error": error, "code": "search_failed", "retryable": true })),
         )
             .into_response(),
+    }
+}
+
+/// Сколько результатов отдавать, если клиент не указал limit.
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+/// Предел защиты от необдуманного `limit: 100000`.
+///
+/// Раньше было 1000 — и скрипты на хосте (рекомендации) получали обрезанный
+/// список, из которого после фильтра по формату могло не остаться ничего.
+/// 5000 отдаёт практически всё, что нужно пакетным клиентам, а полный выхлоп
+/// (десятки тысяч строк) всё равно не нужен никому.
+const MAX_SEARCH_LIMIT: usize = 5000;
+
+fn is_lossless(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".flac", ".ape", ".wv", ".aiff", ".aif"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Ключ «того же трека»: имя без расширения, без ведущего номера и без
+/// префикса «Артист - Альбом - », нормализованное.
+///
+/// ⛔ Сравнивать полные пути нельзя: один трек у разных пиров лежит под разными
+/// папками (`peer1\\01 - Blind.flac` и `shared\\Korn - Korn - 01 - Blind.flac`).
+/// Агент просит ТРЕК, а не файл.
+pub fn track_key(path: &str) -> String {
+    let name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&name);
+    // «01 - Blind», «01. Blind», «01_BLIND» -> «blind»
+    let mut text = stem.trim().trim_start_matches(|c: char| c.is_ascii_digit());
+    while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
+        text = rest;
+    }
+    // «Korn - Korn - 01 - Blind» -> «blind»: срезаем всё до последнего « - ».
+    if let Some((_, tail)) = text.rsplit_once(" - ") {
+        text = tail;
+    }
+    let text = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mut text = text.trim_start_matches(|c: char| " -._".contains(c));
+    while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
+        text = rest;
+    }
+    text.trim().to_owned()
+}
+
+/// «Найди и скачай одной командой» — основной вход для агентов.
+///
+/// Ждёт завершения до `wait_seconds`. Если не успело — возвращает id и
+/// `next`/`poll_after_seconds`, чтобы клиент сам решил, когда спросить.
+async fn fetch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<FetchRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if request.query.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужен query", "code": "bad_request"})),
+        )
+            .into_response();
+    }
+
+    // Автоподбор держит поток до минуты: только spawn_blocking.
+    let engine = state.engine.clone();
+    let query = request.query.clone();
+    let lossless = request.lossless;
+    let started = tokio::task::spawn_blocking(move || engine.download_best(query, lossless));
+    let id = match started.await {
+        Ok(Ok(id)) => id,
+        Ok(Err(error)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": error,
+                    "code": "fetch_failed",
+                    "retryable": false,
+                })),
+            )
+                .into_response();
+        }
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("{error}"), "code": "internal"})),
+            )
+                .into_response();
+        }
+    };
+
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(request.wait_seconds);
+    loop {
+        if let Some(record) = state.engine.state.download(&id) {
+            match record.status.as_str() {
+                "succeeded" => {
+                    return Json(json!({
+                        "state": "done",
+                        "id": id,
+                        "path": record.local_path,
+                        "size": record.size,
+                        "query": request.query,
+                    }))
+                    .into_response();
+                }
+                "failed" => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "state": "failed",
+                            "id": id,
+                            "error": record.error,
+                            "code": "transfer_failed",
+                            "retryable": true,
+                        })),
+                    )
+                        .into_response();
+                }
+                _ => {}
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Json(json!({
+                "state": "pending",
+                "id": id,
+                "next": format!("/api/downloads/{id}"),
+                "poll_after_seconds": 3,
+                "query": request.query,
+            }))
+            .into_response();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
 }
 

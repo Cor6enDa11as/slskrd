@@ -142,6 +142,7 @@ impl Engine {
         })
     }
 
+    /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         self.enqueue(&self.tx_normal, Command::Search { query, reply })?;
