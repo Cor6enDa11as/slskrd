@@ -553,12 +553,25 @@ impl State {
     }
 
     /// Начать загрузку атомарно: если такой файл с этого пира уже идёт или
-    /// ждёт — вернуть его id, иначе вставить новую запись и вернуть её id.
+    /// ждёт — вернуть его `Existing`, иначе вставить новую запись и вернуть
+    /// `Created`.
+    ///
+    /// ⛔ Раньше вызывающий отличал «создал» от «переиспользовал» по СТАТУСУ
+    /// записи (`== queued`). Это не признак происхождения: у переиспользованной
+    /// записи статус тоже может быть `queued`, и тогда чужую загрузку пытались
+    /// стартовать повторно. Флаг должен быть явным и решаться в той же
+    /// блокировке. Найдено вторым кругом ревью Gemini.
     ///
     /// ⛔ Две блокировки (`find_active`, затем `put_download`) оставляли окно,
     /// в котором два параллельных запроса оба видели «дубля нет» и оба
     /// создавали загрузку. Найдено ревью Gemini.
-    pub fn begin_or_reuse(&self, id: String, user: &str, remote_path: &str, size: u64) -> String {
+    pub fn begin_or_reuse(
+        &self,
+        id: String,
+        user: &str,
+        remote_path: &str,
+        size: u64,
+    ) -> BeginOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = inner
             .downloads
@@ -570,7 +583,7 @@ impl State {
             })
             .map(|record| record.id.clone())
         {
-            return existing;
+            return BeginOutcome::Existing(existing);
         }
         inner.downloads.insert(
             id.clone(),
@@ -590,6 +603,16 @@ impl State {
                     .unwrap_or(0),
             },
         );
-        id
+        BeginOutcome::Created(id)
     }
+}
+
+/// Чем закончилась `begin_or_reuse`: создана новая запись или взята готовая.
+///
+/// ⛔ Отличать надо именно ЭТИМ, а не статусом записи: статус меняется по ходу
+/// жизни и не говорит, кто завёл запись.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeginOutcome {
+    Created(String),
+    Existing(String),
 }

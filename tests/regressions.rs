@@ -3,7 +3,7 @@
 //! Все четыре бага жили в «счастливом» расчёте и не ловились тестами,
 //! написанными под уже готовый код.
 
-use slskrd::state::{DownloadRecord, State};
+use slskrd::state::{BeginOutcome, DownloadRecord, State};
 
 fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
     DownloadRecord {
@@ -150,9 +150,13 @@ fn begin_or_reuse_is_atomic_against_duplicates() {
     // блокировках давали окно для двух параллельных загрузок одного файла.
     let state = State::default();
     let first = state.begin_or_reuse("id1".to_owned(), "pear", "Music\\a.flac", 10);
-    assert_eq!(first, "id1");
+    assert_eq!(first, BeginOutcome::Created("id1".to_owned()));
     let second = state.begin_or_reuse("id2".to_owned(), "pear", "Music\\a.flac", 10);
-    assert_eq!(second, "id1", "второй запрос получает id первой загрузки");
+    assert_eq!(
+        second,
+        BeginOutcome::Existing("id1".to_owned()),
+        "второй запрос получает признак «уже есть» и id первой загрузки"
+    );
     assert!(state.download("id2").is_none(), "вторая запись не создаётся");
 }
 
@@ -162,7 +166,11 @@ fn begin_or_reuse_starts_a_new_record_after_completion() {
     state.begin_or_reuse("id1".to_owned(), "pear", "Music\\a.flac", 10);
     state.put_download(record("id1", "pear", "Music\\a.flac", "succeeded"));
     let again = state.begin_or_reuse("id2".to_owned(), "pear", "Music\\a.flac", 10);
-    assert_eq!(again, "id2", "завершённая не блокирует новую загрузку");
+    assert_eq!(
+        again,
+        BeginOutcome::Created("id2".to_owned()),
+        "завершённая не блокирует новую загрузку"
+    );
 }
 
 #[test]

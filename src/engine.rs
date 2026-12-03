@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::state::{SearchHit, State};
+use crate::state::{BeginOutcome, SearchHit, State};
 use crate::store::Store;
 
 /// Команда вместе с меткой постановки в очередь.
@@ -555,17 +555,19 @@ fn start_download_claimed(
         // Запись заведена и слот уже взят очередью: ничего не вставляем.
         Some(id) => id,
         None => {
-            let id = state.begin_or_reuse(
+            // ⛔ Происхождение записи берём ЯВНО, а не из статуса: у
+            // переиспользованной записи статус тоже может быть `queued`, и
+            // тогда её пытались бы стартовать повторно. Ревью Gemini (2-й круг).
+            match state.begin_or_reuse(
                 uuid::Uuid::new_v4().to_string(),
                 user,
                 remote_path,
                 size,
-            );
-            // Вернулся чужой id — этот файл уже качается, второй раз не стартуем.
-            if state.download(&id).map(|r| r.status) != Some("queued".to_owned()) {
-                return Ok(id);
+            ) {
+                // Этот файл уже качается — второй раз не стартуем.
+                BeginOutcome::Existing(id) => return Ok(id),
+                BeginOutcome::Created(id) => id,
             }
-            id
         }
     };
     if defer {
