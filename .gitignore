@@ -2,6 +2,10 @@
 /target/
 **/*.rs.bk
 
+# Node (MCP adapter)
+/mcp/node_modules/
+/mcp/dist/
+
 # Secrets and local data — never commit
 *.toml.local
 .env
