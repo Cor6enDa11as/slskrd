@@ -116,7 +116,20 @@ impl Engine {
         client
             .connect()
             .map_err(|error| format!("connect: {error}"))?;
-        client.login().map_err(|error| format!("login: {error}"))?;
+        // ⛔ `login()` отдаёт `Result<bool>`, и `Ok(false)` — это ОТКАЗ, а не
+        // успех: сервер не дал сессию (занятое имя, неверный пароль, старая
+        // сессия ещё жива). Проверка только `is_err()` печатала «вход
+        // выполнен» без сессии, и дальше поиск молча отдавал пусто.
+        match client.login().map_err(|error| format!("login: {error}"))? {
+            true => {}
+            false => {
+                return Err(
+                    "сервер отклонил вход (Ok(false)): имя занято, пароль неверен \
+                     или старая сессия ещё держится"
+                        .to_owned(),
+                )
+            }
+        }
         info!("вход выполнен: {}", config.username);
 
         // ⛔ Потолок пула пиров держим ВНУТРИ библиотеки.
@@ -466,7 +479,17 @@ fn search(client: &mut Client, query: &str, config: &Config) -> Result<Vec<Searc
                 path,
                 size: file.size,
                 free_slot: response.slots > 0,
-                speed: Some(u64::from(response.speed)),
+                // ⛔ Поле `speed` в ответе пира — КИЛОБИТЫ в секунду
+                // (1 Кбит = 125 байт/с). Но сеть шлёт в нём мусор: на живой
+                // выборке 60 из 60 ответов дали >200 МБ/с при u32 в поле,
+                // то есть пиры пишут туда не килобиты, а что попало. Поэтому
+                // наружу отдаём байты/с только для правдоподобных значений,
+                // иначе None — сортировка тогда не выносит мусор наверх.
+                speed: {
+                    let kbit = u64::from(response.speed);
+                    let plausible = kbit > 0 && kbit * 125 <= MAX_PLAUSIBLE_PEER_SPEED;
+                    plausible.then_some(kbit * 125)
+                },
             });
         }
     }
@@ -1189,6 +1212,12 @@ fn verify_shares(config: &Config) {
 /// В покое живёт 7–30 акторов, после поиска пик около тысячи. 128 — заведомо
 /// выше рабочего и заведомо ниже того, где начинается EAGAIN на ARM.
 const MAX_PEERS: usize = 128;
+
+/// Верхняя граница правдоподобной скорости пира, байт/с.
+///
+/// 10 Гбит/с — потолок, выше которого ответ заведомо не отражает реальную
+/// скорость пира (наблюдали 2.9 ГБ/с от одного и того же поля).
+const MAX_PLAUSIBLE_PEER_SPEED: u64 = 10_000_000_000 / 8;
 
 /// Текущее число потоков процесса.
 pub fn current_threads() -> usize {
