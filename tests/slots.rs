@@ -37,10 +37,13 @@ fn claim_slot_over_limit_queues_instead_of_starting() {
     state.put_download(record("b", "queued"));
 
     assert_eq!(state.claim_slot("a"), None);
+    // ⛔ Сигнал «слотов нет» теперь называет ДЕРЖАТЕЛЯ слота, а не саму
+    // отклонённую запись: прежде сообщение выглядело как «ожидает <этот же id>».
+    // Что именно запись ушла в очередь, проверяется строкой ниже.
     assert_eq!(
         state.claim_slot("b"),
-        Some("b".to_owned()),
-        "слотов нет — запись должна уйти в очередь"
+        Some("a".to_owned()),
+        "слотов нет — сообщение называет, кто держит слот"
     );
     assert_eq!(state.download("b").unwrap().status, "queued");
     assert_eq!(state.pending_len(), 1);

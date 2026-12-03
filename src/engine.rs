@@ -312,11 +312,38 @@ fn run_engine(
     let seen_away: std::sync::Mutex<PeerBacklog> =
         std::sync::Mutex::new(PeerBacklog::default());
     let mut last_scan = std::time::Instant::now();
+    let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     loop {
         // Любая пауза в работе — повод поднять из очереди следующую загрузку.
         pump_queue(&client, &state, &store, &config);
         supervise_session(&mut client, &state);
+        // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
+        // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
+        // сервис, в который ничего не приходит, не проверял простой никогда —
+        // то есть механизм не работал ровно тогда, когда зависание и случается.
+        // Раз в 5 с — это про запас: лишних блокировок состояния не даёт,
+        // а зависшая передача видна за минуту даже при полной тишине.
+        if last_stall_check.elapsed() >= STALL_CHECK_EVERY {
+            last_stall_check = std::time::Instant::now();
+            if let Some(stuck) = state.stalled_running(config.transfer_timeout_seconds) {
+                for id in stuck {
+                    if let Some(record) = state.download(&id) {
+                        warn!(
+                            "загрузка {id} без прогресса дольше {} с — снимаю",
+                            config.transfer_timeout_seconds
+                        );
+                        let ask = DeferredCancel {
+                            user: record.user.clone(),
+                            path: record.remote_path.clone(),
+                            id: id.clone(),
+                            was_queued: false,
+                        };
+                        let _ = cancel_stuck(&client, &state, &store, &ask);
+                    }
+                }
+            }
+        }
 
         // Ждём команду не дольше секунды: освободившийся слот должен
         // подхватываться из очереди даже без новых запросов от API.
@@ -367,26 +394,6 @@ fn run_engine(
             );
             reject_stale(queued.command, waited);
             continue;
-        }
-        // #2: передачи без прогресса дольше `transfer_timeout_seconds`
-        // снимаем. Поле конфига существовало, но не читалось ни одной строкой —
-        // загрузка могла висеть вечно, и это было невидимо.
-        if let Some(stuck) = state.stalled_running(config.transfer_timeout_seconds) {
-            for id in stuck {
-                if let Some(record) = state.download(&id) {
-                    warn!(
-                        "загрузка {id} без прогресса дольше {} с — снимаю",
-                        config.transfer_timeout_seconds
-                    );
-                    let ask = DeferredCancel {
-                        user: record.user.clone(),
-                        path: record.remote_path.clone(),
-                        id: id.clone(),
-                        was_queued: false,
-                    };
-                    let _ = cancel_download(&client, &state, &store, &ask);
-                }
-            }
         }
         match queued.command {
             Command::Search { query, reply } => {
@@ -515,6 +522,13 @@ fn start_download(
     size: u64,
     defer: bool,
 ) -> Result<String, String> {
+    // ⛔ Повтор того же файла с того же пира — всегда дубль: пир не отдаст его
+    // быстрее, а провал запишется дважды. На живом замере было 8 пар повторов
+    // по три штуки (агентские повторы fetch). Отдаём id уже идущей загрузки.
+    if let Some(existing) = state.find_active(user, remote_path) {
+        return Ok(existing);
+    }
+
     let id = uuid::Uuid::new_v4().to_string();
     let record = DownloadRecord {
         id: id.clone(),
@@ -543,14 +557,26 @@ fn start_download(
         return Err(format!("свободных слотов нет (ожидает {failed_id})"));
     }
 
-    let (_download, mut updates) = client
-        .download(
-            remote_path.to_owned(),
-            user.to_owned(),
-            size,
-            config.download_dir.clone(),
-        )
-        .map_err(|error| format!("download: {error}"))?;
+    // ⛔ Слот уже занят (claim_slot выше), поэтому отказ библиотеки НЕ должен
+    // просто возвращать Err: запись осталась бы `running` вне очереди, висела
+    // в лимите навсегда и занимала место среди max_active_downloads. Живой
+    // замер: три подряд отказа → три вечно `running` записи с нулём байт.
+    let (_download, mut updates) = match client.download(
+        remote_path.to_owned(),
+        user.to_owned(),
+        size,
+        config.download_dir.clone(),
+    ) {
+        Ok(pair) => pair,
+        Err(error) => {
+            state.update_download(&id, |record| {
+                record.status = "failed".to_owned();
+                record.error = Some(format!("не удалось начать передачу: {error}"));
+            });
+            store.save_state(state);
+            return Err(format!("download: {error}"));
+        }
+    };
 
     let state_for_updates = state.clone();
     let id_for_updates = id.clone();
@@ -679,7 +705,7 @@ fn start_download(
                     }
                     DownloadStatus::Cancelled => {
                         state_for_updates.update_download(&id_for_updates, |record| {
-                            record.status = "failed".to_owned();
+                            record.status = "cancelled".to_owned();
                             record.error = Some("отменено".to_owned());
                         });
                         break;
@@ -1077,7 +1103,9 @@ fn cancel_download(
         client.cancel_download(&ask.user, &ask.path)
     };
     state.update_download(&ask.id, |record| {
-        record.status = "failed".to_owned();
+        // ⛔ Отмена — свой статус, а не `failed`: агент иначе не отличит
+        // «я отменил» от «пир не отдал», не разбирая текст ошибки.
+        record.status = "cancelled".to_owned();
         record.error = Some(if library_had_it {
             "отменено пользователем".to_owned()
         } else if ask.was_queued {
@@ -1231,4 +1259,36 @@ pub fn current_threads() -> usize {
     std::fs::read_dir("/proc/self/task")
         .map(|dir| dir.count())
         .unwrap_or(0)
+}
+
+/// Как часто проверять передачи на простой.
+///
+/// Проверка недорогая (счётчик по уже загруженным записям), но держать её в
+/// каждом витке незачем: скользящее окно в 5 с не изменит вердикта.
+const STALL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Отменить передачу, признанную зависшей.
+///
+/// ⛔ Отличается от `cancel_download` тем, что НЕ верит, будто библиотека о ней
+/// знает: запись могла остаться `running` после отказа в старте (см.
+/// `start_download`) и в библиотеке её нет. Поэтому статус ставим сразу, а
+/// `cancel_download` зовём только как доброе дело — его `false` не повод
+/// оставить запись живой.
+fn cancel_stuck(
+    client: &Client,
+    state: &Arc<State>,
+    store: &Store,
+    ask: &DeferredCancel,
+) -> Result<(), String> {
+    let library_had_it = client.cancel_download(&ask.user, &ask.path);
+    state.update_download(&ask.id, |record| {
+        record.status = "failed".to_owned();
+        record.error = Some(if library_had_it {
+            "остановлено: нет прогресса".to_owned()
+        } else {
+            "остановлено: нет прогресса (передача в библиотеке уже не шла)".to_owned()
+        });
+    });
+    store.save_state(state);
+    Ok(())
 }
