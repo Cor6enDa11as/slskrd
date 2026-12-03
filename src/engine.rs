@@ -525,30 +525,14 @@ fn start_download(
     // ⛔ Повтор того же файла с того же пира — всегда дубль: пир не отдаст его
     // быстрее, а провал запишется дважды. На живом замере было 8 пар повторов
     // по три штуки (агентские повторы fetch). Отдаём id уже идущей загрузки.
-    if let Some(existing) = state.find_active(user, remote_path) {
-        return Ok(existing);
+    // ⛔ Проверка дубля и вставка — в ОДНОЙ блокировке (`begin_or_reuse`).
+    // Раздельные `find_active` + `put_download` оставляли окно: два
+    // параллельных запроса оба видели «дубля нет» и создавали по загрузке.
+    let id = state.begin_or_reuse(uuid::Uuid::new_v4().to_string(), user, remote_path, size);
+    // Если вернулся чужой id — этот файл уже качается, второй раз не стартуем.
+    if state.download(&id).map(|r| r.status) != Some("queued".to_owned()) {
+        return Ok(id);
     }
-
-    let id = uuid::Uuid::new_v4().to_string();
-    let record = DownloadRecord {
-        id: id.clone(),
-        user: user.to_owned(),
-        remote_path: remote_path.to_owned(),
-        size,
-        expected_size: size,
-        status: "queued".to_owned(),
-        bytes_downloaded: 0,
-        local_path: None,
-        error: None,
-        created_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-    };
-    // ⛔ Слот занимается ЗДЕСЬ и атомарно. Раньше проверка лимита стояла
-    // снаружи (`active_count() >= max_active()`), поэтому два вызова подряд
-    // видели «свободно» и стартовали обе — при лимите 3 шло 6 передач.
-    state.put_download(record);
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
         store.save_state(state);
@@ -687,9 +671,14 @@ fn start_download(
                                 // фактически полученным, и оборванная передача
                                 // даёт совпадающие значения — сверка проходит
                                 // впустую. Ориентир — размер из каталога пира.
+                                // ⛔ Только `expected_size` (размер из каталога
+                                // пира). `.max(size).max(bytes_downloaded)` брал
+                                // НАИБОЛЬШЕЕ, а перезаписанные значения при
+                                // обрыве могут его превышать — порог завышался и
+                                // усечённый файл проходил проверку. Ревью Gemini.
                                 let expected = state_for_updates
                                     .download(&id_for_updates)
-                                    .map(|record| record.expected_size.max(record.size).max(record.bytes_downloaded))
+                                    .map(|record| record.expected_size)
                                     .unwrap_or(0);
                                 match verify_download_sized(&file, expected) {
                                     Ok(()) => state_for_updates.bump_completed(),
@@ -1115,25 +1104,19 @@ fn cancel_download(
     } else {
         client.cancel_download(&ask.user, &ask.path)
     };
-    // ⛔ Статус ставим только если запись ещё `running`/`queued`: отмена,
-    // пришедшая уже после завершения, не должна затирать `succeeded`.
-    if matches!(
-        state.download(&ask.id).map(|record| record.status),
-        Some(ref status) if status == "running" || status == "queued"
-    ) {
-        state.update_download(&ask.id, |record| {
-            record.status = "cancelled".to_owned();
-            record.error = Some(if library_had_it {
-            "отменено пользователем".to_owned()
-        } else if ask.was_queued {
-            "отменено пользователем (была в очереди)".to_owned()
-        } else {
-            // Библиотека уже не знала эту передачу: отменять нечего,
-            // но и притворяться, что отменили, нечестно.
-                "отменено пользователем (передача уже не шла)".to_owned()
-            });
-        });
-    }
+    // ⛔ Проверка статуса и запись — в ОДНОЙ блокировке (`cancel_if_active`).
+    // Раздельные `download()` + `update_download()` оставляли окно, где ватчер
+    // успевал поставить `succeeded`, и отмена затирала успех. Ревью Gemini.
+    let label = if library_had_it {
+        "отменено пользователем"
+    } else if ask.was_queued {
+        "отменено пользователем (была в очереди)"
+    } else {
+        // Библиотека уже не знала эту передачу: отменять нечего,
+        // но и притворяться, что отменили, нечестно.
+        "отменено пользователем (передача уже не шла)"
+    };
+    state.cancel_if_active(&ask.id, label.to_owned());
     store.save_state(state);
     Ok(())
 }

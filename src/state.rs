@@ -525,3 +525,65 @@ impl State {
         true
     }
 }
+
+impl State {
+    /// Перевести запись в `cancelled`, только если она ещё `queued` или
+    /// `running` — проверка и запись в ОДНОЙ блокировке.
+    ///
+    /// ⛔ Раньше отмена читала статус через `download()`, а писала через
+    /// `update_download()`: между вызовами ватчер мог поставить `succeeded`,
+    /// и отмена затирала успех. Найдено ревью Gemini.
+    pub fn cancel_if_active(&self, id: &str, error: String) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return false;
+        };
+        if record.status != "running" && record.status != "queued" {
+            return false;
+        }
+        record.status = "cancelled".to_owned();
+        record.error = Some(error);
+        true
+    }
+
+    /// Начать загрузку атомарно: если такой файл с этого пира уже идёт или
+    /// ждёт — вернуть его id, иначе вставить новую запись и вернуть её id.
+    ///
+    /// ⛔ Две блокировки (`find_active`, затем `put_download`) оставляли окно,
+    /// в котором два параллельных запроса оба видели «дубля нет» и оба
+    /// создавали загрузку. Найдено ревью Gemini.
+    pub fn begin_or_reuse(&self, id: String, user: &str, remote_path: &str, size: u64) -> String {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = inner
+            .downloads
+            .values()
+            .find(|record| {
+                record.user == user
+                    && record.remote_path == remote_path
+                    && matches!(record.status.as_str(), "queued" | "running")
+            })
+            .map(|record| record.id.clone())
+        {
+            return existing;
+        }
+        inner.downloads.insert(
+            id.clone(),
+            DownloadRecord {
+                id: id.clone(),
+                user: user.to_owned(),
+                remote_path: remote_path.to_owned(),
+                size,
+                expected_size: size,
+                status: "queued".to_owned(),
+                bytes_downloaded: 0,
+                local_path: None,
+                error: None,
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            },
+        );
+        id
+    }
+}
