@@ -62,3 +62,26 @@ fn missing_file_is_an_error() {
     let _ = std::fs::remove_file(&path);
     assert!(slskrd::engine::verify_download(&path).is_err());
 }
+
+#[test]
+fn truncated_file_shorter_than_expected_is_rejected() {
+    // ⛔ Регрессия: библиотека переписывает `size` на то, что сообщил пир, и
+    // `Completed` приходит и на оборванную передачу. Валидная сигнатура `fLaC`
+    // в начале обрезанного файла проходила проверку — сверяем объём.
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0u8; 100]);
+    let path = temp_file("short.flac", &bytes);
+    let error = slskrd::engine::verify_download_sized(&path, 10_000).unwrap_err();
+    assert!(error.contains("недокачано"), "получили: {error}");
+    // Ровно столько, сколько ждали, — годится.
+    assert!(slskrd::engine::verify_download_sized(&path, 104).is_ok());
+}
+
+#[test]
+fn unknown_expected_size_skips_the_length_check() {
+    let mut bytes = b"fLaC".to_vec();
+    bytes.extend_from_slice(&[0u8; 20]);
+    let path = temp_file("noexpect.flac", &bytes);
+    // 0 = размер неизвестен: сверять не с чем, остаётся только сигнатура.
+    assert!(slskrd::engine::verify_download_sized(&path, 0).is_ok());
+}
