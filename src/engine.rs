@@ -119,6 +119,18 @@ impl Engine {
         client.login().map_err(|error| format!("login: {error}"))?;
         info!("вход выполнен: {}", config.username);
 
+        // ⛔ Потолок пула пиров держим ВНУТРИ библиотеки.
+        //
+        // Она заводит поток-актор на каждого пира, отдавшего результаты поиска,
+        // и отпускает его лишь после 5 минут простоя — а наше ленивое
+        // переподключение его будит, поэтому пул сам не схлопывается
+        // (замер: 1037 после трёх поисков -> плато 525 навсегда).
+        //
+        // При переполнении реестр выселяет самый старый НЕзанятый актор и тот
+        // завершается. Пиры с активной передачей защищены от выселения
+        // (`protected_peers`), так что загрузкам потолок не мешает.
+        client.set_max_peers(MAX_PEERS);
+
         let cancel = client.cancel_handle();
         let state = Arc::new(state);
         let state_for_worker = state.clone();
@@ -287,7 +299,6 @@ fn run_engine(
     let seen_away: std::sync::Mutex<PeerBacklog> =
         std::sync::Mutex::new(PeerBacklog::default());
     let mut last_scan = std::time::Instant::now();
-    let mut last_activity = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     loop {
         // Любая пауза в работе — повод поднять из очереди следующую загрузку.
@@ -305,21 +316,6 @@ fn run_engine(
             Some(None) => break,
             None => {
                 // Лениво подтягиваем пиров не чаще, чем раз в минуту.
-                // Паузу простоя отсчитываем сами: 5 минут без команды —
-                // библиотека тоже должна была уже отпустить своих пиров.
-                let idle_for = last_activity.elapsed();
-                if idle_for > IDLE_RESET_AFTER {
-                    warn!(
-                        "потоков {} при простое {:?} — перезапускаю для чистки пула",
-                        current_threads(),
-                        idle_for
-                    );
-                    // Чистая пересборка: сессия переподключается, пул акторов
-                    // создаётся заново. Дешевле держать «пухнущий» процесс
-                    // неделями, чем терять пиров на потолке.
-                    restart_process_for_pool();
-                }
-                last_activity = std::time::Instant::now();
                 if last_scan.elapsed() >= std::time::Duration::from_secs(60) {
                     last_scan = std::time::Instant::now();
                     // ⛔ Без потолка список пополнялся всеми пирами из поиска
@@ -350,7 +346,6 @@ fn run_engine(
         };
         // Протухшая команда: клиент уже не ждёт «старые» данные, а движок
         // был занят чем-то долгим. Отвечаем отказом и не исполняем.
-        last_activity = std::time::Instant::now();
         let waited = queued.queued_at.elapsed();
         if waited > COMMAND_MAX_WAIT {
             warn!(
@@ -1189,18 +1184,11 @@ fn verify_shares(config: &Config) {
     }
 }
 
-/// Сколько полного простоя терпеть до перезапуска ради чистки пула.
+/// Потолок числа пир-акторов в реестре библиотеки.
 ///
-/// Библиотека отпускает поток-актор лишь после 5 минут простоя, а под нашим
-/// переподключением актор не простаивает — он «греется» заново. Пул не
-/// схлопывается, и процесс копит сотни потоков. Перезапуск через systemd
-/// отдаёт чистый пул за секунды.
-const IDLE_RESET_AFTER: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
-/// Выйти, чтобы systemd поднял процесс начисто.
-fn restart_process_for_pool() {
-    std::process::exit(75);
-}
+/// В покое живёт 7–30 акторов, после поиска пик около тысячи. 128 — заведомо
+/// выше рабочего и заведомо ниже того, где начинается EAGAIN на ARM.
+const MAX_PEERS: usize = 128;
 
 /// Текущее число потоков процесса.
 pub fn current_threads() -> usize {
