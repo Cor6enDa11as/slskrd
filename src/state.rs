@@ -459,6 +459,12 @@ impl State {
                 .unwrap_or_default();
             return Some(holder);
         }
+        // ⛔ Занятие слота и снятие с очереди — ОДНА операция. Свободная ветка
+        // раньше оставляла запись в `pending`, и та жила одновременно как
+        // `running` и как элемент очереди: `take_pending_for_slot` выдавал её
+        // повторно и запускал вторую передачу того же файла.
+        // Найдено ревью Kimi.
+        inner.pending.retain(|entry| entry.0 != id);
         if let Some(record) = inner.downloads.get_mut(id) {
             record.status = "running".to_owned();
         }
