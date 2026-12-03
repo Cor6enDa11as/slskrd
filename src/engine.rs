@@ -678,7 +678,13 @@ fn start_download(
                                 // ⛔ «Completed» от библиотеки значит «передача
                                 // кончилась», а не «файл целый». Битые FLAC уже
                                 // попадали в сток и всплывали на разборе вручную.
-                                match verify_download(&file) {
+                                // Ожидаемый размер — тот, что библиотека сообщила
+                                // в собственных событиях: свой `size` она затирает.
+                                let expected = state_for_updates
+                                    .download(&id_for_updates)
+                                    .map(|record| record.size.max(record.bytes_downloaded))
+                                    .unwrap_or(0);
+                                match verify_download_sized(&file, expected) {
                                     Ok(()) => state_for_updates.bump_completed(),
                                     Err(reason) => {
                                         warn!(
@@ -1153,9 +1159,27 @@ fn reject_stale(command: Command, waited: std::time::Duration) {
 /// заявил пир, и требуем узнаваемого заголовка формата: нулевой файл или
 /// обрезанный кусок маскировались под «готово».
 pub fn verify_download(file: &std::path::Path) -> Result<(), String> {
+    verify_download_sized(file, 0)
+}
+
+/// То же, но со сверкой объёма.
+///
+/// ⛔ Библиотека переписывает `size` на то, что сообщил пир в `InProgress`
+/// (проверено: заявленные 131 МБ стали 35 МБ), а `Completed` приходит и на
+/// ОБОРВАННУЮ передачу. Сигнатуры `fLaC` в начале файла достаточно, чтобы
+/// обрезанный FLAC прошёл проверку, поэтому сверяем ещё и длину: файл короче
+/// ожидаемого — недокачанный. `expected == 0` значит «размер неизвестен»,
+/// сверять не с чем.
+pub fn verify_download_sized(file: &std::path::Path, expected: u64) -> Result<(), String> {
     let meta = std::fs::metadata(file).map_err(|error| format!("нет файла: {error}"))?;
     if meta.len() == 0 {
         return Err("файл нулевого размера".to_owned());
+    }
+    if expected > 0 && meta.len() < expected {
+        return Err(format!(
+            "недокачано: {} из {expected} байт",
+            meta.len()
+        ));
     }
     let ext = file
         .extension()
