@@ -336,7 +336,8 @@ impl State {
                 continue;
             }
             if let Some(record) = inner.downloads.get_mut(&id) {
-                if matches!(record.status.as_str(), "succeeded" | "failed") {
+                // `cancelled` — тоже терминальное: отменённое не возвращаем в очередь.
+                if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled") {
                     continue;
                 }
                 record.status = "queued".to_owned();
@@ -396,7 +397,15 @@ impl State {
                     inner.pending.push(entry);
                 }
             }
-            return Some(id.to_owned());
+            // ⛔ Возвращали id ОТКЛОНЁННОЙ записи — сообщение «ожидает <этот же id>»
+            // ничего не сообщало. Возвращаем того, кто реально держит слот.
+            let holder = inner
+                .downloads
+                .values()
+                .find(|record| record.status == "running")
+                .map(|record| record.id.clone())
+                .unwrap_or_default();
+            return Some(holder);
         }
         if let Some(record) = inner.downloads.get_mut(id) {
             record.status = "running".to_owned();
@@ -463,5 +472,25 @@ impl State {
         let before = inner.pending.len();
         inner.pending.retain(|entry| entry.0 != id);
         inner.pending.len() != before
+    }
+}
+
+impl State {
+    /// Идущая (или ждущая) загрузка того же файла с того же пира.
+    ///
+    /// ⛔ Без этой проверки повторный вызов ставил вторую передачу того же
+    /// файла: пир не отдаст его быстрее, а провал записывался дважды. Живой
+    /// замер: 8 пар одинаковых `user+path+size`, до трёх повторов на пару.
+    pub fn find_active(&self, user: &str, remote_path: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner
+            .downloads
+            .values()
+            .find(|record| {
+                record.user == user
+                    && record.remote_path == remote_path
+                    && matches!(record.status.as_str(), "queued" | "running")
+            })
+            .map(|record| record.id.clone())
     }
 }
