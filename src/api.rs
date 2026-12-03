@@ -315,6 +315,7 @@ async fn fetch(
     let engine = state.engine.clone();
     let query = request.query.clone();
     let lossless = request.lossless;
+    let search_started = std::time::Instant::now();
     let started = tokio::task::spawn_blocking(move || engine.download_best(query, lossless));
     let id = match started.await {
         Ok(Ok(id)) => id,
@@ -338,6 +339,9 @@ async fn fetch(
         }
     };
 
+    // ⛔ Таймер скачивания начинается ПОСЛЕ подбора: поиск по сети — это 15 с,
+    // и они раньше съедали из `wait_seconds` львиную долю бюджета.
+    let picked_in = search_started.elapsed();
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(request.wait_seconds);
     loop {
@@ -350,6 +354,7 @@ async fn fetch(
                         "path": record.local_path,
                         "size": record.size,
                         "query": request.query,
+                        "picked_in_seconds": picked_in.as_secs(),
                     }))
                     .into_response();
                 }
@@ -370,12 +375,23 @@ async fn fetch(
             }
         }
         if tokio::time::Instant::now() >= deadline {
+            // ⛔ "pending" читалось как «поиск ещё идёт», хотя подбор уже
+            // вернул id и передача могла начаться. Отдаём настоящий статус.
+            let status = state
+                .engine
+                .state
+                .download(&id)
+                .map(|record| record.status)
+                .unwrap_or_else(|| "queued".to_owned());
             return Json(json!({
-                "state": "pending",
+                "state": "downloading",
+                "status": status,
                 "id": id,
                 "next": format!("/api/downloads/{id}"),
                 "poll_after_seconds": 3,
                 "query": request.query,
+                "picked_in_seconds": picked_in.as_secs(),
+                "waited_seconds": request.wait_seconds,
             }))
             .into_response();
         }

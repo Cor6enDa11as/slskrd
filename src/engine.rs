@@ -748,7 +748,7 @@ fn pick_and_start(
     // «не взял — берём следующего» должно быть решением, а не исключением.
     // Слоты ограничивает очередь (`defer`), а не этот цикл: стартовавший
     // список живёт в `pending` и подхватывается по мере освобождения мест.
-    const MAX_ATTEMPTS: usize = 5;
+    const MAX_ATTEMPTS: usize = 3;
     let mut last_error = String::from("нет кандидатов");
     for (n, candidate) in usable.into_iter().take(MAX_ATTEMPTS).enumerate() {
         let id = start_download(
@@ -772,7 +772,11 @@ fn pick_and_start(
                 .unwrap_or(&candidate.path),
             candidate.size
         );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        // ⛔ 60 с на КАЖДОГО из пяти кандидатов давали до 5 минут ожидания в
+        // HTTP-ручке: `/api/fetch` висел 75 с, а клиент думал, что поиск не
+        // работает. Пир либо отвечает быстро (`running`), либо уже прислал
+        // провал; 15 с достаточно, чтобы увидеть первое событие.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
             if let Some(record) = state.download(&id) {
                 match record.status.as_str() {
@@ -790,7 +794,10 @@ fn pick_and_start(
                 }
             }
             if std::time::Instant::now() >= deadline {
-                warn!("[autopick] пир {} молчит 60 с — оставлен в работе", candidate.user);
+                info!(
+                    "[autopick] пир {} ещё не начал отдавать за 15 с — оставлен в очереди",
+                    candidate.user
+                );
                 return Ok(id);
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
