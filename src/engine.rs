@@ -632,7 +632,11 @@ fn start_download_claimed(
                     } => {
                         state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
                         state_for_updates.update_download(&id_for_updates, |record| {
-                            record.status = "running".to_owned();
+                            // ⛔ Не воскрешаем отменённую: иначе `cancelled`
+                            // возвращается в `running` и снова занимает слот.
+                            if record.status == "queued" || record.status == "running" {
+                                record.status = "running".to_owned();
+                            }
                             record.bytes_downloaded = bytes_downloaded;
                             // Клиент знает настоящий размер: запрос размера у
                             // пира отдаётся в total_bytes. Без этого Size
@@ -664,7 +668,12 @@ fn start_download_claimed(
                         // потом до 15 с ищем файл по хвосту имени.
                         let tail = state_for_updates
                             .update_download_with(&id_for_updates, |record| {
-                                record.status = "succeeded".to_owned();
+                                // ⛔ Если запись уже терминальная (отменили или
+                                // сняли по простою), `Completed` не должен
+                                // переписывать исход: передачу мы убили сами.
+                                if record.status == "queued" || record.status == "running" {
+                                    record.status = "succeeded".to_owned();
+                                }
                                 if record.size == 0 {
                                     record.size = record.bytes_downloaded;
                                 }
@@ -748,8 +757,12 @@ fn start_download_claimed(
                     }
                     DownloadStatus::Cancelled => {
                         state_for_updates.update_download(&id_for_updates, |record| {
-                            record.status = "cancelled".to_owned();
-                            record.error = Some("отменено".to_owned());
+                            // Терминальный исход, поставленный раньше (например
+                            // «остановлено: нет прогресса»), не переписываем.
+                            if record.status == "queued" || record.status == "running" {
+                                record.status = "cancelled".to_owned();
+                                record.error = Some("отменено".to_owned());
+                            }
                         });
                         break;
                     }

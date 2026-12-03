@@ -186,3 +186,19 @@ fn terminal_records_are_never_handed_to_the_library() {
         );
     }
 }
+
+#[test]
+fn terminal_status_is_not_revived_by_later_events() {
+    // ⛔ Регрессия (ревью Qwen): обработчик событий писал статус безусловно.
+    // `InProgress` после отмены возвращал `running` (отменённая загрузка снова
+    // занимала слот), а `Completed` после снятия по простою затирал `failed`
+    // на `succeeded` — передачу мы убили сами.
+    let state = State::default();
+    state.put_download(record("отменённая", "u", "/p", "cancelled"));
+    // Событие прогресса не должно воскресить запись.
+    assert!(
+        !state.finish_if_running("отменённая", "running", None),
+        "running ставится только из running"
+    );
+    assert_eq!(state.download("отменённая").unwrap().status, "cancelled");
+}
