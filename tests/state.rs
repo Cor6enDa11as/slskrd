@@ -11,6 +11,7 @@ fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
         user: "peer".to_owned(),
         remote_path: format!("music/{id}.flac"),
         size: 1_000,
+        expected_size: 1_000,
         status: status.to_owned(),
         bytes_downloaded: 0,
         local_path: None,

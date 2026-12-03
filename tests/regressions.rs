@@ -11,6 +11,7 @@ fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
         user: user.to_owned(),
         remote_path: path.to_owned(),
         size: 100,
+        expected_size: 100,
         status: status.to_owned(),
         bytes_downloaded: 0,
         local_path: None,
@@ -96,4 +97,28 @@ fn a_cancelled_transfer_does_not_count_as_busy() {
         state.claim_slot("новая").is_none(),
         "отменённая не занимает слот"
     );
+}
+
+#[test]
+fn finishing_a_completed_download_does_not_overwrite_it() {
+    // ⛔ Регрессия: `stalled_running` отдаёт id, передача успевает завершиться,
+    // и безусловная запись статуса затирала `succeeded` на `failed` — файл
+    // скачан, а в истории провал. Нашли две независимые модели на ревью.
+    let state = State::default();
+    state.put_download(record("скачана", "u", "/p", "succeeded"));
+
+    let changed = state.finish_if_running("скачана", "failed", Some("нет прогресса".to_owned()));
+    assert!(!changed, "успешную запись трогать нельзя");
+    assert_eq!(state.download("скачана").unwrap().status, "succeeded");
+}
+
+#[test]
+fn finishing_a_running_download_works() {
+    let state = State::default();
+    state.put_download(record("идёт", "u", "/p", "running"));
+    let changed = state.finish_if_running("идёт", "failed", Some("нет прогресса".to_owned()));
+    assert!(changed);
+    assert_eq!(state.download("идёт").unwrap().status, "failed");
+    // Повторный вызов ничего не меняет — статус уже терминальный.
+    assert!(!state.finish_if_running("идёт", "failed", None));
 }

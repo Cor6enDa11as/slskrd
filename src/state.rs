@@ -8,8 +8,17 @@ pub struct DownloadRecord {
     pub id: String,
     pub user: String,
     pub remote_path: String,
+    /// Текущий размер: библиотека перезаписывает его тем, что пир сообщил в
+    /// ходе передачи. Для проверки целостности НЕ годится.
     pub size: u64,
-    /// queued | running | succeeded | failed
+    /// Размер из поискового результата — независимый ориентир.
+    ///
+    /// ⛔ `size` перезаписывается событиями `InProgress total_bytes`, поэтому
+    /// оборванная передача даёт совпадающие `size` и `bytes_downloaded` и
+    /// сверка проходит впустую. Здесь — что пир заявил в каталоге ДО передачи.
+    #[serde(default)]
+    pub expected_size: u64,
+    /// queued | running | succeeded | failed | cancelled
     pub status: String,
     pub bytes_downloaded: u64,
     pub local_path: Option<String>,
@@ -492,5 +501,27 @@ impl State {
                     && matches!(record.status.as_str(), "queued" | "running")
             })
             .map(|record| record.id.clone())
+    }
+}
+
+impl State {
+    /// Перевести запись из `running` в терминальный статус, только если она
+    /// всё ещё `running`. Возвращает true, если перевод сделан.
+    ///
+    /// ⛔ Гонка: `stalled_running` отдаёт id, а передача может завершиться ДО
+    /// того, как мы до неё доберёмся. Безусловная запись статуса затирала
+    /// `succeeded` на `failed` — скачанный файл объявлялся провалом. Проверка
+    /// статуса и запись его обязаны быть в одной блокировке.
+    pub fn finish_if_running(&self, id: &str, status: &str, error: Option<String>) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return false;
+        };
+        if record.status != "running" {
+            return false;
+        }
+        record.status = status.to_owned();
+        record.error = error;
+        true
     }
 }

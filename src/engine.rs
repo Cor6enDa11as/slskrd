@@ -535,6 +535,7 @@ fn start_download(
         user: user.to_owned(),
         remote_path: remote_path.to_owned(),
         size,
+        expected_size: size,
         status: "queued".to_owned(),
         bytes_downloaded: 0,
         local_path: None,
@@ -553,8 +554,10 @@ fn start_download(
         store.save_state(state);
         return Ok(id);
     }
-    if let Some(failed_id) = state.claim_slot(&id) {
-        return Err(format!("свободных слотов нет (ожидает {failed_id})"));
+    if let Some(holder_id) = state.claim_slot(&id) {
+        // ⛔ `holder_id` — ДЕРЖАТЕЛЬ слота, а не эта запись: имя `failed_id`
+        // читалось так, будто «ожидает» саму отклонённую загрузку.
+        return Err(format!("свободных слотов нет (занят {holder_id})"));
     }
 
     // ⛔ Слот уже занят (claim_slot выше), поэтому отказ библиотеки НЕ должен
@@ -680,9 +683,13 @@ fn start_download(
                                 // попадали в сток и всплывали на разборе вручную.
                                 // Ожидаемый размер — тот, что библиотека сообщила
                                 // в собственных событиях: свой `size` она затирает.
+                                // ⛔ НЕ `size`: библиотека перезаписывает его
+                                // фактически полученным, и оборванная передача
+                                // даёт совпадающие значения — сверка проходит
+                                // впустую. Ориентир — размер из каталога пира.
                                 let expected = state_for_updates
                                     .download(&id_for_updates)
-                                    .map(|record| record.size.max(record.bytes_downloaded))
+                                    .map(|record| record.expected_size.max(record.size).max(record.bytes_downloaded))
                                     .unwrap_or(0);
                                 match verify_download_sized(&file, expected) {
                                     Ok(()) => state_for_updates.bump_completed(),
@@ -1108,20 +1115,25 @@ fn cancel_download(
     } else {
         client.cancel_download(&ask.user, &ask.path)
     };
-    state.update_download(&ask.id, |record| {
-        // ⛔ Отмена — свой статус, а не `failed`: агент иначе не отличит
-        // «я отменил» от «пир не отдал», не разбирая текст ошибки.
-        record.status = "cancelled".to_owned();
-        record.error = Some(if library_had_it {
+    // ⛔ Статус ставим только если запись ещё `running`/`queued`: отмена,
+    // пришедшая уже после завершения, не должна затирать `succeeded`.
+    if matches!(
+        state.download(&ask.id).map(|record| record.status),
+        Some(ref status) if status == "running" || status == "queued"
+    ) {
+        state.update_download(&ask.id, |record| {
+            record.status = "cancelled".to_owned();
+            record.error = Some(if library_had_it {
             "отменено пользователем".to_owned()
         } else if ask.was_queued {
             "отменено пользователем (была в очереди)".to_owned()
         } else {
             // Библиотека уже не знала эту передачу: отменять нечего,
             // но и притворяться, что отменили, нечестно.
-            "отменено пользователем (передача уже не шла)".to_owned()
+                "отменено пользователем (передача уже не шла)".to_owned()
+            });
         });
-    });
+    }
     store.save_state(state);
     Ok(())
 }
@@ -1304,15 +1316,20 @@ fn cancel_stuck(
     store: &Store,
     ask: &DeferredCancel,
 ) -> Result<(), String> {
-    let library_had_it = client.cancel_download(&ask.user, &ask.path);
-    state.update_download(&ask.id, |record| {
-        record.status = "failed".to_owned();
-        record.error = Some(if library_had_it {
+    // ⛔ Передача могла завершиться между `stalled_running` и этой строкой.
+    // `finish_if_running` проверяет статус и меняет его в ОДНОЙ блокировке:
+    // иначе мы затирали `succeeded` на `failed` — файл скачан, а в истории провал.
+    let stopped = state.finish_if_running(
+        &ask.id,
+        "failed",
+        Some(if client.cancel_download(&ask.user, &ask.path) {
             "остановлено: нет прогресса".to_owned()
         } else {
             "остановлено: нет прогресса (передача в библиотеке уже не шла)".to_owned()
-        });
-    });
-    store.save_state(state);
+        }),
+    );
+    if stopped {
+        store.save_state(state);
+    }
     Ok(())
 }
