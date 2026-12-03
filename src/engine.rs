@@ -632,22 +632,32 @@ fn start_download_claimed(
                         total_bytes,
                         ..
                     } => {
-                        state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
+                        // ⛔ Терминальную запись не трогаем ВООБЩЕ: отмена в
+                        // библиотеке асинхронна, и до события Cancelled приходят
+                        // ещё InProgress. Они дописывали байты, и API показывал
+                        // «отменено», но с растущим прогрессом. Проверено живьём.
+                        // Найдено ревью Qwen.
                         state_for_updates.update_download(&id_for_updates, |record| {
-                            // ⛔ Не воскрешаем отменённую: иначе `cancelled`
-                            // возвращается в `running` и снова занимает слот.
                             if record.status == "queued" || record.status == "running" {
                                 record.status = "running".to_owned();
-                            }
-                            record.bytes_downloaded = bytes_downloaded;
-                            // Клиент знает настоящий размер: запрос размера у
-                            // пира отдаётся в total_bytes. Без этого Size
-                            // оставался 0 при вызове без поля size и прогресс
-                            // посчитать было не из чего.
-                            if total_bytes > 0 {
-                                record.size = total_bytes;
+                                record.bytes_downloaded = bytes_downloaded;
+                                // Клиент знает настоящий размер: запрос размера у
+                                // пира отдаётся в total_bytes. Без этого Size
+                                // оставался 0 при вызове без поля size и прогресс
+                                // посчитать было не из чего.
+                                if total_bytes > 0 {
+                                    record.size = total_bytes;
+                                }
+                                // (5) Ориентир для сверки целостности: если
+                                // каталожного размера не было, берём первое
+                                // сообщение пира. Оно не меньше реального файла,
+                                // а сверка ищет именно «короче ожидаемого».
+                                if record.expected_size == 0 && total_bytes > 0 {
+                                    record.expected_size = total_bytes;
+                                }
                             }
                         });
+                        state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
                     }
                     DownloadStatus::Paused {
                         bytes_downloaded,
@@ -743,6 +753,16 @@ fn start_download_claimed(
                                     .download(&id_for_updates)
                                     .map(|record| record.expected_size)
                                     .unwrap_or(0);
+                                if expected == 0 {
+                                    // ⛔ Сверять не с чем: `/download` без `size`
+                                    // парсится как 0, и пир так и не сообщил
+                                    // объём. Молча выдавать «целый» нельзя —
+                                    // это и была дыра, ради которой вводился
+                                    // expected_size. Говорим прямо.
+                                    warn!(
+                                        "[library] {id_for_updates}: размер неизвестен — целостность НЕ проверена"
+                                    );
+                                }
                                 match verify_download_sized(&file, expected) {
                                     Ok(()) => state_for_updates.bump_completed(),
                                     Err(reason) => {
