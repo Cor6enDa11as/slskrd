@@ -587,6 +587,12 @@ fn start_download_claimed(
         }
     }
 
+    // ⛔ Отметку прогресса ставим ДО `client.download`: запись уже `running`
+    // (слот занят), и если библиотека зависнет прямо в этом вызове, отчёт
+    // простоя не увидит запись вовсе — она не попадёт в `progress`, а
+    // `stalled_running` смотрит только те, что там есть. Найдено ревью ChatGPT.
+    state.note_progress(&id, 0);
+
     // ⛔ Слот уже занят (claim_slot выше), поэтому отказ библиотеки НЕ должен
     // просто возвращать Err: запись осталась бы `running` вне очереди, висела
     // в лимите навсегда и занимала место среди max_active_downloads. Живой
@@ -1217,6 +1223,9 @@ fn cancel_download(
         CancelOutcome::NotFound => return Err("загрузка не найдена".to_owned()),
         CancelOutcome::Cancelled => {}
     }
+    // ⛔ Отменённую запись надо вынуть из очереди: иначе элемент переживает
+    // запись и висит мусором. Найдено ревью ChatGPT.
+    state.drop_pending(&ask.id);
     let library_had_it = !ask.was_queued && client.cancel_download(&ask.user, &ask.path);
     let label = if library_had_it {
         "отменено пользователем"

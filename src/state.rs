@@ -300,6 +300,13 @@ impl State {
     /// Поставить загрузку в очередь ожидания.
     pub fn push_pending(&self, id: String, user: String, remote_path: String, size: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // ⛔ Один id — один элемент очереди. Повторная постановка той же
+        // загрузки (агент повторил запрос, или путь reuse + defer) давала два
+        // элемента на одну запись: очередь потом выдавала её дважды, и в
+        // библиотеку уходили две передачи одного файла. Найдено ревью ChatGPT.
+        if inner.pending.iter().any(|entry| entry.0 == id) {
+            return;
+        }
         inner.pending.push((id, user, remote_path, size));
     }
 
