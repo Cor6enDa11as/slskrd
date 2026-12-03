@@ -99,7 +99,12 @@ impl State {
             .downloads
             .iter()
             .filter(|(_, record)| {
-                matches!(record.status.as_str(), "succeeded" | "failed")
+                // ⛔ `cancelled` — тоже терминальный. Без него отменённые
+                // записи не подрезались никогда и история росла без предела.
+                matches!(
+                    record.status.as_str(),
+                    "succeeded" | "failed" | "cancelled"
+                )
             })
             .map(|(id, record)| (id.clone(), record.created_at))
             .collect();
@@ -249,6 +254,9 @@ impl<'a> SlskdDownload<'a> {
             "running" => "InProgress",
             "succeeded" => "Completed, Succeeded",
             "failed" => "Completed, Errored",
+            // ⛔ `cancelled` не был замаплен: slskd-клиенты получали сырое
+            // `cancelled` вместо привычного `Completed, ...`. Найдено ревью Claude.
+            "cancelled" => "Completed, Cancelled",
             other => other,
         };
         let percent = if record.size > 0 {
@@ -318,12 +326,34 @@ impl State {
         if busy >= self.max_active() {
             return None;
         }
-        let entry = inner.pending.remove(0);
-        if let Some(record) = inner.downloads.get_mut(&entry.0) {
-            // Слот занят с этой секунды, даже если передача стартует позже.
-            record.status = "running".to_owned();
+        // ⛔ Элемент очереди может пережить свою запись: её могли отменить,
+        // завершить или она не восстановилась после рестарта. Выдавать такой
+        // элемент нельзя — передача пойдёт ВНЕ лимита слотов и без записи в
+        // истории, а терминальная запись оживёт. Пропускаем мусор в той же
+        // блокировке. Найдено ревью Claude.
+        loop {
+            if inner.pending.is_empty() {
+                return None;
+            }
+            let entry = inner.pending.remove(0);
+            let alive = inner
+                .downloads
+                .get(&entry.0)
+                .is_some_and(|record| record.status == "queued");
+            if !alive {
+                // Без tracing-макроса: модуль состояния от него не зависит.
+                eprintln!(
+                    "[slskrd] очередь: пропускаю запись {} — её нет или она уже не ждёт",
+                    entry.0
+                );
+                continue;
+            }
+            if let Some(record) = inner.downloads.get_mut(&entry.0) {
+                // Слот занят с этой секунды, даже если передача стартует позже.
+                record.status = "running".to_owned();
+            }
+            return Some(entry);
         }
-        Some(entry)
     }
 
     /// Снимок очереди — для сохранения на диск.
@@ -615,4 +645,32 @@ impl State {
 pub enum BeginOutcome {
     Created(String),
     Existing(String),
+}
+
+/// Чем закончилась попытка отмены.
+///
+/// ⛔ Раньше и «отменил», и «уже завершено», и «такой загрузки нет» давали
+/// `Ok(())` — агент считал, что отменил загрузку, которой уже не было.
+/// Найдено ревью Claude.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    AlreadyFinished,
+    NotFound,
+}
+
+impl State {
+    /// Отменить, различая исходы.
+    pub fn cancel_result(&self, id: &str, error: String) -> CancelOutcome {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return CancelOutcome::NotFound;
+        };
+        if record.status != "running" && record.status != "queued" {
+            return CancelOutcome::AlreadyFinished;
+        }
+        record.status = "cancelled".to_owned();
+        record.error = Some(error);
+        CancelOutcome::Cancelled
+    }
 }

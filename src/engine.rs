@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::state::{BeginOutcome, SearchHit, State};
+use crate::state::{BeginOutcome, CancelOutcome, SearchHit, State};
 use crate::store::Store;
 
 /// Команда вместе с меткой постановки в очередь.
@@ -668,19 +668,23 @@ fn start_download_claimed(
                         // запись уже succeeded, файла со старым именем уже нет,
                         // с новым — ещё нет). Поэтому: сначала помечаем успех,
                         // потом до 15 с ищем файл по хвосту имени.
-                        let tail = state_for_updates
+                        // ⛔ Возвращаем признак перехода: если запись уже
+                        // терминальная (отменили или сняли по простою), вся
+                        // постобработка (поиск файла, проверка, completed_total)
+                        // идти НЕ должна — иначе отменённая загрузка засчитается
+                        // успешной. Найдено ревью Claude.
+                        let (transitioned, tail) = state_for_updates
                             .update_download_with(&id_for_updates, |record| {
-                                // ⛔ Если запись уже терминальная (отменили или
-                                // сняли по простою), `Completed` не должен
-                                // переписывать исход: передачу мы убили сами.
-                                if record.status == "queued" || record.status == "running" {
+                                let transitioned =
+                                    record.status == "queued" || record.status == "running";
+                                if transitioned {
                                     record.status = "succeeded".to_owned();
                                 }
                                 if record.size == 0 {
                                     record.size = record.bytes_downloaded;
                                 }
                                 record.bytes_downloaded = record.size;
-                                std::path::Path::new(&record.remote_path)
+                                let tail = std::path::Path::new(&record.remote_path)
                                     .file_name()
                                     .map(|n| {
                                         n.to_string_lossy()
@@ -689,9 +693,16 @@ fn start_download_claimed(
                                             .unwrap_or_default()
                                             .to_owned()
                                     })
-                                    .unwrap_or_default()
+                                    .unwrap_or_default();
+                                (transitioned, tail)
                             })
                             .unwrap_or_default();
+                        if !transitioned {
+                            info!(
+                                "[library] {id_for_updates}: Completed для уже завершённой записи — пропускаю"
+                            );
+                            break;
+                        }
                         let deadline = std::time::Instant::now()
                             + std::time::Duration::from_secs(15);
                         let mut found = None;
@@ -1177,9 +1188,14 @@ fn cancel_download(
     } else {
         "отменено пользователем"
     };
-    if !state.cancel_if_active(&ask.id, label.to_owned()) {
-        // Уже терминальная — библиотеку не трогаем.
-        return Ok(());
+    match state.cancel_result(&ask.id, label.to_owned()) {
+        // Уже терминальная или её нет — библиотеку не трогаем, и не врём,
+        // будто отменили. Найдено ревью Claude.
+        CancelOutcome::AlreadyFinished => {
+            return Err("загрузка уже завершена — отменять нечего".to_owned())
+        }
+        CancelOutcome::NotFound => return Err("загрузка не найдена".to_owned()),
+        CancelOutcome::Cancelled => {}
     }
     let library_had_it = !ask.was_queued && client.cancel_download(&ask.user, &ask.path);
     let label = if library_had_it {

@@ -3,7 +3,7 @@
 //! Все четыре бага жили в «счастливом» расчёте и не ловились тестами,
 //! написанными под уже готовый код.
 
-use slskrd::state::{BeginOutcome, DownloadRecord, State};
+use slskrd::state::{BeginOutcome, CancelOutcome, DownloadRecord, SlskdDownload, State};
 
 fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
     DownloadRecord {
@@ -209,4 +209,67 @@ fn terminal_status_is_not_revived_by_later_events() {
         "running ставится только из running"
     );
     assert_eq!(state.download("отменённая").unwrap().status, "cancelled");
+}
+
+#[test]
+fn cancel_reports_whether_it_actually_happened() {
+    // ⛔ Регрессия (ревью Claude): «отменил», «уже завершено» и «не найдено»
+    // давали одинаковый Ok(()) — агент считал, что отменил загрузку, которой нет.
+    let state = State::default();
+    assert_eq!(
+        state.cancel_result("нет-такой", "отменено".to_owned()),
+        CancelOutcome::NotFound
+    );
+    state.put_download(record("готова", "u", "/p", "succeeded"));
+    assert_eq!(
+        state.cancel_result("готова", "отменено".to_owned()),
+        CancelOutcome::AlreadyFinished
+    );
+    state.put_download(record("идёт", "u", "/p", "running"));
+    assert_eq!(
+        state.cancel_result("идёт", "отменено".to_owned()),
+        CancelOutcome::Cancelled
+    );
+}
+
+#[test]
+fn cancelled_records_are_trimmed_and_mapped() {
+    // ⛔ Регрессия (ревью Claude): отменённые записи не подрезались — история
+    // росла без предела, а slskd-клиенты получали незнакомый `cancelled`.
+    let state = State::default();
+    for i in 0..30 {
+        state.put_download(record(&format!("c{i}"), "u", "/p", "cancelled"));
+    }
+    state.trim_history(10);
+    assert!(
+        state.downloads().len() <= 10,
+        "отменённые обязаны подрезаться"
+    );
+
+    let record = record("x", "u", "/p", "cancelled");
+    assert_eq!(SlskdDownload::of(&record).state, "Completed, Cancelled");
+}
+
+#[test]
+fn queue_skips_entries_without_a_live_record() {
+    // ⛔ Регрессия (ревью Claude): элемент очереди мог пережить свою запись —
+    // передача пошла бы вне лимита слотов и без записи в истории.
+    let state = State::default();
+    state.set_max_active(3);
+    // Элемент очереди без записи.
+    state.push_pending("призрак".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    // Элемент с терминальной записью.
+    state.put_download(record("завершена", "u", "/p", "succeeded"));
+    state.push_pending("завершена".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    // Живая запись.
+    state.put_download(record("живая", "u", "/p", "queued"));
+    state.push_pending("живая".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+
+    let taken = state.take_pending_for_slot();
+    assert_eq!(
+        taken.map(|entry| entry.0),
+        Some("живая".to_owned()),
+        "выдаётся только живая запись"
+    );
+    assert_eq!(state.download("живая").unwrap().status, "running");
 }
