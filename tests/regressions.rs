@@ -122,3 +122,45 @@ fn finishing_a_running_download_works() {
     // Повторный вызов ничего не меняет — статус уже терминальный.
     assert!(!state.finish_if_running("идёт", "failed", None));
 }
+
+#[test]
+fn cancel_does_not_overwrite_a_completed_download() {
+    // ⛔ Регрессия (ревью Gemini): отмена читала статус и писала его двумя
+    // блокировками — между ними ватчер ставил `succeeded`, и успех затирался.
+    let state = State::default();
+    state.put_download(record("готова", "u", "/p", "succeeded"));
+    let changed = state.cancel_if_active("готова", "отменено".to_owned());
+    assert!(!changed, "завершённую отменять нельзя");
+    assert_eq!(state.download("готова").unwrap().status, "succeeded");
+}
+
+#[test]
+fn cancel_transitions_an_active_download_once() {
+    let state = State::default();
+    state.put_download(record("идёт", "u", "/p", "running"));
+    assert!(state.cancel_if_active("идёт", "отменено".to_owned()));
+    assert_eq!(state.download("идёт").unwrap().status, "cancelled");
+    // Повторная отмена ничего не меняет.
+    assert!(!state.cancel_if_active("идёт", "ещё раз".to_owned()));
+}
+
+#[test]
+fn begin_or_reuse_is_atomic_against_duplicates() {
+    // ⛔ Регрессия (ревью Gemini): `find_active` + `put_download` в разных
+    // блокировках давали окно для двух параллельных загрузок одного файла.
+    let state = State::default();
+    let first = state.begin_or_reuse("id1".to_owned(), "pear", "Music\\a.flac", 10);
+    assert_eq!(first, "id1");
+    let second = state.begin_or_reuse("id2".to_owned(), "pear", "Music\\a.flac", 10);
+    assert_eq!(second, "id1", "второй запрос получает id первой загрузки");
+    assert!(state.download("id2").is_none(), "вторая запись не создаётся");
+}
+
+#[test]
+fn begin_or_reuse_starts_a_new_record_after_completion() {
+    let state = State::default();
+    state.begin_or_reuse("id1".to_owned(), "pear", "Music\\a.flac", 10);
+    state.put_download(record("id1", "pear", "Music\\a.flac", "succeeded"));
+    let again = state.begin_or_reuse("id2".to_owned(), "pear", "Music\\a.flac", 10);
+    assert_eq!(again, "id2", "завершённая не блокирует новую загрузку");
+}
