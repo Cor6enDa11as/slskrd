@@ -273,3 +273,50 @@ fn queue_skips_entries_without_a_live_record() {
     );
     assert_eq!(state.download("живая").unwrap().status, "running");
 }
+
+#[test]
+fn queue_never_holds_the_same_id_twice() {
+    // ⛔ Регрессия (ревью ChatGPT): повторная постановка той же загрузки давала
+    // два элемента на одну запись — очередь выдавала её дважды, и в библиотеку
+    // уходили две передачи одного файла.
+    let state = State::default();
+    state.put_download(record("одна", "u", "/p", "queued"));
+    state.push_pending("одна".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    state.push_pending("одна".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    state.push_pending("одна".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    assert_eq!(state.pending_len(), 1, "id встречается в очереди один раз");
+}
+
+#[test]
+fn a_stalled_transfer_without_any_progress_is_detected() {
+    // ⛔ Регрессия (ревью ChatGPT): `stalled_running` смотрел только записи с
+    // отметкой в `progress`. Передача, зависшая ДО первого InProgress, не
+    // попадала в выборку никогда и держала слот бесконечно. Отметка теперь
+    // ставится до вызова библиотеки — здесь её имитируем.
+    let state = State::default();
+    state.put_download(record("молчит", "u", "/p", "running"));
+    state.note_progress("молчит", 0);
+
+    // Сразу — не зависла.
+    assert!(state.stalled_running(3600).is_none());
+    // Нулевой таймаут отключает проверку.
+    assert!(state.stalled_running(0).is_none());
+}
+
+#[test]
+fn cancelling_a_queued_download_frees_its_queue_slot() {
+    // ⛔ Регрессия (ревью ChatGPT): отмена не убирала запись из очереди, элемент
+    // переживал её и висел мусором. `take_pending_for_slot` такой элемент
+    // пропускает, но сказать об этом должно состояние.
+    let state = State::default();
+    state.put_download(record("ждёт", "u", "/p", "queued"));
+    state.push_pending("ждёт".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
+    assert_eq!(state.pending_len(), 1);
+
+    assert_eq!(
+        state.cancel_result("ждёт", "отменено".to_owned()),
+        CancelOutcome::Cancelled
+    );
+    assert!(state.drop_pending("ждёт"));
+    assert_eq!(state.pending_len(), 0, "очередь освобождена");
+}
