@@ -408,10 +408,16 @@ impl State {
             }
             // ⛔ Возвращали id ОТКЛОНЁННОЙ записи — сообщение «ожидает <этот же id>»
             // ничего не сообщало. Возвращаем того, кто реально держит слот.
+            //
+            // ⛔ И не «первого попавшегося»: `HashMap` порядка не гарантирует,
+            // поэтому тот же запрос при тех же данных выдавал РАЗНЫЕ id, а
+            // агент не мог опереться на ответ. Берём самой раннюю по
+            // `created_at` — ответ становится воспроизводимым.
             let holder = inner
                 .downloads
                 .values()
-                .find(|record| record.status == "running")
+                .filter(|record| record.status == "running")
+                .min_by_key(|record| (record.created_at, record.id.as_str()))
                 .map(|record| record.id.clone())
                 .unwrap_or_default();
             return Some(holder);
