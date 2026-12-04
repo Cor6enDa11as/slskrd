@@ -83,12 +83,35 @@ fn interrupted_transfers_are_marked_failed() {
     state.put_download(record("dead", "running"));
     state.put_download(record("alive", "running"));
     state.push_pending("alive".into(), "peer".into(), "alive.flac".into(), 10);
+    // ⛔ `queued` без элемента в очереди — заготовка, прерванная остановкой:
+    // до правки такая запись висела в `queued` навсегда (живой прогон).
+    state.put_download(record("orphan", "queued"));
+    state.put_download(record("queued-ok", "queued"));
+    state.push_pending("queued-ok".into(), "peer".into(), "queued.flac".into(), 10);
 
     let failed = state.fail_interrupted();
 
-    assert_eq!(failed, 1, "только та, которой нет в очереди");
+    let statuses: Vec<_> = ["dead", "alive", "orphan", "queued-ok"]
+        .iter()
+        .map(|id| (id.to_string(), state.download(id).map(|r| r.status)))
+        .collect();
+    assert_eq!(failed, 2, "состояния после старта: {statuses:?}");
+    assert_eq!(
+        state.download("queued-ok").unwrap().status,
+        "queued",
+        "запись с элементом в очереди восстанавливается, а не убивается"
+    );
     assert_eq!(state.download("dead").unwrap().status, "failed");
-    assert_eq!(state.download("alive").unwrap().status, "running");
+    assert_eq!(
+        state.download("alive").unwrap().status,
+        "running",
+        "элемент в очереди есть — запись восстанавливается как была"
+    );
+    assert_eq!(
+        state.download("orphan").unwrap().status,
+        "failed",
+        "заготовка в queued не должна висеть вечно"
+    );
 }
 
 #[test]
