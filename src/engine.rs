@@ -46,6 +46,8 @@ pub enum Command {
     DownloadBest {
         query: String,
         want_lossless: bool,
+        /// Пиры, от которых НЕ брать файл: их передача только что сорвалась.
+        avoid: Vec<String>,
         reply: std::sync::mpsc::Sender<Result<String, String>>,
     },
     Shutdown,
@@ -438,9 +440,11 @@ fn run_engine(
             Command::DownloadBest {
                 query,
                 want_lossless,
+                avoid,
                 reply,
             } => {
-                let result = pick_and_start(&mut client, &state, &store, &config, &query, want_lossless);
+                let result =
+                    pick_and_start(&mut client, &state, &store, &config, &query, want_lossless, &avoid);
                 let _ = reply.send(result);
             }
             Command::Retry { id, reply } => {
@@ -842,9 +846,20 @@ fn pick_and_start(
     config: &Config,
     query: &str,
     want_lossless: bool,
+    avoid: &[String],
 ) -> Result<String, String> {
     let hits = search(client, query, config)?;
-    let mut usable: Vec<_> = hits.into_iter().filter(|h| h.free_slot).collect();
+    let mut usable: Vec<_> = hits
+        .into_iter()
+        .filter(|h| h.free_slot)
+        // ⛔ Пир, только что не отдавший файл (`The user went offline`,
+        // `Overwhelmed with requests`), оказывается первым и по слоту, и по
+        // скорости — и автоподбор звал его снова, тратя на провал ещё 15 с.
+        // Агент, который сам повторяет fetch после transfer_failed, получал
+        // ТУ ЖЕ загрузку. Найдено ревью Claude («может ли новый fetch взять
+        // того же пира») — да, мог.
+        .filter(|h| !avoid.iter().any(|name| name == &h.user))
+        .collect();
     // ⛔ Порядок ответов сетевого поиска — это порядок прихода пакетов, а не
     // качество пира: `search()` сортирует, но фильтр `free_slot` и потери при
     // отборе перемешивают. Прежде брались ПЕРВЫЕ три — фактически случайные.
@@ -982,6 +997,20 @@ impl Engine {
     /// (`tokio::spawn`) — значит держать блокировку в tokio-воркере.
     #[allow(clippy::needless_pass_by_value)]
     pub fn download_best(&self, query: String, want_lossless: bool) -> Result<String, String> {
+        self.download_best_avoiding(query, want_lossless, Vec::new())
+    }
+
+    /// То же, но с запретом на пиров: их передача только что сорвалась.
+    ///
+    /// `avoid` не бывает пустым на бесконечное время: `/api/fetch` кладёт туда
+    /// пиров из недавних `failed` по этому же треку. Пустой список — обычный
+    /// автоподбор, поведение прежнее.
+    pub fn download_best_avoiding(
+        &self,
+        query: String,
+        want_lossless: bool,
+        avoid: Vec<String>,
+    ) -> Result<String, String> {
         let (reply, rx) = std::sync::mpsc::channel();
         // Через канал движка: поиск и старт загрузки должны идти в его потоке,
         // а не в tokio-воркере (иначе ватчер остаётся с мёртвым соединением).
@@ -990,6 +1019,7 @@ impl Engine {
             Command::DownloadBest {
                 query,
                 want_lossless,
+                avoid,
                 reply,
             },
         )?;

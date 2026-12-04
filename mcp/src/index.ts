@@ -54,17 +54,28 @@ async function api<T = Json>(
     try {
       body = JSON.parse(text);
     } catch {
-      body = { error: text.slice(0, 500) };
+      // ⛔ Не-JSON при 2xx раньше уезжал агенту как {ok: true, error: "<html>"}
+      // — типичный случай «SLSKRD_URL указывает на чужой сервис». Молчаливый
+      // успех здесь дороже ошибки. Найдено ревью Claude.
+      throw Object.assign(new Error(`не JSON в ответе ${path}: ${text.slice(0, 200)}`), {
+        code: "bad_response",
+        retryable: false,
+        status: response.status,
+      });
     }
     if (!response.ok) {
       const detail = body as Json;
+      // ⛔ `>= 500` не покрывает 429: демон (и любой посредник) отвечает так
+      // при «одна операция за раз» — это временно, повтор после паузы
+      // правильнее, чем смена стратегии. Найдено ревью Gemini.
+      const { error: _error, code: _code, retryable: _retryable, ...rest } = detail;
       throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
         code: detail.code ?? "http_error",
-        // ⛔ `>= 500` не покрывает 429: демон (и любой посредник) отвечает так
-        // при «одна операция за раз» — это временно, повтор после паузы
-        // правильнее, чем смена стратегии. Найдено ревью Gemini.
         retryable: detail.retryable ?? isRetryableStatus(response.status),
         status: response.status,
+        // Всё, что демон прислал сверх текста ошибки (id, state, query) —
+        // агенту нужно: без id он не может ни проверить, ни повторить.
+        detail: rest,
       });
     }
     return body as T;
@@ -75,12 +86,37 @@ async function api<T = Json>(
 
 /** Uniform failure shape: what happened, whether to try again, what to do. */
 function failure(error: unknown) {
-  const e = error as { message?: string; code?: string; retryable?: boolean };
+  const e = error as {
+    message?: string;
+    code?: string | number;
+    retryable?: boolean;
+    detail?: Record<string, unknown>;
+  };
+  // ⛔ `AbortError` приходит с ЧИСЛОВЫМ code (20) от DOMException, а отказ
+  // соединения — с code `ECONNREFUSED` или вовсе без него: агент видел
+  // "code": 20 без подсказки и бросал задачу. Плюс для POST после таймаута
+  // неизвестно, создана ли загрузка. Найдено ревью Claude.
+  const raw = String(e.code ?? "");
+  const timedOut = e.message === "This operation was aborted" || raw === "20";
+  const unreachable =
+    raw === "ECONNREFUSED" || raw === "ENOTFOUND" || raw === "ECONNRESET" || raw === "fetch failed";
+  const code = timedOut ? "timeout" : unreachable ? "daemon_unreachable" : e.code ?? "error";
+  const retryable = e.retryable ?? (timedOut || unreachable);
+  // Тело ответа демона может нести id/state (fetch: failed) — их НЕЛЬЗЯ
+  // терять: иначе агент не может ни проверить, ни повторить именно её.
   const text = JSON.stringify({
     ok: false,
     error: e.message ?? String(error),
-    code: e.code ?? "error",
-    retryable: e.retryable ?? false,
+    code,
+    retryable,
+    ...(e.detail ?? {}),
+    ...(timedOut || unreachable
+      ? {
+          hint:
+            "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
+            " (или slskrd_stats) прежде чем повторять.",
+        }
+      : {}),
   });
   return { content: [{ type: "text" as const, text }], isError: true };
 }
@@ -145,7 +181,8 @@ server.registerTool(
         ...body,
         hint:
           "Download with slskrd_fetch, or start this exact candidate with " +
-          "slskrd_download using `user` and `path`.",
+          "slskrd_download using `user`, `path` AND `size` — omitting size " +
+          "switches off the length check, so a truncated file can look complete.",
       });
     } catch (error) {
       return failure(error);
@@ -219,7 +256,15 @@ server.registerTool(
     inputSchema: {
       user: z.string().describe("Peer username, as returned by slskrd_search"),
       path: z.string().describe("Remote file path, as returned by slskrd_search"),
-      size: z.number().int().optional().describe("File size in bytes (enables progress)"),
+      size: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe(
+          "File size in bytes, as returned by slskrd_search. Pass it: without a size the " +
+            "daemon cannot verify the downloaded length (progress and integrity check)",
+        ),
     },
   },
   async ({ user, path, size }) => {
