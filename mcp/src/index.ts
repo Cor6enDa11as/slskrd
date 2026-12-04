@@ -20,8 +20,16 @@ import { z } from "zod";
 const env = process.env;
 const BASE = (env.SLSKRD_URL ?? "http://127.0.0.1:5030").replace(/\/+$/, "");
 const TOKEN = env.SLSKRD_API_TOKEN ?? "";
+/** Худший случай подбора в `/api/fetch` (секунды): 3 кандидата, по 15 с +
+ *  один поиск 15 с. Выходит 60; запас держим на стороне вызова. */
+const WORST_CASE_PICK_SECONDS = 60;
 
 type Json = Record<string, unknown>;
+
+/** HTTP-код без явного `retryable` в теле: временная это беда или нет. */
+function isRetryableStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
 
 async function api<T = Json>(
   path: string,
@@ -52,7 +60,10 @@ async function api<T = Json>(
       const detail = body as Json;
       throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
         code: detail.code ?? "http_error",
-        retryable: detail.retryable ?? response.status >= 500,
+        // ⛔ `>= 500` не покрывает 429: демон (и любой посредник) отвечает так
+        // при «одна операция за раз» — это временно, повтор после паузы
+        // правильнее, чем смена стратегии. Найдено ревью Gemini.
+        retryable: detail.retryable ?? isRetryableStatus(response.status),
         status: response.status,
       });
     }
@@ -98,7 +109,10 @@ server.registerTool(
         .min(1)
         .max(200)
         .optional()
-        .describe("How many candidates to return (default 10)"),
+        .describe(
+          "How many of the BEST candidates to return (default 10) — filtered, deduped " +
+            "and ranked before the cut, so a larger limit does not change the order",
+        ),
       lossless_only: z
         .boolean()
         .optional()
@@ -147,8 +161,9 @@ server.registerTool(
     title: "Find and download a track",
     description:
       "One call: search the network, pick the best peer and download the file. " +
-      "Waits up to `wait_seconds` and answers either {state:'done', path, size} or " +
-      "{state:'pending', id, next} which you complete with slskrd_download_status. " +
+      "Waits up to `wait_seconds` and answers one of: {state:'done', path, size}; " +
+      "{state:'downloading', status, id} — the pick ALREADY happened, finish it with " +
+      "slskrd_download_status instead of calling fetch again. " +
       "Use this instead of search+download when you only need the file.",
     inputSchema: {
       query: z.string().describe("Artist and title, e.g. 'Korn Blind'"),
@@ -177,7 +192,12 @@ server.registerTool(
             wait_seconds: wait_seconds ?? 60,
           }),
         },
-        (wait_seconds ?? 60) * 1000 + 30_000,
+        // ⛔ Подбор у демона — не «до минуты», как писал комментарий в api.rs:
+        // `search_timeout` (15 с) × до трёх кандидатов × 15 с ожидания старта =
+        // до ~60 с ДО первого байта. При `wait_seconds = 0` прежние 30 с рвали
+        // соединение ровно на 30-й секунде, и агент терял уже выданный id.
+        // Теперь бюджет покрывает худший подбор + ожидание пользователя.
+        (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 60)) * 1000 + 15_000,
       );
       return success({ ok: true, ...(body as Json) });
     } catch (error) {
@@ -212,7 +232,8 @@ server.registerTool(
         ok: true,
         ...(body as Json),
         next: `/api/downloads/${(body as Json).downloadId}`,
-        hint: "Poll with slskrd_download_status.",
+        poll_after_seconds: 3,
+        hint: "Poll with slskrd_download_status using `downloadId`.",
       });
     } catch (error) {
       return failure(error);
@@ -228,7 +249,8 @@ server.registerTool(
     title: "Download status",
     description:
       "State of one download by id: State, BytesTransferred, Size, PercentComplete, ErrorMessage. " +
-      "Finished downloads are 'Completed, Succeeded' or 'Completed, Errored'.",
+      "Finished downloads read 'Completed, <Succeeded|Errored|Cancelled>' — anything starting " +
+      "with 'Completed' is final: stop polling. 'Queued, Remotely' / 'InProgress' are not.",
     inputSchema: { id: z.string().describe("Download id") },
     annotations: { readOnlyHint: true },
   },
@@ -249,7 +271,9 @@ server.registerTool(
   {
     title: "Recent downloads",
     description:
-      "Recent download records, newest last. With `only_active` shows only transfers in flight.",
+      "Recent download records, newest last. With `only_active` shows only transfers in flight. " +
+      "`total` is how many records exist; when it is larger than `returned`, older ones " +
+      "are out of the window — raise `limit` before concluding a download never existed.",
     inputSchema: {
       only_active: z.boolean().optional().describe("Only queued/running transfers"),
       limit: z.number().int().min(1).max(200).optional().describe("Default 20"),
@@ -258,7 +282,15 @@ server.registerTool(
   },
   async ({ only_active, limit }) => {
     try {
-      const body = (await api("/api/downloads")) as { downloads?: Json[] };
+      // ⛔ Фильтр `only_active` считается ЗДЕСЬ, поэтому окно нужно брать шире
+      // запрошенного: срез до фильтра мог вернуть пусто, хотя активные
+      // передачи были. Демон умеет `?limit=`, но история бывает длинной —
+      // предпочтение отдаём его сортировке по времени, а не своему срезу.
+      const wanted = limit ?? 20;
+      const body = (await api(
+        `/api/downloads?limit=${only_active ? 10000 : Math.max(wanted, 1)}`,
+      )) as { downloads?: Json[]; total?: number };
+      const total = body.total ?? body.downloads?.length ?? 0;
       let rows = body.downloads ?? [];
       if (only_active) {
         rows = rows.filter((row) => {
@@ -266,8 +298,16 @@ server.registerTool(
           return state.startsWith("InProgress") || state.startsWith("Queued");
         });
       }
-      rows = rows.slice(-(limit ?? 20));
-      return success({ ok: true, returned: rows.length, downloads: rows });
+      rows = rows.slice(-wanted);
+      // `total` и `truncated` едут наружу: молчаливый срез агент принимает
+      // за полную историю и ищет в ней загрузку, которой там нет.
+      return success({
+        ok: true,
+        returned: rows.length,
+        total,
+        truncated: rows.length < total,
+        downloads: rows,
+      });
     } catch (error) {
       return failure(error);
     }
