@@ -911,6 +911,9 @@ fn pick_and_start(
             candidate.size,
             false,
         )?;
+        // Запоминаем запрос: по нему следующий автоподбор поймёт, чьи провалы
+        // относятся к этому треку (см. `DownloadRecord::query`).
+        state.set_query(&id, query);
         info!(
             "[autopick] {}/{}{} ({} байт) -> {id}",
             n + 1,
