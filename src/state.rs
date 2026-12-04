@@ -49,6 +49,8 @@ pub struct SearchHit {
 
 #[derive(Default)]
 pub struct Inner {
+    /// Completed received; keep the slot and protect validation from cancellation.
+    pub finalizing: std::collections::HashSet<String>,
     pub downloads: HashMap<String, DownloadRecord>,
     /// Очередь ожидающих слотов: (id, user, remote_path, size).
     pub pending: Vec<(String, String, String, u64)>,
@@ -538,6 +540,7 @@ impl State {
             .downloads
             .iter()
             .filter(|(_, record)| record.status == "running")
+            .filter(|(id, _)| !inner.finalizing.contains(*id))
             .filter(|(id, _)| {
                 inner
                     .progress
@@ -547,6 +550,20 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         (!stalled.is_empty()).then_some(stalled)
+    }
+
+    /// Atomically claim post-transfer validation, without publishing success.
+    pub fn begin_finalization(&self, id: &str) -> Option<DownloadRecord> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let record = inner.downloads.get(id)?.clone();
+        if !matches!(record.status.as_str(), "queued" | "running") || !inner.finalizing.insert(id.to_owned()) {
+            return None;
+        }
+        Some(record)
+    }
+
+    pub fn end_finalization(&self, id: &str) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).finalizing.remove(id);
     }
 
     pub fn bump_completed(&self) {
@@ -603,6 +620,7 @@ impl State {
     /// статуса и запись его обязаны быть в одной блокировке.
     pub fn finish_if_running(&self, id: &str, status: &str, error: Option<String>) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return false; }
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
@@ -624,6 +642,7 @@ impl State {
     /// и отмена затирала успех. Найдено ревью Gemini.
     pub fn cancel_if_active(&self, id: &str, error: String) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return false; }
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
@@ -717,6 +736,7 @@ impl State {
     /// Отменить, различая исходы.
     pub fn cancel_result(&self, id: &str, error: String) -> CancelOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return CancelOutcome::AlreadyFinished; }
         let Some(record) = inner.downloads.get_mut(id) else {
             return CancelOutcome::NotFound;
         };
