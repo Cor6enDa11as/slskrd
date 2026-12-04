@@ -104,6 +104,7 @@ function failure(error: unknown) {
     message?: string;
     code?: string | number;
     retryable?: boolean;
+    hint?: string;
     detail?: Record<string, unknown>;
   };
   // ⛔ `AbortError` приходит с ЧИСЛОВЫМ code (20) от DOMException, а отказ
@@ -124,13 +125,15 @@ function failure(error: unknown) {
     code,
     retryable,
     ...(e.detail ?? {}),
-    ...(timedOut || unreachable
-      ? {
-          hint:
-            "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
-            " (или slskrd_stats) прежде чем повторять.",
-        }
-      : {}),
+    ...(e.hint
+      ? { hint: e.hint }
+      : timedOut || unreachable
+        ? {
+            hint:
+              "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
+              " (или slskrd_stats) прежде чем повторять.",
+          }
+        : {}),
   });
   return { content: [{ type: "text" as const, text }], isError: true };
 }
@@ -157,7 +160,10 @@ server.registerTool(
         .number()
         .int()
         .min(1)
-        .max(200)
+        // ⛔ Демон принимает до 5000 (`MAX_SEARCH_LIMIT`) — потолок 200 здесь
+        // валил пакетный запрос ДО похода к демону и заставлял агента дробить
+        // работу на 25 вызовов. Найдено ревью Kimi.
+        .max(5000)
         .optional()
         .describe(
           "How many of the BEST candidates to return (default 10) — filtered, deduped " +
@@ -233,7 +239,10 @@ server.registerTool(
         .min(0)
         .max(300)
         .optional()
-        .describe("How long to wait for completion before returning an id (default 60)"),
+        .describe(
+          "How long to wait for the TRANSFER once a peer is picked (default 30, the daemon's " +
+            "own default). The pick itself (up to ~60 s) is added on top",
+        ),
     },
   },
   async ({ query, lossless, wait_seconds }) => {
@@ -245,7 +254,9 @@ server.registerTool(
           body: JSON.stringify({
             query,
             lossless: lossless ?? true,
-            wait_seconds: wait_seconds ?? 60,
+            // Дефолт — как у демона (default_fetch_wait = 30), а не 60:
+            // один источник истины. Подбор к этому сроку не относится.
+            wait_seconds: wait_seconds ?? 30,
           }),
         },
         // ⛔ Подбор у демона — не «до минуты», как писал комментарий в api.rs:
@@ -253,11 +264,19 @@ server.registerTool(
         // до ~60 с ДО первого байта. При `wait_seconds = 0` прежние 30 с рвали
         // соединение ровно на 30-й секунде, и агент терял уже выданный id.
         // Теперь бюджет покрывает худший подбор + ожидание пользователя.
-        (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 60)) * 1000 + 15_000,
+        (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 30)) * 1000 + 15_000,
       );
       return success({ ok: true, ...(body as Json) });
     } catch (error) {
-      return failure(error);
+      const e = error as { code?: string };
+      // transfer_failed помечен retryable, но правильный повтор — не второй
+      // fetch (тот же поиск, слот, возможно тот же пир), а retry на ДРУГОМ
+      // пире. Подсказку даём сразу, чтобы агент не изобретал цикл.
+      const hint =
+        e.code === "transfer_failed"
+          ? "Retry with slskrd_retry (<id>) — it picks another peer; a new fetch repeats the search."
+          : undefined;
+      return failure(hint ? Object.assign(error as object, { hint }) : error);
     }
   },
 );
@@ -402,6 +421,37 @@ server.registerTool(
   },
 );
 
+// ── retry on another peer ──────────────────────────────────────────────────
+
+server.registerTool(
+  "slskrd_retry",
+  {
+    title: "Retry a failed download on another peer",
+    description:
+      "Re-run a FAILED download by searching for the same track and picking a DIFFERENT peer. " +
+      "This is the right move after a transfer_failed: a new slskrd_fetch would search, spend " +
+      "a slot and possibly pick the same peer again, leaving the failed record dead. " +
+      "Returns a new id; the old record points at it. Only works on a 'failed' record.",
+    inputSchema: {
+      id: z.string().describe("Id of the failed download (from slskrd_fetch / slskrd_downloads)"),
+    },
+  },
+  async ({ id }) => {
+    try {
+      const body = await api(`/api/downloads/${encodeURIComponent(id)}/retry`, { method: "POST" });
+      return success({
+        ok: true,
+        ...(body as Json),
+        next_tool: "slskrd_download_status",
+        next_args: { id: String((body as Json).downloadId) },
+        hint: "The new download has its own id — poll that one, not the failed record.",
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
 // ── stats ──────────────────────────────────────────────────────────────────
 
 server.registerTool(
@@ -410,7 +460,8 @@ server.registerTool(
     title: "Daemon health",
     description:
       "Uptime, thread count, memory, active/pending/total downloads and the last error. " +
-      "Call it first when something looks wrong, or before starting a batch.",
+      "Call it first when something looks wrong, or before starting a batch. " +
+      "`version` is the DAEMON's version — compare it, not this adapter's.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
   },
