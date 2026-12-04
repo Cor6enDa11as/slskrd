@@ -16,6 +16,7 @@ fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
         bytes_downloaded: 0,
         local_path: None,
         error: None,
+        query: None,
         created_at: 0,
     }
 }

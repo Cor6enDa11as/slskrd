@@ -18,6 +18,7 @@ fn record(id: &str, created_at: u64) -> DownloadRecord {
         bytes_downloaded: 1,
         local_path: None,
         error: None,
+        query: None,
         created_at,
     }
 }

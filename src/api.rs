@@ -280,12 +280,21 @@ fn recent_failures_for(state: &slskrd::state::State, query: &str) -> Vec<String>
     // `created_at` — время ПОСТАНОВКИ, а не провала: запись, провисевшая в
     // очереди час, «свежая» по созданию и мёртвая по опыту.
     const RECENT_RECORDS: usize = 25;
+    // ⛔ Сравнивать с ПУТЁМ пира нельзя: запрос «korn blind» в пути
+    // `music\\Korn\\1994 - Korn\\01 Blind.flac` подстрокой не встречается, и
+    // запрет оказывался пустым (проверено на живой истории: 53 провала, 0
+    // совпадений). Сравниваем с тем запросом, которым загрузку нашли.
     let needle = query.to_ascii_lowercase();
     let mut candidates: Vec<_> = state
         .downloads()
         .into_iter()
         .filter(|record| record.status == "failed")
-        .filter(|record| record.remote_path.to_ascii_lowercase().contains(&needle))
+        .filter(|record| {
+            record
+                .query
+                .as_deref()
+                .is_some_and(|q| q.to_ascii_lowercase() == needle)
+        })
         .collect();
     candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at));
     let mut peers: Vec<String> = candidates
