@@ -20,8 +20,47 @@ import { z } from "zod";
 const env = process.env;
 const BASE = (env.SLSKRD_URL ?? "http://127.0.0.1:5030").replace(/\/+$/, "");
 const TOKEN = env.SLSKRD_API_TOKEN ?? "";
+/** Худший случай подбора в `/api/fetch` (секунды): 3 кандидата, по 15 с +
+ *  один поиск 15 с. Выходит 60; запас держим на стороне вызова. */
+const WORST_CASE_PICK_SECONDS = 60;
+/** Сколько кандидатов отдавать, если агент не просил иначе. */
+const DEFAULT_SEARCH_LIMIT = 10;
+/** Потолок демона: `MAX_SEARCH_LIMIT` в его коде. */
+const MAX_SEARCH_LIMIT = 5000;
+/** Сколько записей истории по умолчанию. */
+const DEFAULT_DOWNLOADS_LIMIT = 20;
+/** Окно истории, когда фильтр `only_active` считает сам адаптер. */
+const ACTIVE_SCAN_LIMIT = 10_000;
 
 type Json = Record<string, unknown>;
+
+/** HTTP-код без явного `retryable` в теле: временная это беда или нет. */
+function isRetryableStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
+
+/** Код ошибки по HTTP-статусу, когда демон не прислал свой. */
+function codeForStatus(status: number): string {
+  if (status === 401 || status === 403) return "unauthorized";
+  if (status === 404) return "not_found";
+  if (status === 400) return "bad_request";
+  if (status === 409) return "conflict";
+  if (status === 429) return "rate_limited";
+  if (status >= 500) return "daemon_error";
+  return "http_error";
+}
+
+/** Id из ответа демона, либо протокольная ошибка вместо строки "undefined". */
+function requireDownloadId(body: unknown): string {
+  const id = (body as Json | null)?.downloadId;
+  if (typeof id !== "string" || id.length === 0) {
+    throw Object.assign(
+      new Error("демон принял запрос, но не вернул downloadId — id получить нечем"),
+      { code: "bad_response", retryable: false },
+    );
+  }
+  return id;
+}
 
 async function api<T = Json>(
   path: string,
@@ -31,11 +70,12 @@ async function api<T = Json>(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...(init.headers as Record<string, string> | undefined),
-    };
-    if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+    // ⛔ `as Record<string, string>` терял `Headers` и массив пар — оставался
+    // пустой объект, и заголовки уходили в никуда. Ни один вызов сейчас их не
+    // передаёт, но «тихо пропало» — худший вариант для будущего кода.
+    const headers = new Headers(init.headers);
+    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    if (TOKEN && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${TOKEN}`);
     const response = await fetch(`${BASE}${path}`, {
       ...init,
       headers,
@@ -46,14 +86,31 @@ async function api<T = Json>(
     try {
       body = JSON.parse(text);
     } catch {
-      body = { error: text.slice(0, 500) };
+      // ⛔ Не-JSON при 2xx раньше уезжал агенту как {ok: true, error: "<html>"}
+      // — типичный случай «SLSKRD_URL указывает на чужой сервис». Молчаливый
+      // успех здесь дороже ошибки. Найдено ревью Claude.
+      throw Object.assign(new Error(`не JSON в ответе ${path}: ${text.slice(0, 200)}`), {
+        code: "bad_response",
+        retryable: false,
+        status: response.status,
+      });
     }
     if (!response.ok) {
       const detail = body as Json;
+      // ⛔ `>= 500` не покрывает 429: демон (и любой посредник) отвечает так
+      // при «одна операция за раз» — это временно, повтор после паузы
+      // правильнее, чем смена стратегии. Найдено ревью Gemini.
+      const { error: _error, code: _code, retryable: _retryable, ...rest } = detail;
       throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
-        code: detail.code ?? "http_error",
-        retryable: detail.retryable ?? response.status >= 500,
+        // ⛔ Общий `http_error` склеивал «неверный токен» (чинить конфиг),
+        // «id не найден» (прекратить опрос) и «демон занят» (подождать) в один
+        // код — агент реагировал на все три одинаково. Найдено ревью Qwen.
+        code: detail.code ?? codeForStatus(response.status),
+        retryable: detail.retryable ?? isRetryableStatus(response.status),
         status: response.status,
+        // Всё, что демон прислал сверх текста ошибки (id, state, query) —
+        // агенту нужно: без id он не может ни проверить, ни повторить.
+        detail: rest,
       });
     }
     return body as T;
@@ -64,12 +121,40 @@ async function api<T = Json>(
 
 /** Uniform failure shape: what happened, whether to try again, what to do. */
 function failure(error: unknown) {
-  const e = error as { message?: string; code?: string; retryable?: boolean };
+  const e = error as {
+    message?: string;
+    code?: string | number;
+    retryable?: boolean;
+    hint?: string;
+    detail?: Record<string, unknown>;
+  };
+  // ⛔ `AbortError` приходит с ЧИСЛОВЫМ code (20) от DOMException, а отказ
+  // соединения — с code `ECONNREFUSED` или вовсе без него: агент видел
+  // "code": 20 без подсказки и бросал задачу. Плюс для POST после таймаута
+  // неизвестно, создана ли загрузка. Найдено ревью Claude.
+  const raw = String(e.code ?? "");
+  const timedOut = e.message === "This operation was aborted" || raw === "20";
+  const unreachable =
+    raw === "ECONNREFUSED" || raw === "ENOTFOUND" || raw === "ECONNRESET" || raw === "fetch failed";
+  const code = timedOut ? "timeout" : unreachable ? "daemon_unreachable" : e.code ?? "error";
+  const retryable = e.retryable ?? (timedOut || unreachable);
+  // Тело ответа демона может нести id/state (fetch: failed) — их НЕЛЬЗЯ
+  // терять: иначе агент не может ни проверить, ни повторить именно её.
   const text = JSON.stringify({
     ok: false,
     error: e.message ?? String(error),
-    code: e.code ?? "error",
-    retryable: e.retryable ?? false,
+    code,
+    retryable,
+    ...(e.detail ?? {}),
+    ...(e.hint
+      ? { hint: e.hint }
+      : timedOut || unreachable
+        ? {
+            hint:
+              "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
+              " (или slskrd_stats) прежде чем повторять.",
+          }
+        : {}),
   });
   return { content: [{ type: "text" as const, text }], isError: true };
 }
@@ -96,9 +181,15 @@ server.registerTool(
         .number()
         .int()
         .min(1)
-        .max(200)
+        // ⛔ Демон принимает до 5000 (`MAX_SEARCH_LIMIT`) — потолок 200 здесь
+        // валил пакетный запрос ДО похода к демону и заставлял агента дробить
+        // работу на 25 вызовов. Найдено ревью Kimi.
+        .max(MAX_SEARCH_LIMIT)
         .optional()
-        .describe("How many candidates to return (default 10)"),
+        .describe(
+          "How many of the BEST candidates to return (default 10) — filtered, deduped " +
+            "and ranked before the cut, so a larger limit does not change the order",
+        ),
       lossless_only: z
         .boolean()
         .optional()
@@ -120,8 +211,13 @@ server.registerTool(
         method: "POST",
         body: JSON.stringify({
           query,
-          limit: limit ?? 10,
-          dedupe: dedupe ?? true,
+          limit: limit ?? DEFAULT_SEARCH_LIMIT,
+          // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
+          // `#[serde(default)]` = false), а адаптер молча включал dedupe.
+          // Описание подаёт dedupe как опцию — контракт должен совпадать с
+          // демоном, иначе агент теряет других пиров и не знает об этом.
+          // Найдено ревью Gemini и повторно Qwen.
+          dedupe: dedupe ?? false,
           lossless_only: lossless_only ?? false,
           free_slot_only: free_slot_only ?? false,
         }),
@@ -131,7 +227,8 @@ server.registerTool(
         ...body,
         hint:
           "Download with slskrd_fetch, or start this exact candidate with " +
-          "slskrd_download using `user` and `path`.",
+          "slskrd_download using `user`, `path` AND `size` — omitting size " +
+          "switches off the length check, so a truncated file can look complete.",
       });
     } catch (error) {
       return failure(error);
@@ -147,8 +244,9 @@ server.registerTool(
     title: "Find and download a track",
     description:
       "One call: search the network, pick the best peer and download the file. " +
-      "Waits up to `wait_seconds` and answers either {state:'done', path, size} or " +
-      "{state:'pending', id, next} which you complete with slskrd_download_status. " +
+      "Waits up to `wait_seconds` and answers one of: {state:'done', path, size}; " +
+      "{state:'downloading', status, id} — the pick ALREADY happened, finish it with " +
+      "slskrd_download_status instead of calling fetch again. " +
       "Use this instead of search+download when you only need the file.",
     inputSchema: {
       query: z.string().describe("Artist and title, e.g. 'Korn Blind'"),
@@ -162,7 +260,10 @@ server.registerTool(
         .min(0)
         .max(300)
         .optional()
-        .describe("How long to wait for completion before returning an id (default 60)"),
+        .describe(
+          "How long to wait for the TRANSFER once a peer is picked (default 30, the daemon's " +
+            "own default). The pick itself (up to ~60 s) is added on top",
+        ),
     },
   },
   async ({ query, lossless, wait_seconds }) => {
@@ -174,14 +275,29 @@ server.registerTool(
           body: JSON.stringify({
             query,
             lossless: lossless ?? true,
-            wait_seconds: wait_seconds ?? 60,
+            // Дефолт — как у демона (default_fetch_wait = 30), а не 60:
+            // один источник истины. Подбор к этому сроку не относится.
+            wait_seconds: wait_seconds ?? 30,
           }),
         },
-        (wait_seconds ?? 60) * 1000 + 30_000,
+        // ⛔ Подбор у демона — не «до минуты», как писал комментарий в api.rs:
+        // `search_timeout` (15 с) × до трёх кандидатов × 15 с ожидания старта =
+        // до ~60 с ДО первого байта. При `wait_seconds = 0` прежние 30 с рвали
+        // соединение ровно на 30-й секунде, и агент терял уже выданный id.
+        // Теперь бюджет покрывает худший подбор + ожидание пользователя.
+        (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 30)) * 1000 + 15_000,
       );
       return success({ ok: true, ...(body as Json) });
     } catch (error) {
-      return failure(error);
+      const e = error as { code?: string };
+      // transfer_failed помечен retryable, но правильный повтор — не второй
+      // fetch (тот же поиск, слот, возможно тот же пир), а retry на ДРУГОМ
+      // пире. Подсказку даём сразу, чтобы агент не изобретал цикл.
+      const hint =
+        e.code === "transfer_failed"
+          ? "Retry with slskrd_retry (<id>) — it picks another peer; a new fetch repeats the search."
+          : undefined;
+      return failure(hint ? Object.assign(error as object, { hint }) : error);
     }
   },
 );
@@ -199,7 +315,15 @@ server.registerTool(
     inputSchema: {
       user: z.string().describe("Peer username, as returned by slskrd_search"),
       path: z.string().describe("Remote file path, as returned by slskrd_search"),
-      size: z.number().int().optional().describe("File size in bytes (enables progress)"),
+      size: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe(
+          "File size in bytes, as returned by slskrd_search. Pass it: without a size the " +
+            "daemon cannot verify the downloaded length (progress and integrity check)",
+        ),
     },
   },
   async ({ user, path, size }) => {
@@ -211,8 +335,15 @@ server.registerTool(
       return success({
         ok: true,
         ...(body as Json),
-        next: `/api/downloads/${(body as Json).downloadId}`,
-        hint: "Poll with slskrd_download_status.",
+        // ⛔ `next` раньше содержал HTTP-путь демона, который агент вызвать
+        // не может: у него только MCP-инструменты. Найдено ревью Claude и Qwen.
+        // ⛔ `String(undefined)` давал агенту строку "undefined" как id — он
+        // опрашивал несуществующую загрузку и получал 404. Другой демон или
+        // старый бинарь могли ответить 202 без `downloadId`.
+        next_tool: "slskrd_download_status",
+        next_args: { id: requireDownloadId(body) },
+        poll_after_seconds: 3,
+        hint: "Poll with slskrd_download_status using `downloadId`.",
       });
     } catch (error) {
       return failure(error);
@@ -228,7 +359,8 @@ server.registerTool(
     title: "Download status",
     description:
       "State of one download by id: State, BytesTransferred, Size, PercentComplete, ErrorMessage. " +
-      "Finished downloads are 'Completed, Succeeded' or 'Completed, Errored'.",
+      "Finished downloads read 'Completed, <Succeeded|Errored|Cancelled>' — anything starting " +
+      "with 'Completed' is final: stop polling. 'Queued, Remotely' / 'InProgress' are not.",
     inputSchema: { id: z.string().describe("Download id") },
     annotations: { readOnlyHint: true },
   },
@@ -249,25 +381,61 @@ server.registerTool(
   {
     title: "Recent downloads",
     description:
-      "Recent download records, newest last. With `only_active` shows only transfers in flight.",
+      "Recent download records, newest last. With `only_active` shows only transfers in flight. " +
+      "`total` is how many records exist; when it is larger than `returned`, older ones " +
+      "are out of the window — raise `limit` before concluding a download never existed.",
     inputSchema: {
       only_active: z.boolean().optional().describe("Only queued/running transfers"),
-      limit: z.number().int().min(1).max(200).optional().describe("Default 20"),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe(`Default ${DEFAULT_DOWNLOADS_LIMIT}`),
     },
     annotations: { readOnlyHint: true },
   },
   async ({ only_active, limit }) => {
     try {
-      const body = (await api("/api/downloads")) as { downloads?: Json[] };
-      let rows = body.downloads ?? [];
+      // ⛔ Фильтр `only_active` считается ЗДЕСЬ, поэтому окно нужно брать шире
+      // запрошенного: срез до фильтра мог вернуть пусто, хотя активные
+      // передачи были. Демон умеет `?limit=`, но история бывает длинной —
+      // предпочтение отдаём его сортировке по времени, а не своему срезу.
+      const wanted = limit ?? DEFAULT_DOWNLOADS_LIMIT;
+      const body = (await api(
+        `/api/downloads?limit=${only_active ? ACTIVE_SCAN_LIMIT : Math.max(wanted, 1)}`,
+      )) as { downloads?: Json[]; total?: number };
+      const total = body.total ?? body.downloads?.length ?? 0;
+      // ⛔ Демон отдаёт slskd-совместимые `Id/Username/Filename/State` и
+      // рядом родные `id/user/.../status` (`#[serde(flatten)]`): агенту нужен
+      // ОДИН набор, иначе он берёт не то поле и получает undefined. Сводим к
+      // родным полям, оставляя `State` как каноническое состояние.
+      let rows = (body.downloads ?? []).map((row) => ({
+        ...row,
+        id: row.id ?? row.Id,
+        state: row.State ?? (row.status === "cancelled" ? "Completed, Cancelled" : row.status),
+      }));
       if (only_active) {
         rows = rows.filter((row) => {
-          const state = String(row.State ?? "");
+          const state = String(row.state ?? "");
           return state.startsWith("InProgress") || state.startsWith("Queued");
         });
       }
-      rows = rows.slice(-(limit ?? 20));
-      return success({ ok: true, returned: rows.length, downloads: rows });
+      rows = rows.slice(-wanted);
+      // `total` и `truncated` едут наружу: молчаливый срез агент принимает
+      // за полную историю и ищет в ней загрузку, которой там нет.
+      return success({
+        ok: true,
+        returned: rows.length,
+        total,
+        // ⛔ `truncated` считается по ШИРИНЕ ЗАПРОШЕННОГО ОКНА, а не по
+        // `total`: при `only_active` из 200 записей активных может быть 2, и
+        // сравнение с `total` врало бы «всё показано», хотя окно заведомо
+        // шире не станет. Найдено на живом прогоне.
+        truncated: only_active ? false : rows.length < total,
+        downloads: rows,
+      });
     } catch (error) {
       return failure(error);
     }
@@ -295,6 +463,37 @@ server.registerTool(
   },
 );
 
+// ── retry on another peer ──────────────────────────────────────────────────
+
+server.registerTool(
+  "slskrd_retry",
+  {
+    title: "Retry a failed download on another peer",
+    description:
+      "Re-run a FAILED download by searching for the same track and picking a DIFFERENT peer. " +
+      "This is the right move after a transfer_failed: a new slskrd_fetch would search, spend " +
+      "a slot and possibly pick the same peer again, leaving the failed record dead. " +
+      "Returns a new id; the old record points at it. Only works on a 'failed' record.",
+    inputSchema: {
+      id: z.string().describe("Id of the failed download (from slskrd_fetch / slskrd_downloads)"),
+    },
+  },
+  async ({ id }) => {
+    try {
+      const body = await api(`/api/downloads/${encodeURIComponent(id)}/retry`, { method: "POST" });
+      return success({
+        ok: true,
+        ...(body as Json),
+        next_tool: "slskrd_download_status",
+        next_args: { id: requireDownloadId(body) },
+        hint: "The new download has its own id — poll that one, not the failed record.",
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
 // ── stats ──────────────────────────────────────────────────────────────────
 
 server.registerTool(
@@ -303,7 +502,8 @@ server.registerTool(
     title: "Daemon health",
     description:
       "Uptime, thread count, memory, active/pending/total downloads and the last error. " +
-      "Call it first when something looks wrong, or before starting a batch.",
+      "Call it first when something looks wrong, or before starting a batch. " +
+      "`version` is the DAEMON's version — compare it, not this adapter's.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
   },

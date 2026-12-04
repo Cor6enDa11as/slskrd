@@ -13,6 +13,7 @@ fn record(id: &str, status: &str) -> DownloadRecord {
         bytes_downloaded: 0,
         local_path: None,
         error: None,
+        query: None,
         created_at: 1,
     }
 }
@@ -83,12 +84,51 @@ fn interrupted_transfers_are_marked_failed() {
     state.put_download(record("dead", "running"));
     state.put_download(record("alive", "running"));
     state.push_pending("alive".into(), "peer".into(), "alive.flac".into(), 10);
+    // ⛔ `queued` без элемента в очереди — заготовка, прерванная остановкой:
+    // до правки такая запись висела в `queued` навсегда (живой прогон).
+    state.put_download(record("orphan", "queued"));
+    state.put_download(record("queued-ok", "queued"));
+    state.push_pending("queued-ok".into(), "peer".into(), "queued.flac".into(), 10);
+    // ⛔ Терминальные записи трогать нельзя: живьём рестарт переметил ВСЮ
+    // историю в `failed`, и успешные теряли `succeeded` вместе с путём.
+    state.put_download(record("done", "succeeded"));
+    state.put_download(record("cancelled", "cancelled"));
+    state.put_download(record("old-fail", "failed"));
 
     let failed = state.fail_interrupted();
 
-    assert_eq!(failed, 1, "только та, которой нет в очереди");
+    let statuses: Vec<_> = ["dead", "alive", "orphan", "queued-ok"]
+        .iter()
+        .map(|id| (id.to_string(), state.download(id).map(|r| r.status)))
+        .collect();
+    assert_eq!(failed, 2, "состояния после старта: {statuses:?}");
+    assert_eq!(
+        state.download("queued-ok").unwrap().status,
+        "queued",
+        "запись с элементом в очереди восстанавливается, а не убивается"
+    );
     assert_eq!(state.download("dead").unwrap().status, "failed");
-    assert_eq!(state.download("alive").unwrap().status, "running");
+    assert_eq!(
+        state.download("alive").unwrap().status,
+        "running",
+        "элемент в очереди есть — запись восстанавливается как была"
+    );
+    // Статус `failed` у старого провала законен — проверяем, что к нему НЕ
+    // дописали причину рестарта, и что терминальные не переехали.
+    for finished in ["done", "cancelled", "old-fail"] {
+        let error = state.download(finished).unwrap().error.unwrap_or_default();
+        assert!(
+            !error.contains("прервано"),
+            "терминальная запись {finished} перезаписана рестартом: {error}"
+        );
+    }
+    assert_eq!(state.download("done").unwrap().status, "succeeded");
+    assert_eq!(state.download("cancelled").unwrap().status, "cancelled");
+    assert_eq!(
+        state.download("orphan").unwrap().status,
+        "failed",
+        "заготовка в queued не должна висеть вечно"
+    );
 }
 
 #[test]
