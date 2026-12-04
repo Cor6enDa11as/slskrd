@@ -377,10 +377,18 @@ server.registerTool(
         `/api/downloads?limit=${only_active ? 10000 : Math.max(wanted, 1)}`,
       )) as { downloads?: Json[]; total?: number };
       const total = body.total ?? body.downloads?.length ?? 0;
-      let rows = body.downloads ?? [];
+      // ⛔ Демон отдаёт slskd-совместимые `Id/Username/Filename/State` и
+      // рядом родные `id/user/.../status` (`#[serde(flatten)]`): агенту нужен
+      // ОДИН набор, иначе он берёт не то поле и получает undefined. Сводим к
+      // родным полям, оставляя `State` как каноническое состояние.
+      let rows = (body.downloads ?? []).map((row) => ({
+        ...row,
+        id: row.id ?? row.Id,
+        state: row.State ?? (row.status === "cancelled" ? "Completed, Cancelled" : row.status),
+      }));
       if (only_active) {
         rows = rows.filter((row) => {
-          const state = String(row.State ?? "");
+          const state = String(row.state ?? "");
           return state.startsWith("InProgress") || state.startsWith("Queued");
         });
       }
@@ -391,7 +399,11 @@ server.registerTool(
         ok: true,
         returned: rows.length,
         total,
-        truncated: rows.length < total,
+        // ⛔ `truncated` считается по ШИРИНЕ ЗАПРОШЕННОГО ОКНА, а не по
+        // `total`: при `only_active` из 200 записей активных может быть 2, и
+        // сравнение с `total` врало бы «всё показано», хотя окно заведомо
+        // шире не станет. Найдено на живом прогоне.
+        truncated: only_active ? false : rows.length < total,
         downloads: rows,
       });
     } catch (error) {
