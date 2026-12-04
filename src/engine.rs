@@ -845,6 +845,16 @@ fn pick_and_start(
 ) -> Result<String, String> {
     let hits = search(client, query, config)?;
     let mut usable: Vec<_> = hits.into_iter().filter(|h| h.free_slot).collect();
+    // ⛔ Порядок ответов сетевого поиска — это порядок прихода пакетов, а не
+    // качество пира: `search()` сортирует, но фильтр `free_slot` и потери при
+    // отборе перемешивают. Прежде брались ПЕРВЫЕ три — фактически случайные.
+    // Агентскому пути нужен тот же порядок, что отдаёт `/api/searches`.
+    usable.sort_by(|a, b| {
+        b.free_slot
+            .cmp(&a.free_slot)
+            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            .then(b.size.cmp(&a.size))
+    });
     if want_lossless {
         let lossless: Vec<_> = usable
             .iter()
@@ -860,6 +870,8 @@ fn pick_and_start(
             .collect();
         if !lossless.is_empty() {
             usable = lossless;
+            // Отбор по формату сохраняет порядок `usable` — пиры с лучшей
+            // скоростью остаются первыми, `take(MAX_ATTEMPTS)` берёт их.
         }
     }
     if usable.is_empty() {
