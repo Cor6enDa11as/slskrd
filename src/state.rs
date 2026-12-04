@@ -26,6 +26,16 @@ pub struct DownloadRecord {
     /// Метка создания (секунды от эпохи): порядок истории и подрезка.
     #[serde(default)]
     pub created_at: u64,
+    /// Текст запроса, которым загрузка была найдена (только автоподбор).
+    ///
+    /// ⛔ Раньше связи «запись → запрос» не было вовсе, и запрет писать тому же
+    /// пиру (`avoid` в `/api/fetch`) работал поиском подстроки в пути пира.
+    /// Путь пира — `music\Korn\1994 - Korn\01 Blind.flac`, запрос —
+    /// `korn blind`: подстроки нет, запрет пуст, и повторный `fetch` звал
+    /// ровно того же упавшего пира. Проверено на живой истории (53 провала).
+    /// Пусто у явно заданных загрузок — им автоподбор не нужен.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -308,6 +318,16 @@ impl State {
             return;
         }
         inner.pending.push((id, user, remote_path, size));
+    }
+
+    /// Запомнить, каким запросом загрузка была найдена.
+    ///
+    /// Нужен автоподбору: при повторе он запрещает того же пира, а без
+    /// запроса не знает, чьи провалы относятся к делу (см. `query`).
+    pub fn set_query(&self, id: &str, query: &str) {
+        self.update_download_with(id, |record| {
+            record.query = Some(query.to_owned());
+        });
     }
 
     /// Взять следующую загрузку из очереди, если есть свободный слот.
@@ -660,6 +680,7 @@ impl State {
                 bytes_downloaded: 0,
                 local_path: None,
                 error: None,
+                query: None,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
