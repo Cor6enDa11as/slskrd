@@ -267,25 +267,31 @@ async fn add_download(
     }
 }
 
-/// Пир не отдал файл по этому запросу в последние 10 минут.
+/// Пиры из последних провалов по этому же запросу — их не звать на повтор.
 ///
 /// ⛔ Сопоставление по тексту запроса — намеренно грубое: `pick_and_start`
 /// ищет по сети тем же текстом, а точной связи «запись → исходный запрос»
 /// в истории нет (там лежит путь пира, а не запрос). Ошибка в сторону
 /// «лишний пир в списке запрета» дешевле повтора на мёртвом пире.
 fn recent_failures_for(state: &slskrd::state::State, query: &str) -> Vec<String> {
-    const WINDOW_SECONDS: u64 = 600;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    // ⛔ Перерыв в 10 минут не нужно вычислять по `created_at`: в истории лежат
+    // ВСЕ провалы за всё время работы, и «сорвался ровно сейчас» — это
+    // последние 10 минут от ПОСЛЕДНЕГО провала, а не от полуночи. К тому же
+    // `created_at` — время ПОСТАНОВКИ, а не провала: запись, провисевшая в
+    // очереди час, «свежая» по созданию и мёртвая по опыту.
+    const RECENT_RECORDS: usize = 25;
     let needle = query.to_ascii_lowercase();
-    let mut peers: Vec<String> = state
+    let mut candidates: Vec<_> = state
         .downloads()
         .into_iter()
         .filter(|record| record.status == "failed")
-        .filter(|record| now.saturating_sub(record.created_at) <= WINDOW_SECONDS)
         .filter(|record| record.remote_path.to_ascii_lowercase().contains(&needle))
+        .collect();
+    candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let mut peers: Vec<String> = candidates
+        .into_iter()
+        .rev()
+        .take(RECENT_RECORDS)
         .map(|record| record.user)
         .collect();
     peers.sort();
@@ -655,6 +661,31 @@ async fn retry_download(
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
+    }
+    // ⛔ Первый вызов на неизвестный id упирался в библиотеку («download:
+    // ...»), а не в проверку статуса: ответ был бесполезный `retry_failed`
+    // вместо «такой загрузки нет». Состояние проверяем ДО похода в движок.
+    match state.engine.state.download(&id).map(|record| record.status) {
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "загрузка не найдена", "code": "not_found", "retryable": false})),
+            )
+                .into_response()
+        }
+        Some(status) if status != "failed" => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("повторить можно только проваленную загрузку (сейчас: {status})"),
+                    "code": "not_failed",
+                    "state": status,
+                    "retryable": false,
+                })),
+            )
+                .into_response()
+        }
+        Some(_) => {}
     }
     match state.engine.retry(id.clone()).await {
         Ok(new_id) => Json(json!({"retried": id, "downloadId": new_id})).into_response(),
