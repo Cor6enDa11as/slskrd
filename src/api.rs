@@ -658,10 +658,21 @@ async fn retry_download(
     }
     match state.engine.retry(id.clone()).await {
         Ok(new_id) => Json(json!({"retried": id, "downloadId": new_id})).into_response(),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": error, "code": "retry_failed"})),
-        )
-            .into_response(),
+        Err(error) => {
+            // «Повторить можно только проваленную» и «другого пира нет» —
+            // постоянные отказы: агент не должен повторять по кругу.
+            let (code, retryable) = if error.contains("другого пира") {
+                ("no_other_peer", false)
+            } else if error.contains("только проваленную") {
+                ("not_failed", false)
+            } else {
+                ("retry_failed", true)
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": error, "code": code, "retryable": retryable })),
+            )
+                .into_response()
+        }
     }
 }
