@@ -232,6 +232,32 @@ async fn add_download(
     }
 }
 
+/// Пир не отдал файл по этому запросу в последние 10 минут.
+///
+/// ⛔ Сопоставление по тексту запроса — намеренно грубое: `pick_and_start`
+/// ищет по сети тем же текстом, а точной связи «запись → исходный запрос»
+/// в истории нет (там лежит путь пира, а не запрос). Ошибка в сторону
+/// «лишний пир в списке запрета» дешевле повтора на мёртвом пире.
+fn recent_failures_for(state: &slskrd::state::State, query: &str) -> Vec<String> {
+    const WINDOW_SECONDS: u64 = 600;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let needle = query.to_ascii_lowercase();
+    let mut peers: Vec<String> = state
+        .downloads()
+        .into_iter()
+        .filter(|record| record.status == "failed")
+        .filter(|record| now.saturating_sub(record.created_at) <= WINDOW_SECONDS)
+        .filter(|record| record.remote_path.to_ascii_lowercase().contains(&needle))
+        .map(|record| record.user)
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
 /// Отказ старта загрузки → `(code, retryable)` для агента.
 ///
 /// ⛔ Демон дедуплицирует повтор того же файла и возвращает id уже идущей
@@ -390,6 +416,19 @@ fn is_lossless(path: &str) -> bool {
 /// папками (`peer1\\01 - Blind.flac` и `shared\\Korn - Korn - 01 - Blind.flac`).
 /// Агент просит ТРЕК, а не файл.
 pub fn track_key(path: &str) -> String {
+    // ⛔ Ключ из одного имени файла склеивает РАЗНЫЕ версии трека: на живом
+    // замере `1-01 Blind.flac` есть и в альбоме 1994, и в MTV Unplugged 2007
+    // — ключ у обоих «blind», и одна версия молча исчезала из выдачи.
+    // Папка различает версии (альбом/концерт/сборник), поэтому она — часть
+    // ключа. Найдено ревью Claude.
+    // ⛔ `std::path::Path` на Linux не считает `\\` разделителем: на живой
+    // выборке SOULSEEK пути идут именно так (`shared\\Korn\\1-01...`), и
+    // `parent()` вернул бы пустоту. Разбиваем сами, по обоим разделителям.
+    let folder = path
+        .rsplit_once(['\\', '/'])
+        .map(|(head, _)| head.rsplit(['\\', '/']).next().unwrap_or(head))
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
     let name = path
         .rsplit(['\\', '/'])
         .next()
@@ -410,7 +449,12 @@ pub fn track_key(path: &str) -> String {
     while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
         text = rest;
     }
-    text.trim().to_owned()
+    let title = text.trim();
+    if folder.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{folder}/{title}")
+    }
 }
 
 /// «Найди и скачай одной командой» — основной вход для агентов.
@@ -437,8 +481,12 @@ async fn fetch(
     let engine = state.engine.clone();
     let query = request.query.clone();
     let lossless = request.lossless;
+    // ⛔ Пир, у которого этот трек только что сорвался, стоит первым и по
+    // слоту, и по скорости. Без запрета повторный `fetch` звал ровно его же.
+    let avoid = recent_failures_for(&state.engine.state, &request.query);
     let search_started = std::time::Instant::now();
-    let started = tokio::task::spawn_blocking(move || engine.download_best(query, lossless));
+    let started =
+        tokio::task::spawn_blocking(move || engine.download_best_avoiding(query, lossless, avoid));
     let id = match started.await {
         Ok(Ok(id)) => id,
         Ok(Err(error)) => {
@@ -489,6 +537,21 @@ async fn fetch(
                             "error": record.error,
                             "code": "transfer_failed",
                             "retryable": true,
+                        })),
+                    )
+                        .into_response();
+                }
+                // ⛔ Отменённая загрузка — ТЕРМИНАЛЬНА. Раньше цикл ждал её до
+                // дедлайна и советовал опрашивать дальше: агент топтался на
+                // мёртвой записи. Найдено ревью Claude и Gemini.
+                "cancelled" => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "state": "cancelled",
+                            "id": id,
+                            "code": "cancelled",
+                            "retryable": false,
                         })),
                     )
                         .into_response();
