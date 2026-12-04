@@ -23,6 +23,14 @@ const TOKEN = env.SLSKRD_API_TOKEN ?? "";
 /** Худший случай подбора в `/api/fetch` (секунды): 3 кандидата, по 15 с +
  *  один поиск 15 с. Выходит 60; запас держим на стороне вызова. */
 const WORST_CASE_PICK_SECONDS = 60;
+/** Сколько кандидатов отдавать, если агент не просил иначе. */
+const DEFAULT_SEARCH_LIMIT = 10;
+/** Потолок демона: `MAX_SEARCH_LIMIT` в его коде. */
+const MAX_SEARCH_LIMIT = 5000;
+/** Сколько записей истории по умолчанию. */
+const DEFAULT_DOWNLOADS_LIMIT = 20;
+/** Окно истории, когда фильтр `only_active` считает сам адаптер. */
+const ACTIVE_SCAN_LIMIT = 10_000;
 
 type Json = Record<string, unknown>;
 
@@ -42,6 +50,18 @@ function codeForStatus(status: number): string {
   return "http_error";
 }
 
+/** Id из ответа демона, либо протокольная ошибка вместо строки "undefined". */
+function requireDownloadId(body: unknown): string {
+  const id = (body as Json | null)?.downloadId;
+  if (typeof id !== "string" || id.length === 0) {
+    throw Object.assign(
+      new Error("демон принял запрос, но не вернул downloadId — id получить нечем"),
+      { code: "bad_response", retryable: false },
+    );
+  }
+  return id;
+}
+
 async function api<T = Json>(
   path: string,
   init: RequestInit = {},
@@ -50,11 +70,12 @@ async function api<T = Json>(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      ...(init.headers as Record<string, string> | undefined),
-    };
-    if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+    // ⛔ `as Record<string, string>` терял `Headers` и массив пар — оставался
+    // пустой объект, и заголовки уходили в никуда. Ни один вызов сейчас их не
+    // передаёт, но «тихо пропало» — худший вариант для будущего кода.
+    const headers = new Headers(init.headers);
+    if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+    if (TOKEN && !headers.has("Authorization")) headers.set("Authorization", `Bearer ${TOKEN}`);
     const response = await fetch(`${BASE}${path}`, {
       ...init,
       headers,
@@ -163,7 +184,7 @@ server.registerTool(
         // ⛔ Демон принимает до 5000 (`MAX_SEARCH_LIMIT`) — потолок 200 здесь
         // валил пакетный запрос ДО похода к демону и заставлял агента дробить
         // работу на 25 вызовов. Найдено ревью Kimi.
-        .max(5000)
+        .max(MAX_SEARCH_LIMIT)
         .optional()
         .describe(
           "How many of the BEST candidates to return (default 10) — filtered, deduped " +
@@ -190,7 +211,7 @@ server.registerTool(
         method: "POST",
         body: JSON.stringify({
           query,
-          limit: limit ?? 10,
+          limit: limit ?? DEFAULT_SEARCH_LIMIT,
           // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
           // `#[serde(default)]` = false), а адаптер молча включал dedupe.
           // Описание подаёт dedupe как опцию — контракт должен совпадать с
@@ -316,8 +337,11 @@ server.registerTool(
         ...(body as Json),
         // ⛔ `next` раньше содержал HTTP-путь демона, который агент вызвать
         // не может: у него только MCP-инструменты. Найдено ревью Claude и Qwen.
+        // ⛔ `String(undefined)` давал агенту строку "undefined" как id — он
+        // опрашивал несуществующую загрузку и получал 404. Другой демон или
+        // старый бинарь могли ответить 202 без `downloadId`.
         next_tool: "slskrd_download_status",
-        next_args: { id: String((body as Json).downloadId) },
+        next_args: { id: requireDownloadId(body) },
         poll_after_seconds: 3,
         hint: "Poll with slskrd_download_status using `downloadId`.",
       });
@@ -362,7 +386,13 @@ server.registerTool(
       "are out of the window — raise `limit` before concluding a download never existed.",
     inputSchema: {
       only_active: z.boolean().optional().describe("Only queued/running transfers"),
-      limit: z.number().int().min(1).max(200).optional().describe("Default 20"),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe(`Default ${DEFAULT_DOWNLOADS_LIMIT}`),
     },
     annotations: { readOnlyHint: true },
   },
@@ -372,9 +402,9 @@ server.registerTool(
       // запрошенного: срез до фильтра мог вернуть пусто, хотя активные
       // передачи были. Демон умеет `?limit=`, но история бывает длинной —
       // предпочтение отдаём его сортировке по времени, а не своему срезу.
-      const wanted = limit ?? 20;
+      const wanted = limit ?? DEFAULT_DOWNLOADS_LIMIT;
       const body = (await api(
-        `/api/downloads?limit=${only_active ? 10000 : Math.max(wanted, 1)}`,
+        `/api/downloads?limit=${only_active ? ACTIVE_SCAN_LIMIT : Math.max(wanted, 1)}`,
       )) as { downloads?: Json[]; total?: number };
       const total = body.total ?? body.downloads?.length ?? 0;
       // ⛔ Демон отдаёт slskd-совместимые `Id/Username/Filename/State` и
@@ -455,7 +485,7 @@ server.registerTool(
         ok: true,
         ...(body as Json),
         next_tool: "slskrd_download_status",
-        next_args: { id: String((body as Json).downloadId) },
+        next_args: { id: requireDownloadId(body) },
         hint: "The new download has its own id — poll that one, not the failed record.",
       });
     } catch (error) {
