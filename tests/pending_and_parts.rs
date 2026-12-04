@@ -88,6 +88,11 @@ fn interrupted_transfers_are_marked_failed() {
     state.put_download(record("orphan", "queued"));
     state.put_download(record("queued-ok", "queued"));
     state.push_pending("queued-ok".into(), "peer".into(), "queued.flac".into(), 10);
+    // ⛔ Терминальные записи трогать нельзя: живьём рестарт переметил ВСЮ
+    // историю в `failed`, и успешные теряли `succeeded` вместе с путём.
+    state.put_download(record("done", "succeeded"));
+    state.put_download(record("cancelled", "cancelled"));
+    state.put_download(record("old-fail", "failed"));
 
     let failed = state.fail_interrupted();
 
@@ -107,6 +112,17 @@ fn interrupted_transfers_are_marked_failed() {
         "running",
         "элемент в очереди есть — запись восстанавливается как была"
     );
+    // Статус `failed` у старого провала законен — проверяем, что к нему НЕ
+    // дописали причину рестарта, и что терминальные не переехали.
+    for finished in ["done", "cancelled", "old-fail"] {
+        let error = state.download(finished).unwrap().error.unwrap_or_default();
+        assert!(
+            !error.contains("прервано"),
+            "терминальная запись {finished} перезаписана рестартом: {error}"
+        );
+    }
+    assert_eq!(state.download("done").unwrap().status, "succeeded");
+    assert_eq!(state.download("cancelled").unwrap().status, "cancelled");
     assert_eq!(
         state.download("orphan").unwrap().status,
         "failed",
