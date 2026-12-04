@@ -11,7 +11,7 @@ keywords = ["soulseek", "daemon", "api", "p2p"]
 categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
-soulseek-rs-lib = "21"
+soulseek-rs-lib = { path = "vendor/soulseek-rs-lib" }
 axum = { version = "0.7", default-features = false, features = ["json", "http1", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 serde = { version = "1", features = ["derive"] }
