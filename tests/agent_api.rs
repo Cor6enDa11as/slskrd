@@ -1,14 +1,23 @@
-//! Агентский слой: обрезка поиска, отсев дублей, ключ трека.
+//! Агентский слой: отсев дублей и ключ трека.
 //!
 //! Сети не нужно: это чистая логика выбора того, что показать агенту.
 
-/// Ключ «того же трека»: имя без расширения, без ведущего номера и без
-/// префикса «Артист - Альбом - », нормализованное.
+/// Ключ «того же трека»: ПАПКА (альбом/концерт) + имя без расширения, без
+/// ведущего номера и без префикса «Артист - Альбом - », нормализованное.
 ///
-/// ⛔ Сравнивать полные пути нельзя: один трек у разных пиров лежит под разными
-/// папками (`peer1\\01 - Blind.flac` и `shared\\Korn - Korn - 01 - Blind.flac`).
-/// Агент просит ТРЕК, а не файл.
+/// ⛔ Полный путь не годится: у разных пиров одна и та же запись лежит под
+/// разными корнями (`shared\\` против `music\\`), а папка альбома совпадает.
+/// Но и одного имени мало: `1-01 Blind.flac` есть и в альбоме 1994, и в
+/// MTV Unplugged — ключ «blind» у обеих версий склеивал их, и одна версия
+/// молча исчезала из выдачи (найдено ревью Claude, подтверждено живым
+/// замером). Поэтому папка — часть ключа.
 fn track_key(path: &str) -> String {
+    // ⛔ `Path::parent` на Linux не режет по `\\` — а пути Soulseek такие.
+    let folder = path
+        .rsplit_once(['\\', '/'])
+        .map(|(head, _)| head.rsplit(['\\', '/']).next().unwrap_or(head))
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
     let name = path
         .rsplit(['\\', '/'])
         .next()
@@ -29,17 +38,30 @@ fn track_key(path: &str) -> String {
     while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
         text = rest;
     }
-    text.trim().to_owned()
+    let title = text.trim();
+    if folder.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{folder}/{title}")
+    }
 }
 
 #[test]
-fn same_track_from_different_peers_has_one_key() {
-    let a = track_key("music\\Korn\\(1994) Korn\\01 - Blind.flac");
-    let b = track_key("shared/Korn - Korn - 01 - Blind.FLAC");
-    let c = track_key("01. Blind.flac");
-    assert_eq!(a, "blind");
-    assert_eq!(b, "blind");
-    assert_eq!(c, "blind", "ключ не зависит от папки и регистра");
+fn same_track_from_different_roots_of_one_album_has_one_key() {
+    let a = track_key("shared\\Korn\\(1994) Korn\\1-01 Blind.flac");
+    let b = track_key("music\\Korn\\(1994) Korn\\01 - Blind.flac");
+    assert_eq!(a, b, "корень пира не входит в ключ — только папка альбома");
+}
+
+#[test]
+fn two_versions_of_one_title_under_different_albums_keep_different_keys() {
+    // Живой пример: альбом 1994 и MTV Unplugged 2007, оба «1-01 Blind.flac».
+    let studio = track_key("shared\\Korn\\(1994) Korn\\1-01 Blind.flac");
+    let unplugged = track_key("shared\\Korn\\(2007) MTV Unplugged\\1-01 Blind.flac");
+    assert_ne!(
+        studio, unplugged,
+        "разные версии трека не должны схлопываться в один ключ"
+    );
 }
 
 #[test]
@@ -49,21 +71,22 @@ fn different_tracks_keep_different_keys() {
 }
 
 #[test]
-fn dedupe_keeps_only_the_first_candidate_of_each_track() {
+fn dedupe_keeps_one_entry_per_album_track() {
     let paths = [
-        "peer1\\01 - Blind.flac",
-        "peer2\\Korn - Blind.flac",
-        "peer1\\02 - Ball Tongue.flac",
+        "peer1\\Korn\\(1994) Korn\\01 - Blind.flac",
+        "peer2\\Korn\\(1994) Korn\\Korn - Blind.flac",
+        "peer1\\Korn\\(1994) Korn\\02 - Ball Tongue.flac",
+        "peer1\\Korn\\(2007) MTV Unplugged\\01 - Blind.flac",
     ];
     let mut seen = std::collections::HashSet::new();
-    let kept: Vec<_> = paths
-        .iter()
-        .filter(|path| seen.insert(track_key(path)))
-        .collect();
+    let kept: Vec<_> = paths.iter().filter(|path| seen.insert(track_key(path))).collect();
 
-    assert_eq!(kept.len(), 2);
-    assert!(kept[0].ends_with("peer1\\01 - Blind.flac"));
-    assert!(kept[1].ends_with("02 - Ball Tongue.flac"));
+    assert_eq!(kept.len(), 3, "два пира одного трека → один, две версии → две");
+    assert!(kept[0].ends_with("01 - Blind.flac"));
+    assert!(
+        kept.iter().any(|p| p.ends_with("MTV Unplugged\\01 - Blind.flac")),
+        "версия из другого альбома обязана остаться"
+    );
 }
 
 #[test]
