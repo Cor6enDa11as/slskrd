@@ -31,6 +31,17 @@ function isRetryableStatus(status: number): boolean {
   return status >= 500 || status === 429 || status === 408;
 }
 
+/** Код ошибки по HTTP-статусу, когда демон не прислал свой. */
+function codeForStatus(status: number): string {
+  if (status === 401 || status === 403) return "unauthorized";
+  if (status === 404) return "not_found";
+  if (status === 400) return "bad_request";
+  if (status === 409) return "conflict";
+  if (status === 429) return "rate_limited";
+  if (status >= 500) return "daemon_error";
+  return "http_error";
+}
+
 async function api<T = Json>(
   path: string,
   init: RequestInit = {},
@@ -70,7 +81,10 @@ async function api<T = Json>(
       // правильнее, чем смена стратегии. Найдено ревью Gemini.
       const { error: _error, code: _code, retryable: _retryable, ...rest } = detail;
       throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
-        code: detail.code ?? "http_error",
+        // ⛔ Общий `http_error` склеивал «неверный токен» (чинить конфиг),
+        // «id не найден» (прекратить опрос) и «демон занят» (подождать) в один
+        // код — агент реагировал на все три одинаково. Найдено ревью Qwen.
+        code: detail.code ?? codeForStatus(response.status),
         retryable: detail.retryable ?? isRetryableStatus(response.status),
         status: response.status,
         // Всё, что демон прислал сверх текста ошибки (id, state, query) —
@@ -171,7 +185,12 @@ server.registerTool(
         body: JSON.stringify({
           query,
           limit: limit ?? 10,
-          dedupe: dedupe ?? true,
+          // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
+          // `#[serde(default)]` = false), а адаптер молча включал dedupe.
+          // Описание подаёт dedupe как опцию — контракт должен совпадать с
+          // демоном, иначе агент теряет других пиров и не знает об этом.
+          // Найдено ревью Gemini и повторно Qwen.
+          dedupe: dedupe ?? false,
           lossless_only: lossless_only ?? false,
           free_slot_only: free_slot_only ?? false,
         }),
@@ -276,7 +295,10 @@ server.registerTool(
       return success({
         ok: true,
         ...(body as Json),
-        next: `/api/downloads/${(body as Json).downloadId}`,
+        // ⛔ `next` раньше содержал HTTP-путь демона, который агент вызвать
+        // не может: у него только MCP-инструменты. Найдено ревью Claude и Qwen.
+        next_tool: "slskrd_download_status",
+        next_args: { id: String((body as Json).downloadId) },
         poll_after_seconds: 3,
         hint: "Poll with slskrd_download_status using `downloadId`.",
       });
