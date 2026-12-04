@@ -157,9 +157,47 @@ async fn cancel_download(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    match state.engine.cancel(&id) {
-        Ok(()) => Json(json!({ "cancelled": id })).into_response(),
-        Err(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))).into_response(),
+    cancel_outcome(&state, &id)
+}
+
+/// `DELETE /api/downloads/<id>`: честный исход отмены.
+///
+/// ⛔ `Ok(())` из `Engine::cancel` означал «команда поставлена», а не
+/// «передача остановлена»: на уже завершённой записи ответ был `200
+/// {"cancelled": id}`, и агент считал скачанное отменённым. Найдено ревью Qwen.
+fn cancel_outcome(state: &ApiState, id: &str) -> Response {
+    match state.engine.cancel(id) {
+        Ok(()) => {
+            // ⛔ Движок отвечает `Ok` и на гонку с финалом («отмена, когда
+            // файл уже готов»), поэтому исход подтверждаем ПО СОСТОЯНИЮ после
+            // команды, а не по её успешности. Найдено ревью Qwen.
+            let status = state
+                .engine
+                .state
+                .download(id)
+                .map(|record| record.status)
+                .unwrap_or_else(|| "unknown".to_owned());
+            let cancelled = status == "cancelled";
+            Json(json!({
+                "cancelled": id,
+                "outcome": if cancelled { "cancelled" } else { "already_finished" },
+                "state": status,
+                "retryable": false,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let (code, retryable) = if error.contains("не найдена") {
+                ("not_found", false)
+            } else {
+                ("not_cancellable", false)
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": error, "cancelled": id, "code": code, "retryable": retryable })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -171,10 +209,7 @@ async fn cancel_download_body(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    match state.engine.cancel(&request.id) {
-        Ok(()) => Json(json!({ "cancelled": request.id })).into_response(),
-        Err(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))).into_response(),
-    }
+    cancel_outcome(&state, &request.id)
 }
 
 async fn add_download(
@@ -572,7 +607,10 @@ async fn fetch(
                 "state": "downloading",
                 "status": status,
                 "id": id,
-                "next": format!("/api/downloads/{id}"),
+                // Агент вызывает только MCP-инструменты: HTTP-путь ему
+                // бесполезен. Отдаём имя инструмента и его аргумент.
+                "next_tool": "slskrd_download_status",
+                "next_args": {"id": id},
                 "poll_after_seconds": 3,
                 "query": request.query,
                 // ⛔ Подбор и запуск УЖЕ выполнены: id существует, передача
