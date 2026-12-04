@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -10,12 +10,19 @@ use axum::{
 use serde_json::json;
 
 use crate::engine::Engine;
-use slskrd::state::{CancelRequest, DownloadRequest, FetchRequest, SearchRequest, SlskdDownload};
+use slskrd::state::{
+    CancelRequest, DownloadRequest, FetchRequest, SearchHit, SearchRequest, SlskdDownload,
+};
 
 #[derive(Clone)]
 struct ApiState {
     engine: Arc<Engine>,
     token: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct ListQuery {
+    limit: Option<usize>,
 }
 
 pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
@@ -28,6 +35,10 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .filter(|t| !t.is_empty());
     let state = ApiState { engine, token };
 
+    // ⛔ `truncate(..)` отсекает хвост — то есть при сортировке «лучшие первыми»
+    // он режет ХУДШИХ. Перепутать направление = отдавать агенту худшие N,
+    // поэтому в каждом обработчике отсечение стоит ПОСЛЕ сортировки и оставляет
+    // голову. Правило для любого нового списка в API.
     Router::new()
         .route("/", get(crate::web::index))
         .route("/api/status", get(status))
@@ -84,14 +95,40 @@ async fn config(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     Json(state.engine.public_config()).into_response()
 }
 
-async fn list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+/// Сколько загрузок отдать, если клиент не указал `limit`.
+const DEFAULT_DOWNLOAD_LIMIT: usize = 100;
+
+async fn list_downloads(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
     let records = state.engine.state.downloads();
-    let downloads: Vec<SlskdDownload<'_>> =
-        records.iter().map(SlskdDownload::of).collect();
-    Json(json!({ "downloads": downloads })).into_response()
+    // ⛔ `State::downloads()` сортирует по id — а id это UUID, то есть
+    // СЛУЧАЙНЫЙ порядок. «Новейшие последними» в описании держится только на
+    // явной сортировке по `created_at`. Найдено при ревью MCP-обвязки.
+    let mut sorted: Vec<_> = records;
+    sorted.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let total = sorted.len();
+    let limit = query.limit.unwrap_or(DEFAULT_DOWNLOAD_LIMIT).clamp(1, 10_000);
+    let truncated = sorted.len() > limit;
+    let downloads: Vec<SlskdDownload<'_>> = sorted
+        .iter()
+        .skip(sorted.len().saturating_sub(limit))
+        .map(SlskdDownload::of)
+        .collect();
+    // ⛔ Молчаливый срез: без `total` агент принимает страницу за всю историю
+    // и ищет в ней загрузку, которой там нет. Найдено ревью Gemini.
+    Json(json!({
+        "downloads": downloads,
+        "returned": downloads.len(),
+        "total": total,
+        "truncated": truncated,
+    }))
+    .into_response()
 }
 
 async fn get_download(
@@ -120,9 +157,47 @@ async fn cancel_download(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    match state.engine.cancel(&id) {
-        Ok(()) => Json(json!({ "cancelled": id })).into_response(),
-        Err(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))).into_response(),
+    cancel_outcome(&state, &id)
+}
+
+/// `DELETE /api/downloads/<id>`: честный исход отмены.
+///
+/// ⛔ `Ok(())` из `Engine::cancel` означал «команда поставлена», а не
+/// «передача остановлена»: на уже завершённой записи ответ был `200
+/// {"cancelled": id}`, и агент считал скачанное отменённым. Найдено ревью Qwen.
+fn cancel_outcome(state: &ApiState, id: &str) -> Response {
+    match state.engine.cancel(id) {
+        Ok(()) => {
+            // ⛔ Движок отвечает `Ok` и на гонку с финалом («отмена, когда
+            // файл уже готов»), поэтому исход подтверждаем ПО СОСТОЯНИЮ после
+            // команды, а не по её успешности. Найдено ревью Qwen.
+            let status = state
+                .engine
+                .state
+                .download(id)
+                .map(|record| record.status)
+                .unwrap_or_else(|| "unknown".to_owned());
+            let cancelled = status == "cancelled";
+            Json(json!({
+                "cancelled": id,
+                "outcome": if cancelled { "cancelled" } else { "already_finished" },
+                "state": status,
+                "retryable": false,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let (code, retryable) = if error.contains("не найдена") {
+                ("not_found", false)
+            } else {
+                ("not_cancellable", false)
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": error, "cancelled": id, "code": code, "retryable": retryable })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -134,10 +209,7 @@ async fn cancel_download_body(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    match state.engine.cancel(&request.id) {
-        Ok(()) => Json(json!({ "cancelled": request.id })).into_response(),
-        Err(error) => (StatusCode::NOT_FOUND, Json(json!({ "error": error }))).into_response(),
-    }
+    cancel_outcome(&state, &request.id)
 }
 
 async fn add_download(
@@ -179,12 +251,108 @@ async fn add_download(
 
     match result {
         Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "downloadId": id }))).into_response(),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": error })),
-        )
-            .into_response(),
+        Err(error) => {
+            // ⛔ Отказ обработчика уходил наружу без `code`/`retryable`, и все
+            // такие ответы несли код по умолчанию: адаптер не мог отличить
+            // «сеть занята, повтори» от «файла нет, не повторяй». Найдено
+            // ревью MCP-обвязки. Вердикт определяет сам движок по тексту
+            // причины — ровно потому, что типизированной причины у него нет.
+            let (code, retryable) = classify_download_error(&error);
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": error, "code": code, "retryable": retryable })),
+            )
+                .into_response()
+        }
     }
+}
+
+/// Пиры из последних провалов по этому же запросу — их не звать на повтор.
+///
+/// ⛔ Сопоставление по тексту запроса — намеренно грубое: `pick_and_start`
+/// ищет по сети тем же текстом, а точной связи «запись → исходный запрос»
+/// в истории нет (там лежит путь пира, а не запрос). Ошибка в сторону
+/// «лишний пир в списке запрета» дешевле повтора на мёртвом пире.
+fn recent_failures_for(state: &slskrd::state::State, query: &str) -> Vec<String> {
+    // ⛔ Перерыв в 10 минут не нужно вычислять по `created_at`: в истории лежат
+    // ВСЕ провалы за всё время работы, и «сорвался ровно сейчас» — это
+    // последние 10 минут от ПОСЛЕДНЕГО провала, а не от полуночи. К тому же
+    // `created_at` — время ПОСТАНОВКИ, а не провала: запись, провисевшая в
+    // очереди час, «свежая» по созданию и мёртвая по опыту.
+    const RECENT_RECORDS: usize = 25;
+    // ⛔ Сравнивать с ПУТЁМ пира нельзя: запрос «korn blind» в пути
+    // `music\\Korn\\1994 - Korn\\01 Blind.flac` подстрокой не встречается, и
+    // запрет оказывался пустым (проверено на живой истории: 53 провала, 0
+    // совпадений). Сравниваем с тем запросом, которым загрузку нашли.
+    let needle = query.to_ascii_lowercase();
+    let mut candidates: Vec<_> = state
+        .downloads()
+        .into_iter()
+        .filter(|record| record.status == "failed")
+        .filter(|record| {
+            record
+                .query
+                .as_deref()
+                .is_some_and(|q| q.to_ascii_lowercase() == needle)
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let mut peers: Vec<String> = candidates
+        .into_iter()
+        .rev()
+        .take(RECENT_RECORDS)
+        .map(|record| record.user)
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
+/// Отказ старта загрузки → `(code, retryable)` для агента.
+///
+/// ⛔ Демон дедуплицирует повтор того же файла и возвращает id уже идущей
+/// загрузки — отказом это не бывает. Сюда попадают только реальные провалы:
+/// нет кандидатов (повтор ничего не даст), движок занят или библиотека
+/// отказала (повтор оправдан).
+fn classify_download_error(error: &str) -> (&'static str, bool) {
+    if error.contains("не найдено") || error.contains("не найден") {
+        return ("no_candidates", false);
+    }
+    ("download_failed", true)
+}
+
+/// Сколько строк вернуть по умолчанию.
+const DEFAULT_SEARCH_LIMIT: usize = 50;
+/// Предел защиты от необдуманного `limit: 100000`.
+///
+/// Раньше было 1000 — и скрипты на хосте (рекомендации) получали обрезанный
+/// список, из которого после фильтра по формату могло не остаться ничего.
+/// 5000 отдаёт практически всё, что нужно пакетным клиентам, а полный выхлоп
+/// (десятки тысяч строк) всё равно не нужен никому.
+const MAX_SEARCH_LIMIT: usize = 5000;
+
+/// Верхний край ключа «тот же трек» для отсева дублей.
+///
+/// ⛔ Ключ строится из ИМЕНИ файла и слеп к формату: `01-korn-blind-eos.mp3`
+/// (6 МБ, битрейт неизвестен) и `1-01 Blind.flac` (32 МБ) дают один ключ
+/// «blind». Живой замер: при `lossless_only` отсев выбрасывал живые FLAC и
+/// поднимал наверх mp3-рипы. Поэтому дубль выбирается ещё и по качеству:
+/// lossless выше lossy, внутри одного класса — больший файл выше
+/// (при одинаковом кодеки разница — битрейт или тайминг).
+fn quality_rank(hit: &SearchHit) -> (u8, u64) {
+    let lossless = is_lossless(&hit.path);
+    (u8::from(lossless), hit.size)
+}
+
+/// Отсортировать подряд идущую группу одного трека по качеству.
+/// Держать `Vec` — вставка дешёвая: групп в ответе на порядок меньше, чем строк.
+fn rank_dedupe_group(group: &mut Vec<SearchHit>) {
+    group.sort_by(|a, b| {
+        quality_rank(b)
+            .cmp(&quality_rank(a))
+            .then(b.free_slot.cmp(&a.free_slot))
+            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+    });
 }
 
 async fn search(
@@ -211,28 +379,68 @@ async fn search(
     match state.engine.search(request.query).await {
         Ok(all) => {
             let total_found = all.len();
-            let mut hits: Vec<_> = all
+            let hits: Vec<_> = all
                 .into_iter()
                 .filter(|hit| !free_slot_only || hit.free_slot)
                 .filter(|hit| !lossless_only || is_lossless(&hit.path))
                 .collect();
-            hits.sort_by(|a, b| {
+            let matched = hits.len();
+            // ⛔ Отсев дублей ДО сортировки = выкинутые живые пиры. Прежний
+            // порядок (dedupe → sort → truncate) оставлял у трека ПЕРВОГО
+            // пришедшего по сети пира, то есть «blind» мог остаться mp3, а все
+            // FLAC того же трека отсекались ключом. Отсортированный список идёт
+            // группами равных ключей: ранжируем группу и берём лучшего.
+            let mut sorted = hits;
+            if dedupe {
+                sorted.sort_by(|a, b| track_key(&a.path).cmp(&track_key(&b.path)));
+            }
+            let mut groups: Vec<Vec<SearchHit>> = Vec::new();
+            if dedupe {
+                for hit in sorted.into_iter() {
+                    match groups.last_mut() {
+                        Some(group)
+                            if track_key(&group[0].path) == track_key(&hit.path) =>
+                        {
+                            group.push(hit);
+                        }
+                        _ => groups.push(vec![hit]),
+                    }
+                }
+                for group in &mut groups {
+                    rank_dedupe_group(group);
+                }
+            } else {
+                groups.extend(sorted.into_iter().map(|hit| vec![hit]));
+            }
+            // После ранжирования — общий порядок: свободный слот и скорость,
+            // затем качество. Хвостовой срез `limit` режет ХУДШИЕ, отсюда
+            // «top-N» — действительно лучшие N, а не первые N пришедшие.
+            let scanned = if dedupe { groups.len() } else { matched };
+            let mut best: Vec<SearchHit> = groups
+                .into_iter()
+                .map(|mut group| group.swap_remove(0))
+                .collect();
+            best.sort_by(|a, b| {
                 b.free_slot
                     .cmp(&a.free_slot)
                     .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
             });
-            let matched = hits.len();
-            if dedupe {
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                hits.retain(|hit| seen.insert(track_key(&hit.path)));
-                // ⚠️ dedupe может отрезать всё: ключ берётся из ИМЕНИ файла.
+            if best.len() > limit {
+                best.truncate(limit);
             }
-            hits.truncate(limit);
+            // `total_found` — сколько отдал поиск, `matched_after_filters` —
+            // сколько уникальных треков после фильтров и отсева дублей,
+            // `matched_before_dedupe` — сколько было до отсева. `results` —
+            // `limit` лучших из всех просмотренных; `truncated` явно говорит,
+            // что в ответе не всё.
+            let truncated = best.len() < scanned;
             Json(json!({
-                "results": hits,
-                "returned": hits.len(),
-                "matched_after_filters": matched,
+                "results": best,
+                "returned": best.len(),
+                "matched_after_filters": scanned,
+                "matched_before_dedupe": matched,
                 "total_found": total_found,
+                "truncated": truncated,
             }))
             .into_response()
         }
@@ -243,16 +451,6 @@ async fn search(
             .into_response(),
     }
 }
-
-/// Сколько результатов отдавать, если клиент не указал limit.
-const DEFAULT_SEARCH_LIMIT: usize = 50;
-/// Предел защиты от необдуманного `limit: 100000`.
-///
-/// Раньше было 1000 — и скрипты на хосте (рекомендации) получали обрезанный
-/// список, из которого после фильтра по формату могло не остаться ничего.
-/// 5000 отдаёт практически всё, что нужно пакетным клиентам, а полный выхлоп
-/// (десятки тысяч строк) всё равно не нужен никому.
-const MAX_SEARCH_LIMIT: usize = 5000;
 
 fn is_lossless(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -268,6 +466,19 @@ fn is_lossless(path: &str) -> bool {
 /// папками (`peer1\\01 - Blind.flac` и `shared\\Korn - Korn - 01 - Blind.flac`).
 /// Агент просит ТРЕК, а не файл.
 pub fn track_key(path: &str) -> String {
+    // ⛔ Ключ из одного имени файла склеивает РАЗНЫЕ версии трека: на живом
+    // замере `1-01 Blind.flac` есть и в альбоме 1994, и в MTV Unplugged 2007
+    // — ключ у обоих «blind», и одна версия молча исчезала из выдачи.
+    // Папка различает версии (альбом/концерт/сборник), поэтому она — часть
+    // ключа. Найдено ревью Claude.
+    // ⛔ `std::path::Path` на Linux не считает `\\` разделителем: на живой
+    // выборке SOULSEEK пути идут именно так (`shared\\Korn\\1-01...`), и
+    // `parent()` вернул бы пустоту. Разбиваем сами, по обоим разделителям.
+    let folder = path
+        .rsplit_once(['\\', '/'])
+        .map(|(head, _)| head.rsplit(['\\', '/']).next().unwrap_or(head))
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
     let name = path
         .rsplit(['\\', '/'])
         .next()
@@ -288,7 +499,12 @@ pub fn track_key(path: &str) -> String {
     while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
         text = rest;
     }
-    text.trim().to_owned()
+    let title = text.trim();
+    if folder.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{folder}/{title}")
+    }
 }
 
 /// «Найди и скачай одной командой» — основной вход для агентов.
@@ -315,8 +531,12 @@ async fn fetch(
     let engine = state.engine.clone();
     let query = request.query.clone();
     let lossless = request.lossless;
+    // ⛔ Пир, у которого этот трек только что сорвался, стоит первым и по
+    // слоту, и по скорости. Без запрета повторный `fetch` звал ровно его же.
+    let avoid = recent_failures_for(&state.engine.state, &request.query);
     let search_started = std::time::Instant::now();
-    let started = tokio::task::spawn_blocking(move || engine.download_best(query, lossless));
+    let started =
+        tokio::task::spawn_blocking(move || engine.download_best_avoiding(query, lossless, avoid));
     let id = match started.await {
         Ok(Ok(id)) => id,
         Ok(Err(error)) => {
@@ -371,6 +591,21 @@ async fn fetch(
                     )
                         .into_response();
                 }
+                // ⛔ Отменённая загрузка — ТЕРМИНАЛЬНА. Раньше цикл ждал её до
+                // дедлайна и советовал опрашивать дальше: агент топтался на
+                // мёртвой записи. Найдено ревью Claude и Gemini.
+                "cancelled" => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "state": "cancelled",
+                            "id": id,
+                            "code": "cancelled",
+                            "retryable": false,
+                        })),
+                    )
+                        .into_response();
+                }
                 _ => {}
             }
         }
@@ -387,9 +622,19 @@ async fn fetch(
                 "state": "downloading",
                 "status": status,
                 "id": id,
-                "next": format!("/api/downloads/{id}"),
+                // Агент вызывает только MCP-инструменты: HTTP-путь ему
+                // бесполезен. Отдаём имя инструмента и его аргумент.
+                "next_tool": "slskrd_download_status",
+                "next_args": {"id": id},
                 "poll_after_seconds": 3,
                 "query": request.query,
+                // ⛔ Подбор и запуск УЖЕ выполнены: id существует, передача
+                // поставлена в очередь или идёт. Клиента, который оборвал
+                // запрос по своему (короткому) таймауту, это спасает от потери
+                // id: повторив запрос, он получит ВТОРОЙ поиск по сети.
+                // Найдено ревью MCP-обвязки.
+                "pre_picked": true,
+                "note": "id уже выдан: заверши через GET /api/downloads/<id>, а не повторяй /api/fetch",
                 "picked_in_seconds": picked_in.as_secs(),
                 "waited_seconds": request.wait_seconds,
             }))
@@ -426,12 +671,48 @@ async fn retry_download(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
+    // ⛔ Первый вызов на неизвестный id упирался в библиотеку («download:
+    // ...»), а не в проверку статуса: ответ был бесполезный `retry_failed`
+    // вместо «такой загрузки нет». Состояние проверяем ДО похода в движок.
+    match state.engine.state.download(&id).map(|record| record.status) {
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": "загрузка не найдена", "code": "not_found", "retryable": false})),
+            )
+                .into_response()
+        }
+        Some(status) if status != "failed" => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("повторить можно только проваленную загрузку (сейчас: {status})"),
+                    "code": "not_failed",
+                    "state": status,
+                    "retryable": false,
+                })),
+            )
+                .into_response()
+        }
+        Some(_) => {}
+    }
     match state.engine.retry(id.clone()).await {
         Ok(new_id) => Json(json!({"retried": id, "downloadId": new_id})).into_response(),
-        Err(error) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": error, "code": "retry_failed"})),
-        )
-            .into_response(),
+        Err(error) => {
+            // «Повторить можно только проваленную» и «другого пира нет» —
+            // постоянные отказы: агент не должен повторять по кругу.
+            let (code, retryable) = if error.contains("другого пира") {
+                ("no_other_peer", false)
+            } else if error.contains("только проваленную") {
+                ("not_failed", false)
+            } else {
+                ("retry_failed", true)
+            };
+            (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": error, "code": code, "retryable": retryable })),
+            )
+                .into_response()
+        }
     }
 }

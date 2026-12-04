@@ -10,6 +10,10 @@ use crate::config::Config;
 use crate::state::{BeginOutcome, CancelOutcome, SearchHit, State};
 use crate::store::Store;
 
+#[path = "engine_review.rs"]
+mod review_fixes;
+use review_fixes::{fail_start, finish_completed, retry_candidates, retry_query};
+
 /// Команда вместе с меткой постановки в очередь.
 ///
 /// Без метки HTTP ждёт молча и отвечает «движок не ответил» без причины.
@@ -46,6 +50,8 @@ pub enum Command {
     DownloadBest {
         query: String,
         want_lossless: bool,
+        /// Пиры, от которых НЕ брать файл: их передача только что сорвалась.
+        avoid: Vec<String>,
         reply: std::sync::mpsc::Sender<Result<String, String>>,
     },
     Shutdown,
@@ -238,9 +244,9 @@ impl Engine {
 
 /// Сколько команда может прождать в очереди, прежде чем считается протухшей.
 ///
-/// Ориентир — самые долгие операции: поиск 15 с, автоподбор до пяти попыток
-/// по 60 с. 300 с покрывает и то, и другое, а настоящий завис виден за пять
-/// минут, а не за десять.
+/// По умолчанию поиск занимает 15 с, затем до трёх кандидатов по 15 с.
+/// 300 с — бюджет ожидания в очереди, а не прерывание выполняемой команды.
+/// Приоритет очереди не вытесняет уже выполняющийся блокирующий поиск.
 const COMMAND_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Ёмкость каждого канала. Реальный трафик — единицы команд в минуту;
@@ -438,9 +444,11 @@ fn run_engine(
             Command::DownloadBest {
                 query,
                 want_lossless,
+                avoid,
                 reply,
             } => {
-                let result = pick_and_start(&mut client, &state, &store, &config, &query, want_lossless);
+                let result =
+                    pick_and_start(&mut client, &state, &store, &config, &query, want_lossless, &avoid);
                 let _ = reply.send(result);
             }
             Command::Retry { id, reply } => {
@@ -522,7 +530,7 @@ fn start_download(
     size: u64,
     defer: bool,
 ) -> Result<String, String> {
-    start_download_claimed(client, state, store, config, user, remote_path, size, defer, None)
+    start_download_claimed(client, state, store, config, user, remote_path, size, defer, None, None)
 }
 
 /// То же, но с явно заданной записью.
@@ -543,6 +551,7 @@ fn start_download_claimed(
     size: u64,
     defer: bool,
     existing: Option<String>,
+    query: Option<&str>,
 ) -> Result<String, String> {
     // ⛔ Повтор того же файла с того же пира — всегда дубль: пир не отдаст его
     // быстрее, а провал запишется дважды. На живом замере было 8 пар повторов
@@ -570,6 +579,10 @@ fn start_download_claimed(
             }
         }
     };
+    // Persist the search identity even when starting the candidate fails.
+    if let Some(query) = query {
+        state.set_query(&id, query);
+    }
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
         store.save_state(state);
@@ -678,122 +691,20 @@ fn start_download_claimed(
                         });
                     }
                     DownloadStatus::Completed => {
-                        // Имя локального файла НЕ равно remote_path: библиотека
-                        // срезает общий префикс пути пира, а Completed приходит
-                        // РАНЬШЕ, чем она закончит переименование (наблюдали:
-                        // запись уже succeeded, файла со старым именем уже нет,
-                        // с новым — ещё нет). Поэтому: сначала помечаем успех,
-                        // потом до 15 с ищем файл по хвосту имени.
-                        // ⛔ Возвращаем признак перехода: если запись уже
-                        // терминальная (отменили или сняли по простою), вся
-                        // постобработка (поиск файла, проверка, completed_total)
-                        // идти НЕ должна — иначе отменённая загрузка засчитается
-                        // успешной. Найдено ревью Claude.
-                        let (transitioned, tail) = state_for_updates
-                            .update_download_with(&id_for_updates, |record| {
-                                let transitioned =
-                                    record.status == "queued" || record.status == "running";
-                                if transitioned {
-                                    record.status = "succeeded".to_owned();
-                                }
-                                if record.size == 0 {
-                                    record.size = record.bytes_downloaded;
-                                }
-                                record.bytes_downloaded = record.size;
-                                let tail = std::path::Path::new(&record.remote_path)
-                                    .file_name()
-                                    .map(|n| {
-                                        n.to_string_lossy()
-                                            .rsplit(['\\', '/'])
-                                            .next()
-                                            .unwrap_or_default()
-                                            .to_owned()
-                                    })
-                                    .unwrap_or_default();
-                                (transitioned, tail)
-                            })
-                            .unwrap_or_default();
-                        if !transitioned {
-                            info!(
-                                "[library] {id_for_updates}: Completed для уже завершённой записи — пропускаю"
-                            );
-                            break;
-                        }
-                        let deadline = std::time::Instant::now()
-                            + std::time::Duration::from_secs(15);
-                        let mut found = None;
-                        loop {
-                            let exact = std::path::Path::new(&download_dir).join(&tail);
-                            found = if exact.is_file() {
-                                Some(exact)
-                            } else {
-                                newest_matching(&download_dir, &tail)
-                            };
-                            if found.is_some() || std::time::Instant::now() >= deadline {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(500));
-                        }
-                        match found {
-                            Some(file) => {
-                                let sz = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-                                state_for_updates.update_download(&id_for_updates, |record| {
-                                    record.local_path =
-                                        Some(file.to_string_lossy().into_owned());
-                                });
-                                // ⛔ «Completed» от библиотеки значит «передача
-                                // кончилась», а не «файл целый». Битые FLAC уже
-                                // попадали в сток и всплывали на разборе вручную.
-                                // Ожидаемый размер — каталожный (из результата
-                                // поиска) или, если его не было, первое сообщение
-                                // пира в InProgress. Свой `size` библиотека
-                                // затирает фактическим, поэтому он не годится.
-                                // ⛔ НЕ `size`: библиотека перезаписывает его
-                                // фактически полученным, и оборванная передача
-                                // даёт совпадающие значения — сверка проходит
-                                // впустую. Ориентир — размер из каталога пира.
-                                // ⛔ Только `expected_size` (размер из каталога
-                                // пира). `.max(size).max(bytes_downloaded)` брал
-                                // НАИБОЛЬШЕЕ, а перезаписанные значения при
-                                // обрыве могут его превышать — порог завышался и
-                                // усечённый файл проходил проверку. Ревью Gemini.
-                                let expected = state_for_updates
-                                    .download(&id_for_updates)
-                                    .map(|record| record.expected_size)
-                                    .unwrap_or(0);
-                                if expected == 0 {
-                                    // ⛔ Сверять не с чем: `/download` без `size`
-                                    // парсится как 0, и пир так и не сообщил
-                                    // объём. Молча выдавать «целый» нельзя —
-                                    // это и была дыра, ради которой вводился
-                                    // expected_size. Говорим прямо.
-                                    warn!(
-                                        "[library] {id_for_updates}: размер неизвестен — целостность НЕ проверена"
-                                    );
-                                }
-                                match verify_download_sized(&file, expected) {
-                                    Ok(()) => state_for_updates.bump_completed(),
-                                    Err(reason) => {
-                                        warn!(
-                                            "[library] файл повреждён: {} — {reason}",
-                                            file.display()
-                                        );
-                                        state_for_updates.update_download(
-                                            &id_for_updates,
-                                            |record| {
-                                                record.status = "failed".to_owned();
-                                                record.error =
-                                                    Some(format!("повреждённый файл: {reason}"));
-                                            },
-                                        );
-                                    }
-                                }
-                                info!("[library] готово: {} ({} байт)", file.display(), sz);
-                            }
-                            None => warn!(
-                                "[library] файла в стоке нет ({id_for_updates}); искали {tail:?}"
-                            ),
-                        }
+                        // ⛔ `Completed` от библиотеки значит «передача
+                        // кончилась», а не «файл проверен нашим сервисом».
+                        // Текущий vendor шлёт событие ПОСЛЕ rename; прежние
+                        // версии имели другой порядок. Статус ставит
+                        // `finish_completed` — только по проверенному
+                        // файлу. Раньше `succeeded` ставился здесь сразу, а
+                        // пропавший файл давал лишь `warn!`: агент получал
+                        // «скачано» с `local_path: null`. Ревью Gemini.
+                        finish_completed(
+                            &state_for_updates,
+                            &id_for_updates,
+                            &download_dir,
+                            std::time::Duration::from_secs(15),
+                        );
                         break;
                     }
                     DownloadStatus::Cancelled => {
@@ -829,7 +740,14 @@ fn start_download_claimed(
             }
             store_for_updates.save_state(&state_for_updates);
         })
-        .map_err(|error| format!("spawn download watcher: {error}"))?;
+        .map_err(|error| {
+            // No watcher means nobody can account for this transfer: stop it
+            // before releasing its slot, then persist the actual failure.
+            let _ = client.cancel_download(user, remote_path);
+            let reason = format!("spawn download watcher: {error}");
+            fail_start(state, store, &id, &reason);
+            reason
+        })?;
 
     Ok(id)
 }
@@ -842,9 +760,30 @@ fn pick_and_start(
     config: &Config,
     query: &str,
     want_lossless: bool,
+    avoid: &[String],
 ) -> Result<String, String> {
     let hits = search(client, query, config)?;
-    let mut usable: Vec<_> = hits.into_iter().filter(|h| h.free_slot).collect();
+    let mut usable: Vec<_> = hits
+        .into_iter()
+        .filter(|h| h.free_slot)
+        // ⛔ Пир, только что не отдавший файл (`The user went offline`,
+        // `Overwhelmed with requests`), оказывается первым и по слоту, и по
+        // скорости — и автоподбор звал его снова, тратя на провал ещё 15 с.
+        // Агент, который сам повторяет fetch после transfer_failed, получал
+        // ТУ ЖЕ загрузку. Найдено ревью Claude («может ли новый fetch взять
+        // того же пира») — да, мог.
+        .filter(|h| !avoid.iter().any(|name| name == &h.user))
+        .collect();
+    // ⛔ Порядок ответов сетевого поиска — это порядок прихода пакетов, а не
+    // качество пира: `search()` сортирует, но фильтр `free_slot` и потери при
+    // отборе перемешивают. Прежде брались ПЕРВЫЕ три — фактически случайные.
+    // Агентскому пути нужен тот же порядок, что отдаёт `/api/searches`.
+    usable.sort_by(|a, b| {
+        b.free_slot
+            .cmp(&a.free_slot)
+            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            .then(b.size.cmp(&a.size))
+    });
     if want_lossless {
         let lossless: Vec<_> = usable
             .iter()
@@ -860,13 +799,15 @@ fn pick_and_start(
             .collect();
         if !lossless.is_empty() {
             usable = lossless;
+            // Отбор по формату сохраняет порядок `usable` — пиры с лучшей
+            // скоростью остаются первыми, `take(MAX_ATTEMPTS)` берёт их.
         }
     }
     if usable.is_empty() {
         return Err("не найдено ни одного пира со свободным слотом".to_owned());
     }
 
-    // Пять кандидатов, минута на каждого: первая попытка («слот свободен»
+    // До трёх кандидатов, до 15 с наблюдения за каждым: первая попытка («слот свободен»
     // от пира, который на деле не отвечает) проваливается молча, поэтому
     // «не взял — берём следующего» должно быть решением, а не исключением.
     // Слоты ограничивает очередь (`defer`), а не этот цикл: стартовавший
@@ -874,16 +815,20 @@ fn pick_and_start(
     const MAX_ATTEMPTS: usize = 3;
     let mut last_error = String::from("нет кандидатов");
     for (n, candidate) in usable.into_iter().take(MAX_ATTEMPTS).enumerate() {
-        let id = start_download(
-            client,
-            state,
-            store,
-            config,
-            &candidate.user,
-            &candidate.path,
-            candidate.size,
-            false,
-        )?;
+        let id = match start_download_claimed(
+            client, state, store, config, &candidate.user, &candidate.path,
+            candidate.size, false, None, Some(query),
+        ) {
+            Ok(id) => id,
+            Err(error) => {
+                warn!("[autopick] старт у {} отклонён: {error} — берём следующего", candidate.user);
+                last_error = error;
+                continue;
+            }
+        };
+        // Запоминаем запрос: по нему следующий автоподбор поймёт, чьи провалы
+        // относятся к этому треку (см. `DownloadRecord::query`).
+        state.set_query(&id, query);
         info!(
             "[autopick] {}/{}{} ({} байт) -> {id}",
             n + 1,
@@ -895,7 +840,7 @@ fn pick_and_start(
                 .unwrap_or(&candidate.path),
             candidate.size
         );
-        // ⛔ 60 с на КАЖДОГО из пяти кандидатов давали до 5 минут ожидания в
+        // ⛔ Раньше 60 с на каждого из пяти кандидатов давали до 5 минут ожидания в
         // HTTP-ручке: `/api/fetch` висел 75 с, а клиент думал, что поиск не
         // работает. Пир либо отвечает быстро (`running`), либо уже прислал
         // провал; 15 с достаточно, чтобы увидеть первое событие.
@@ -970,6 +915,20 @@ impl Engine {
     /// (`tokio::spawn`) — значит держать блокировку в tokio-воркере.
     #[allow(clippy::needless_pass_by_value)]
     pub fn download_best(&self, query: String, want_lossless: bool) -> Result<String, String> {
+        self.download_best_avoiding(query, want_lossless, Vec::new())
+    }
+
+    /// То же, но с запретом на пиров: их передача только что сорвалась.
+    ///
+    /// `avoid` не бывает пустым на бесконечное время: `/api/fetch` кладёт туда
+    /// пиров из недавних `failed` по этому же треку. Пустой список — обычный
+    /// автоподбор, поведение прежнее.
+    pub fn download_best_avoiding(
+        &self,
+        query: String,
+        want_lossless: bool,
+        avoid: Vec<String>,
+    ) -> Result<String, String> {
         let (reply, rx) = std::sync::mpsc::channel();
         // Через канал движка: поиск и старт загрузки должны идти в его потоке,
         // а не в tokio-воркере (иначе ватчер остаётся с мёртвым соединением).
@@ -978,6 +937,7 @@ impl Engine {
             Command::DownloadBest {
                 query,
                 want_lossless,
+                avoid,
                 reply,
             },
         )?;
@@ -1028,13 +988,11 @@ fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Confi
             size,
             false,
             Some(id.clone()),
+            None,
         ) {
             Ok(_) => {}
             Err(error) => {
-                state.update_download(&id, |record| {
-                    record.status = "failed".to_owned();
-                    record.error = Some(error);
-                });
+                fail_start(state, store, &id, &error);
             }
         }
     }
@@ -1335,29 +1293,26 @@ pub fn retry_download(
     if record.status != "failed" {
         return Err("повторить можно только проваленную загрузку".to_owned());
     }
-    let query = std::path::Path::new(&record.remote_path)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| record.remote_path.clone());
+    let query = retry_query(&record);
     let hits = search(client, &query, config)?;
-    let candidate = hits
-        .into_iter()
-        .find(|hit| hit.free_slot && hit.user != record.user)
-        .ok_or_else(|| "другого пира с этим треком не нашлось".to_owned())?;
-    let new_id = start_download(
-        client,
-        state,
-        store,
-        config,
-        &candidate.user,
-        &candidate.path,
-        candidate.size,
-        false,
-    )?;
-    state.update_download(id, |old| {
-        old.error = Some(format!("повторено как {new_id}"));
-    });
-    Ok(new_id)
+    let candidates = retry_candidates(&record, hits);
+    let mut last_error = "другого пира с этим треком в исходном формате не нашлось".to_owned();
+    for candidate in candidates.into_iter().take(3) {
+        match start_download_claimed(
+            client, state, store, config, &candidate.user, &candidate.path,
+            candidate.size, false, None, Some(&query),
+        ) {
+            Ok(new_id) => {
+                state.update_download(id, |old| {
+                    old.error = Some(format!("повторено как {new_id}"));
+                });
+                store.save_state(state);
+                return Ok(new_id);
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 /// Проверить, что шары существуют и не пусты.

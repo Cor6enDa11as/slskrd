@@ -30,3 +30,6 @@ src.bak-*/
 .DS_Store
 .idea/
 .vscode/
+
+# vendored crate build cache
+vendor/*/target/
