@@ -26,6 +26,16 @@ pub struct DownloadRecord {
     /// Метка создания (секунды от эпохи): порядок истории и подрезка.
     #[serde(default)]
     pub created_at: u64,
+    /// Текст запроса, которым загрузка была найдена (только автоподбор).
+    ///
+    /// ⛔ Раньше связи «запись → запрос» не было вовсе, и запрет писать тому же
+    /// пиру (`avoid` в `/api/fetch`) работал поиском подстроки в пути пира.
+    /// Путь пира — `music\Korn\1994 - Korn\01 Blind.flac`, запрос —
+    /// `korn blind`: подстроки нет, запрет пуст, и повторный `fetch` звал
+    /// ровно того же упавшего пира. Проверено на живой истории (53 провала).
+    /// Пусто у явно заданных загрузок — им автоподбор не нужен.
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -39,6 +49,8 @@ pub struct SearchHit {
 
 #[derive(Default)]
 pub struct Inner {
+    /// Completed received; keep the slot and protect validation from cancellation.
+    pub finalizing: std::collections::HashSet<String>,
     pub downloads: HashMap<String, DownloadRecord>,
     /// Очередь ожидающих слотов: (id, user, remote_path, size).
     pub pending: Vec<(String, String, String, u64)>,
@@ -310,6 +322,16 @@ impl State {
         inner.pending.push((id, user, remote_path, size));
     }
 
+    /// Запомнить, каким запросом загрузка была найдена.
+    ///
+    /// Нужен автоподбору: при повторе он запрещает того же пира, а без
+    /// запроса не знает, чьи провалы относятся к делу (см. `query`).
+    pub fn set_query(&self, id: &str, query: &str) {
+        self.update_download_with(id, |record| {
+            record.query = Some(query.to_owned());
+        });
+    }
+
     /// Взять следующую загрузку из очереди, если есть свободный слот.
     ///
     /// Слот считается ЗАНЯТЫМ, как только очередь его выдала: запись
@@ -408,7 +430,27 @@ impl State {
             .collect();
         let mut failed = 0usize;
         for (id, record) in inner.downloads.iter_mut() {
-            if record.status == "running" && !in_queue.contains(id) {
+            // ⛔ `queued` НЕ восстанавливается на старте: стартовая запись та,
+            // что лежит в спасённом `pending`. Остальные `queued` — заготовки,
+            // прерванные остановкой, и раньше они зависали в `queued` навсегда:
+            // выдать их очередь не может, отменить — «не начата», проверить —
+            // «ждёт слот». Живой прогон это и показал: запись из `/api/fetch`
+            // осталась `queued` после рестарта демона.
+            // ⛔ Трогать можно ТОЛЬКО незавершённые. Без этой проверки
+            // функция метила `failed` всю ИСТОРИЮ — 200 терминальных записей
+            // на живом замере, причём успешные теряли `succeeded` и
+            // ``local_path``, а сообщение «передача умерла вместе с процессом»
+            // появлялось у скачанного файла.
+            if !matches!(record.status.as_str(), "running" | "queued") {
+                continue;
+            }
+            // ⛔ Правило: в очереди переживает рестарт только элемент
+            // `pending`, поэтому незавершённая запись без него мертва — в
+            // каком бы статусе ни застряла (`running` после падения,
+            // `queued`-заготовка до постановки). Чей элемент есть —
+            // восстанавливается как был.
+            let in_flight = !in_queue.contains(id);
+            if in_flight {
                 record.status = "failed".to_owned();
                 record.error = Some("прервано остановкой демона".to_owned());
                 failed += 1;
@@ -498,6 +540,7 @@ impl State {
             .downloads
             .iter()
             .filter(|(_, record)| record.status == "running")
+            .filter(|(id, _)| !inner.finalizing.contains(*id))
             .filter(|(id, _)| {
                 inner
                     .progress
@@ -507,6 +550,20 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         (!stalled.is_empty()).then_some(stalled)
+    }
+
+    /// Atomically claim post-transfer validation, without publishing success.
+    pub fn begin_finalization(&self, id: &str) -> Option<DownloadRecord> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let record = inner.downloads.get(id)?.clone();
+        if !matches!(record.status.as_str(), "queued" | "running") || !inner.finalizing.insert(id.to_owned()) {
+            return None;
+        }
+        Some(record)
+    }
+
+    pub fn end_finalization(&self, id: &str) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).finalizing.remove(id);
     }
 
     pub fn bump_completed(&self) {
@@ -563,6 +620,7 @@ impl State {
     /// статуса и запись его обязаны быть в одной блокировке.
     pub fn finish_if_running(&self, id: &str, status: &str, error: Option<String>) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return false; }
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
@@ -584,6 +642,7 @@ impl State {
     /// и отмена затирала успех. Найдено ревью Gemini.
     pub fn cancel_if_active(&self, id: &str, error: String) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return false; }
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
@@ -640,6 +699,7 @@ impl State {
                 bytes_downloaded: 0,
                 local_path: None,
                 error: None,
+                query: None,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -676,6 +736,7 @@ impl State {
     /// Отменить, различая исходы.
     pub fn cancel_result(&self, id: &str, error: String) -> CancelOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return CancelOutcome::AlreadyFinished; }
         let Some(record) = inner.downloads.get_mut(id) else {
             return CancelOutcome::NotFound;
         };
