@@ -34,6 +34,18 @@ fn rand_suffix() -> String {
     format!("{nanos}-{seq}")
 }
 
+#[test]
+fn remote_queue_timeout_defaults_and_override_are_independent() {
+    let default = load_from(BASE).unwrap();
+    assert_eq!(default.transfer_timeout_seconds, 300);
+    assert_eq!(default.remote_queue_timeout_seconds, 1800);
+    let configured = load_from(&format!("{BASE}\nremote_queue_timeout_seconds = 42\n")).unwrap();
+    assert_eq!(configured.remote_queue_timeout_seconds, 42);
+    assert_eq!(configured.transfer_timeout_seconds, 300);
+    let disabled = load_from(&format!("{BASE}\nremote_queue_timeout_seconds = 0\n")).unwrap();
+    assert_eq!(disabled.remote_queue_timeout_seconds, 0);
+}
+
 const BASE: &str = r#"
 username = "tester"
 password = "secret"
