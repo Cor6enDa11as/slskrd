@@ -17,6 +17,8 @@ fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
         local_path: None,
         error: None,
         query: None,
+        retry_of: None,
+        retry_family: None,
         created_at: 0,
     }
 }
@@ -305,6 +307,20 @@ fn a_stalled_transfer_without_any_progress_is_detected() {
 }
 
 #[test]
+fn retry_family_excludes_all_previously_tried_peers_across_chain() {
+    let state = State::default();
+    for (id, user) in [("a", "peer-a"), ("b", "peer-b"), ("c", "peer-c")] {
+        state.begin_or_reuse(id.into(), user, "song.flac", 8);
+    }
+    state.set_retry_parent("b", "a");
+    state.set_retry_parent("c", "b");
+    let mut peers = state.retry_family_peers("a");
+    peers.sort();
+    assert_eq!(peers, ["peer-a", "peer-b", "peer-c"]);
+    assert_eq!(state.retry_family_peers("c"), peers);
+}
+
+#[test]
 fn cancelling_a_queued_download_frees_its_queue_slot() {
     // ⛔ Регрессия (ревью ChatGPT): отмена не убирала запись из очереди, элемент
     // переживал её и висел мусором. `take_pending_for_slot` такой элемент
@@ -318,7 +334,7 @@ fn cancelling_a_queued_download_frees_its_queue_slot() {
         state.cancel_result("ждёт", "отменено".to_owned()),
         CancelOutcome::Cancelled
     );
-    assert!(state.drop_pending("ждёт"));
+    assert!(!state.drop_pending("ждёт"), "отмена уже атомарно убрала pending");
     assert_eq!(state.pending_len(), 0, "очередь освобождена");
 }
 
