@@ -33,6 +33,9 @@ pub struct Config {
     pub max_active_downloads: usize,
     #[serde(default = "default_transfer_timeout")]
     pub transfer_timeout_seconds: u64,
+    /// Separate bounded wait for a peer's remote queue; 0 disables this budget.
+    #[serde(default = "default_remote_queue_timeout")]
+    pub remote_queue_timeout_seconds: u64,
     #[serde(default = "default_search_timeout")]
     pub search_timeout_seconds: u64,
 }
@@ -57,6 +60,9 @@ fn default_max_active() -> usize {
 }
 fn default_transfer_timeout() -> u64 {
     300
+}
+fn default_remote_queue_timeout() -> u64 {
+    1800
 }
 fn default_search_timeout() -> u64 {
     15

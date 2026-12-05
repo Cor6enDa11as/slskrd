@@ -20,6 +20,19 @@ struct ApiState {
     token: Option<String>,
 }
 
+/// Test seam invokes the actual private handlers, never a replacement policy.
+#[cfg(test)]
+pub(crate) async fn lifecycle_test_request(engine: Arc<Engine>, fetch_request: bool, wait_seconds: u64) -> Response {
+    let state = State(ApiState { engine, token: None });
+    if fetch_request {
+        fetch(state, HeaderMap::new(), Json(FetchRequest { query: "song".into(), lossless: true, wait_seconds })).await
+    } else {
+        add_download(state, HeaderMap::new(), Json(DownloadRequest {
+            user: None, remote_path: "song".into(), size: 0, want_lossless: true,
+        })).await
+    }
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct ListQuery {
     limit: Option<usize>,
@@ -157,7 +170,7 @@ async fn cancel_download(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    cancel_outcome(&state, &id)
+    cancel_outcome(&state, &id).await
 }
 
 /// `DELETE /api/downloads/<id>`: честный исход отмены.
@@ -165,8 +178,8 @@ async fn cancel_download(
 /// ⛔ `Ok(())` из `Engine::cancel` означал «команда поставлена», а не
 /// «передача остановлена»: на уже завершённой записи ответ был `200
 /// {"cancelled": id}`, и агент считал скачанное отменённым. Найдено ревью Qwen.
-fn cancel_outcome(state: &ApiState, id: &str) -> Response {
-    match state.engine.cancel(id) {
+async fn cancel_outcome(state: &ApiState, id: &str) -> Response {
+    match state.engine.cancel(id).await {
         Ok(()) => {
             // ⛔ Движок отвечает `Ok` и на гонку с финалом («отмена, когда
             // файл уже готов»), поэтому исход подтверждаем ПО СОСТОЯНИЮ после
@@ -209,7 +222,7 @@ async fn cancel_download_body(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    cancel_outcome(&state, &request.id)
+    cancel_outcome(&state, &request.id).await
 }
 
 async fn add_download(
@@ -229,19 +242,13 @@ async fn add_download(
             .into_response();
     }
 
-    // Автоподбор: когда пир не задан явно, ищем файл в сети и берём лучшего
-    // кандидата со свободным слотом — это то, что спасает от мёртвых пиров.
-    // Автоподбор синхронный НАМЕРЕННО: внутри он держит поток до минуты,
-    // и делать это в tokio-воркере нельзя — ватчер загрузки на таком
-    // воркере после «running» не получает событий соединения (0 байт).
-    // spawn_blocking выносит ожидание в свой поток.
+    // Blocking network work stays in the engine thread; HTTP awaits admission
+    // asynchronously so dropping the handler also drops its Caller guard.
     let result = if user.trim().is_empty() {
         let engine = state.engine.clone();
         let query = request.remote_path.clone();
         let lossless = request.want_lossless;
-        tokio::task::spawn_blocking(move || engine.download_best(query, lossless))
-            .await
-            .unwrap_or_else(|e| Err(format!("автоподбор упал: {e}")))
+        engine.download_best_async(query, lossless, Vec::new()).await
     } else {
         state
             .engine
@@ -527,7 +534,7 @@ async fn fetch(
             .into_response();
     }
 
-    // Автоподбор держит поток до минуты: только spawn_blocking.
+    // The async handler owns admission; no detached blocking waiter survives it.
     let engine = state.engine.clone();
     let query = request.query.clone();
     let lossless = request.lossless;
@@ -535,37 +542,28 @@ async fn fetch(
     // слоту, и по скорости. Без запрета повторный `fetch` звал ровно его же.
     let avoid = recent_failures_for(&state.engine.state, &request.query);
     let search_started = std::time::Instant::now();
-    let started =
-        tokio::task::spawn_blocking(move || engine.download_best_avoiding(query, lossless, avoid));
-    let id = match started.await {
-        Ok(Ok(id)) => id,
-        Ok(Err(error)) => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": error,
-                    "code": "fetch_failed",
-                    "retryable": false,
-                })),
-            )
-                .into_response();
-        }
+    let id = match engine.download_best_async(query, lossless, avoid).await {
+        Ok(id) => id,
         Err(error) => {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("{error}"), "code": "internal"})),
-            )
-                .into_response();
+                StatusCode::CONFLICT,
+                Json(json!({"error": error, "code": "fetch_failed", "retryable": false})),
+            ).into_response();
         }
     };
 
     // ⛔ Таймер скачивания начинается ПОСЛЕ подбора: поиск по сети — это 15 с,
     // и они раньше съедали из `wait_seconds` львиную долю бюджета.
     let picked_in = search_started.elapsed();
-    let deadline =
-        tokio::time::Instant::now() + std::time::Duration::from_secs(request.wait_seconds);
+    let transfer_started = tokio::time::Instant::now();
+    // An unrepresentable waiting budget becomes polling-only, never a panic
+    // after acceptance that would hide the already created download id.
+    let deadline = transfer_started.checked_add(std::time::Duration::from_secs(request.wait_seconds))
+        .unwrap_or(transfer_started);
     loop {
-        if let Some(record) = state.engine.state.download(&id) {
+        // One snapshot: terminal handling and the waiting response must agree.
+        let record = state.engine.state.download(&id);
+        if let Some(record) = record.as_ref() {
             match record.status.as_str() {
                 "succeeded" => {
                     return Json(json!({
@@ -609,18 +607,21 @@ async fn fetch(
                 _ => {}
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            // ⛔ "pending" читалось как «поиск ещё идёт», хотя подбор уже
-            // вернул id и передача могла начаться. Отдаём настоящий статус.
-            let status = state
-                .engine
-                .state
-                .download(&id)
-                .map(|record| record.status)
-                .unwrap_or_else(|| "queued".to_owned());
+        let stopping = state.engine.is_stopping();
+        if stopping || tokio::time::Instant::now() >= deadline {
+            // Preserve the legacy state/status fields, but do not present a
+            // reserved slot as proof of transferred bytes. Same projection as GET.
+            let status = record.as_ref().map(|r| r.status.as_str()).unwrap_or("unknown");
+            let phase = record.as_ref().map(|r| r.phase()).unwrap_or("unknown");
+            let started = record.as_ref().is_some_and(|r| r.started());
+            let slot_reserved = record.as_ref().is_some_and(|r| r.slot_reserved());
             return Json(json!({
                 "state": "downloading",
                 "status": status,
+                "phase": phase,
+                "started": started,
+                "slot_reserved": slot_reserved,
+                "stopping": stopping,
                 "id": id,
                 // Агент вызывает только MCP-инструменты: HTTP-путь ему
                 // бесполезен. Отдаём имя инструмента и его аргумент.
@@ -636,7 +637,7 @@ async fn fetch(
                 "pre_picked": true,
                 "note": "id уже выдан: заверши через GET /api/downloads/<id>, а не повторяй /api/fetch",
                 "picked_in_seconds": picked_in.as_secs(),
-                "waited_seconds": request.wait_seconds,
+                "waited_seconds": transfer_started.elapsed().as_secs(),
             }))
             .into_response();
         }
@@ -701,7 +702,11 @@ async fn retry_download(
         Err(error) => {
             // «Повторить можно только проваленную» и «другого пира нет» —
             // постоянные отказы: агент не должен повторять по кругу.
-            let (code, retryable) = if error.contains("другого пира") {
+            let (code, retryable) = if error.contains("лимит истории пиров") {
+                ("retry_exhausted", false)
+            } else if error.contains("семейство уже завершено успешно") {
+                ("already_succeeded", false)
+            } else if error.contains("другого пира") {
                 ("no_other_peer", false)
             } else if error.contains("только проваленную") {
                 ("not_failed", false)

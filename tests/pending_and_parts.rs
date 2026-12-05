@@ -14,6 +14,8 @@ fn record(id: &str, status: &str) -> DownloadRecord {
         local_path: None,
         error: None,
         query: None,
+        retry_of: None,
+        retry_family: None,
         created_at: 1,
     }
 }
@@ -149,6 +151,32 @@ fn stale_part_files_are_removed_and_fresh_ones_kept() {
     assert_eq!(removed, 1);
     assert!(!old.exists(), "старый .part должен быть удалён");
     assert!(dir.join("now.flac.1234.part").exists(), "свежий не трогаем");
+}
+
+#[test]
+fn nested_transfer_parts_are_cleaned_without_following_directory_symlinks() {
+    let dir = temp_dir("nested-parts");
+    let external = temp_dir("external-parts");
+    let transfer = dir.join("transfer-id");
+    std::fs::create_dir_all(&transfer).unwrap();
+    let old = transfer.join("song.flac.123.part");
+    let outside = external.join("outside.part");
+    let ready = transfer.join("song.flac");
+    for path in [&old, &outside, &ready] {
+        std::fs::write(path, b"data").unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400)
+        )).unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, dir.join("external-link")).unwrap();
+    assert_eq!(slskrd::engine::clean_stale_parts(dir.to_str().unwrap(), 86400), 1);
+    assert!(!old.exists());
+    assert!(outside.exists());
+    assert!(ready.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(external).unwrap();
 }
 
 #[test]
