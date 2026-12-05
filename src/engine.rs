@@ -1,5 +1,10 @@
 use std::sync::Arc;
 
+#[path = "engine_control.rs"]
+mod control;
+use control::{Caller, Operation, WorkerControl};
+pub use control::Request;
+
 use soulseek_rs::{
     CancelHandle, Client, ClientSettings, DownloadStatus, PeerAddress, SearchResult,
 };
@@ -12,7 +17,7 @@ use crate::store::Store;
 
 #[path = "engine_review.rs"]
 mod review_fixes;
-use review_fixes::{fail_start, finish_completed, retry_candidates, retry_query};
+use review_fixes::{fail_start, finish_completed, retry_candidates, retry_query, transfer_directory};
 
 /// Команда вместе с меткой постановки в очередь.
 ///
@@ -21,6 +26,13 @@ use review_fixes::{fail_start, finish_completed, retry_candidates, retry_query};
 pub struct Queued {
     pub command: Command,
     pub queued_at: std::time::Instant,
+    pub request: Arc<Request>,
+}
+
+impl Queued {
+    pub fn new(command: Command, queued_at: std::time::Instant) -> Self {
+        Self { command, queued_at, request: Request::new(queued_at + COMMAND_MAX_WAIT) }
+    }
 }
 
 /// Команды, которые HTTP-слой передаёт движку. Движок библиотеки блокирующий,
@@ -28,7 +40,7 @@ pub struct Queued {
 pub enum Command {
     Search {
         query: String,
-        reply: tokio::sync::oneshot::Sender<Vec<SearchHit>>,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<SearchHit>, String>>,
     },
     Download {
         user: String,
@@ -39,12 +51,12 @@ pub enum Command {
     /// Повторить проваленную загрузку с другим пиром.
     Retry {
         id: String,
-        reply: std::sync::mpsc::Sender<Result<String, String>>,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
     /// Отмена загрузки: делает её поток движка (он владеет клиентом).
     Cancel {
         ask: DeferredCancel,
-        reply: std::sync::mpsc::Sender<Result<(), String>>,
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
     },
     /// Поиск + старт загрузки ОДНИМ шагом в потоке движка.
     DownloadBest {
@@ -54,7 +66,16 @@ pub enum Command {
         avoid: Vec<String>,
         reply: std::sync::mpsc::Sender<Result<String, String>>,
     },
-    Shutdown,
+    /// HTTP owns the Caller guard directly; no detached spawn_blocking waiter.
+    DownloadBestAsync {
+        query: String,
+        want_lossless: bool,
+        avoid: Vec<String>,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+    Shutdown {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
 }
 
 pub struct Engine {
@@ -67,9 +88,25 @@ pub struct Engine {
     store: Store,
     cancel: CancelHandle,
     live: std::sync::Mutex<Vec<(String, CancelHandle)>>,
+    control: Arc<WorkerControl>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Момент старта — для аптайма в `/api/stats`.
     started_at: std::time::Instant,
 }
+
+fn initial_state(config: &Config) -> State {
+    let state = State::default();
+    state.set_max_active(config.max_active_downloads);
+    state
+}
+
+#[cfg(test)]
+#[path = "engine_block_a_tests.rs"]
+mod block_a_tests;
+
+#[cfg(test)]
+#[path = "engine_p1_tests.rs"]
+mod p1_tests;
 
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
@@ -77,7 +114,7 @@ impl Engine {
         // Две: urgent (скачать) и normal (искать).
         let (tx_urgent, rx_urgent) = mpsc::sync_channel(QUEUE_CAPACITY);
         let (tx_normal, rx_normal) = mpsc::sync_channel(QUEUE_CAPACITY);
-        let mut state = State::default();
+        let mut state = initial_state(&config);
 
         std::fs::create_dir_all(&config.download_dir)
             .map_err(|error| format!("mkdir {}: {error}", config.download_dir))?;
@@ -151,6 +188,8 @@ impl Engine {
         client.set_max_peers(MAX_PEERS);
 
         let cancel = client.cancel_handle();
+        let control = Arc::new(WorkerControl::default());
+        let control_for_worker = control.clone();
         let state = Arc::new(state);
         let state_for_worker = state.clone();
         let worker_config = config.clone();
@@ -158,7 +197,7 @@ impl Engine {
 
         // Один поток на весь блокирующий движок. Два потока в tokio остаются
         // под HTTP — так демон держится в считанных десятках мегабайт.
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("slskrd-engine".to_owned())
             .spawn(move || {
                 run_engine(
@@ -168,6 +207,7 @@ impl Engine {
                     state_for_worker,
                     store_for_worker,
                     worker_config,
+                    control_for_worker,
                 )
             })
             .map_err(|error| format!("spawn engine: {error}"))?;
@@ -180,6 +220,8 @@ impl Engine {
             store,
             cancel,
             live: std::sync::Mutex::new(Vec::new()),
+            control,
+            worker: std::sync::Mutex::new(Some(worker)),
             started_at: std::time::Instant::now(),
         })
     }
@@ -187,8 +229,8 @@ impl Engine {
     /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.enqueue(&self.tx_normal, Command::Search { query, reply })?;
-        rx.await.map_err(|_| "движок не ответил".to_owned())
+        let caller = self.enqueue(&self.tx_normal, Command::Search { query, reply })?;
+        caller.wait(rx).await
     }
 
     pub async fn download(
@@ -198,7 +240,7 @@ impl Engine {
         size: u64,
     ) -> Result<String, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        self.enqueue(
+        let caller = self.enqueue(
             &self.tx_urgent,
             Command::Download {
                 user,
@@ -207,9 +249,7 @@ impl Engine {
                 reply,
             },
         )?;
-        rx.await
-            .map_err(|_| "движок не ответил".to_owned())
-            .and_then(|inner| inner)
+        caller.wait(rx).await
     }
 
     /// Положить команду в канал, не блокируя tokio-воркер.
@@ -217,36 +257,70 @@ impl Engine {
     /// ⛔ `SyncSender::send` блокирующий: при полном канале он замораживает
     /// воркер и с ним весь HTTP (так у нас уже «висели» загрузки на нуле).
     /// `try_send` превращает «канал полон» во внятную ошибку немедленно.
-    fn enqueue(&self, tx: &mpsc::SyncSender<Queued>, command: Command) -> Result<(), String> {
-        tx.try_send(Queued {
-            command,
-            queued_at: std::time::Instant::now(),
-        })
+    fn enqueue(&self, tx: &mpsc::SyncSender<Queued>, command: Command) -> Result<Caller, String> {
+        self.control.check()?;
+        let queued = Queued::new(command, std::time::Instant::now());
+        let caller = Caller(queued.request.clone());
+        tx.try_send(queued)
         .map_err(|error| match error {
             mpsc::TrySendError::Full(_) => "очередь движка переполнена".to_owned(),
             mpsc::TrySendError::Disconnected(_) => "движок остановлен".to_owned(),
-        })
+        })?;
+        Ok(caller)
     }
 
     /// Повторить проваленную загрузку (с другим пиром).
     pub async fn retry(&self, id: String) -> Result<String, String> {
-        let (reply, rx) = std::sync::mpsc::channel();
-        self.enqueue(&self.tx_urgent, Command::Retry { id, reply })?;
-        rx.recv_timeout(COMMAND_MAX_WAIT)
-            .map_err(|_| "движок не ответил на повтор".to_owned())?
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::Retry { id, reply })?;
+        caller.wait(rx).await
     }
 
-    pub async fn shutdown(&self) {
-        let _ = self.enqueue(&self.tx_urgent, Command::Shutdown);
-        self.cancel.cancel();
+    /// Close admission immediately, including while HTTP requests are draining.
+    pub fn request_shutdown(&self) { self.control.stop(); }
+
+    pub fn is_stopping(&self) -> bool {
+        self.control.stopping.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The async request owns admission until the real result is returned.
+    /// Dropping an HTTP future expires a still-unaccepted search/start.
+    pub async fn download_best_async(&self, query: String, want_lossless: bool, avoid: Vec<String>) -> Result<String, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::DownloadBestAsync { query, want_lossless, avoid, reply })?;
+        caller.wait(rx).await
+    }
+
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.shutdown_until(tokio::time::Instant::now() + COMMAND_MAX_WAIT).await
+    }
+
+    async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Result<(), String> {
+        self.request_shutdown(); // independent of command queues, including a full urgent queue
+        loop {
+            {
+                let mut worker = self.worker.lock().unwrap_or_else(|p| p.into_inner());
+                if worker.as_ref().is_none_or(|handle| handle.is_finished()) {
+                    let outcome = worker.take().map(|handle| handle.join());
+                    self.cancel.cancel(); // only after the actual thread has finished (including Client::drop)
+                    return match outcome {
+                        Some(Err(_)) => Err("поток движка аварийно завершился".into()),
+                        _ => Ok(()),
+                    };
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // Do not cancel the client under a live worker. main handles
+                // this explicit failure with a non-successful process exit.
+                return Err("таймаут остановки: поток движка ещё работает; клиент не отменён".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 }
 
-/// Сколько команда может прождать в очереди, прежде чем считается протухшей.
-///
-/// По умолчанию поиск занимает 15 с, затем до трёх кандидатов по 15 с.
-/// 300 с — бюджет ожидания в очереди, а не прерывание выполняемой команды.
-/// Приоритет очереди не вытесняет уже выполняющийся блокирующий поиск.
+/// Absolute budget from enqueue through search to side-effect admission.
+/// After acceptance the caller waits for the actual result, never a false timeout.
 const COMMAND_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Ёмкость каждого канала. Реальный трафик — единицы команд в минуту;
@@ -304,6 +378,7 @@ fn run_engine(
     state: Arc<State>,
     store: Store,
     config: Config,
+    control: Arc<WorkerControl>,
 ) {
     // Библиотека держит П-подключение каждому пиру, который отдал результаты
     // поиска (BROWSE_PROTECT_WINDOW), и сама его не отпускает: поток-актор
@@ -321,8 +396,10 @@ fn run_engine(
     let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     loop {
-        // Любая пауза в работе — повод поднять из очереди следующую загрузку.
-        pump_queue(&client, &state, &store, &config);
+        if control.check().is_err() { break; }
+        let background = Operation { control: &control, request: None };
+        pump_queue(&client, &state, &store, &config, &background);
+        if control.check().is_err() { break; }
         supervise_session(&mut client, &state);
         // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
         // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
@@ -332,13 +409,17 @@ fn run_engine(
         // а зависшая передача видна за минуту даже при полной тишине.
         if last_stall_check.elapsed() >= STALL_CHECK_EVERY {
             last_stall_check = std::time::Instant::now();
-            if let Some(stuck) = state.stalled_running(config.transfer_timeout_seconds) {
+            // Vendor stores queue positions but does not emit Queued on the
+            // update channel. Observe confirmed remote waits before stall checks.
+            for download in client.get_all_downloads() {
+                observe_remote_queue(&state, &download);
+            }
+            let mut stuck = state.stalled_running(config.transfer_timeout_seconds).unwrap_or_default();
+            stuck.extend(state.expired_remote_queues(config.remote_queue_timeout_seconds));
+            if !stuck.is_empty() {
                 for id in stuck {
                     if let Some(record) = state.download(&id) {
-                        warn!(
-                            "загрузка {id} без прогресса дольше {} с — снимаю",
-                            config.transfer_timeout_seconds
-                        );
+                        warn!("загрузка {id}: истёк бюджет прогресса или удалённой очереди — снимаю");
                         let ask = DeferredCancel {
                             user: record.user.clone(),
                             path: record.remote_path.clone(),
@@ -376,6 +457,7 @@ fn run_engine(
                         );
                     }
                     for user in batch.peers {
+                        if control.check().is_err() { break; }
                         if let Err(error) = client.connect_peer(&user) {
                             warn!("ленивое переподключение {user}: {error}");
                         }
@@ -390,6 +472,20 @@ fn run_engine(
                 continue;
             }
         };
+        // A Shutdown command is never stale. The public shutdown path uses
+        // the out-of-band control and the JoinHandle, not this reply.
+        if let Command::Shutdown { reply } = queued.command {
+            control.stop();
+            store.save_state(&state);
+            drop(client);
+            let _ = reply.send(());
+            return;
+        }
+        let operation = Operation { control: &control, request: Some(&queued.request) };
+        if let Err(reason) = operation.check() {
+            reject_command(queued.command, reason);
+            continue;
+        }
         // Протухшая команда: клиент уже не ждёт «старые» данные, а движок
         // был занят чем-то долгим. Отвечаем отказом и не исполняем.
         let waited = queued.queued_at.elapsed();
@@ -403,7 +499,7 @@ fn run_engine(
         }
         match queued.command {
             Command::Search { query, reply } => {
-                let hits = match search(&mut client, &query, &config) {
+                let hits = match search(&mut client, &query, &config, &operation) {
                     Ok(hits) => {
                         {
                             let mut backlog =
@@ -417,11 +513,11 @@ fn run_engine(
                             }
                         }
                         state.set_search(hits.clone());
-                        hits
+                        Ok(hits)
                     }
                     Err(error) => {
-                        state.set_error(Some(error));
-                        Vec::new()
+                        state.set_error(Some(error.clone()));
+                        Err(error)
                     }
                 };
                 let _ = reply.send(hits);
@@ -432,7 +528,7 @@ fn run_engine(
                 size,
                 reply,
             } => {
-                match start_download(&client, &state, &store, &config, &user, &remote_path, size, false) {
+                match start_download(&client, &state, &store, &config, &user, &remote_path, size, false, &operation) {
                     Ok(id) => {
                         let _ = reply.send(Ok(id));
                     }
@@ -448,31 +544,52 @@ fn run_engine(
                 reply,
             } => {
                 let result =
-                    pick_and_start(&mut client, &state, &store, &config, &query, want_lossless, &avoid);
+                    pick_and_start(&mut client, &state, &store, &config, &query, want_lossless, &avoid, &operation);
+                let _ = reply.send(result);
+            }
+            Command::DownloadBestAsync { query, want_lossless, avoid, reply } => {
+                let result = pick_and_start(&mut client, &state, &store, &config, &query, want_lossless, &avoid, &operation);
                 let _ = reply.send(result);
             }
             Command::Retry { id, reply } => {
-                let result = retry_download(&mut client, &state, &store, &config, &id);
+                let result = retry_download_guarded(&mut client, &state, &store, &config, &id, &operation);
                 let _ = reply.send(result);
             }
             Command::Cancel { ask, reply } => {
-                let result = cancel_download(&client, &state, &store, &ask);
+                let result = operation.accept().and_then(|_guard| cancel_download(&client, &state, &store, &ask));
                 let _ = reply.send(result);
             }
-            Command::Shutdown => {
-                if state.pending_len() == 0 {
-                    break;
-                }
-            }
+            Command::Shutdown { .. } => unreachable!("handled before stale checks"),
         }
+    }
+    store.save_state(&state);
+}
+
+fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) {
+    if !matches!(download.status, DownloadStatus::Queued) || download.queue_position.is_none() { return; }
+    let Some(id) = std::path::Path::new(&download.download_directory).file_name().and_then(|n| n.to_str()) else { return };
+    if state.download(id).is_some_and(|record|
+        record.user == download.username && record.remote_path == download.filename
+    ) {
+        state.note_remote_queued(id);
     }
 }
 
-fn search(client: &mut Client, query: &str, config: &Config) -> Result<Vec<SearchHit>, String> {
-    let timeout = std::time::Duration::from_secs(config.search_timeout_seconds);
+fn search(client: &mut Client, query: &str, config: &Config, operation: &Operation<'_>) -> Result<Vec<SearchHit>, String> {
+    operation.check()?;
+    #[cfg(test)]
+    if let Some(result) = p1_tests::mock_search() {
+        operation.check()?;
+        return result;
+    }
+    let mut timeout = std::time::Duration::from_secs(config.search_timeout_seconds);
+    if let Some(request) = operation.request {
+        timeout = timeout.min(request.deadline.saturating_duration_since(std::time::Instant::now()));
+    }
     let responses: Vec<SearchResult> = client
-        .search(query, timeout)
+        .search_with_cancel(query, timeout, Some(operation.control.stopping.clone()))
         .map_err(|error| format!("search: {error}"))?;
+    operation.check()?;
 
     let mut hits = Vec::new();
     for response in responses {
@@ -529,8 +646,9 @@ fn start_download(
     remote_path: &str,
     size: u64,
     defer: bool,
+    operation: &Operation<'_>,
 ) -> Result<String, String> {
-    start_download_claimed(client, state, store, config, user, remote_path, size, defer, None, None)
+    start_download_claimed(client, state, store, config, user, remote_path, size, defer, None, None, None, operation)
 }
 
 /// То же, но с явно заданной записью.
@@ -552,7 +670,12 @@ fn start_download_claimed(
     defer: bool,
     existing: Option<String>,
     query: Option<&str>,
+    retry_parent: Option<&str>,
+    operation: &Operation<'_>,
 ) -> Result<String, String> {
+    let _admission = operation.accept()?;
+    #[cfg(test)]
+    p1_tests::before_start();
     // ⛔ Повтор того же файла с того же пира — всегда дубль: пир не отдаст его
     // быстрее, а провал запишется дважды. На живом замере было 8 пар повторов
     // по три штуки (агентские повторы fetch). Отдаём id уже идущей загрузки.
@@ -567,12 +690,25 @@ fn start_download_claimed(
             // ⛔ Происхождение записи берём ЯВНО, а не из статуса: у
             // переиспользованной записи статус тоже может быть `queued`, и
             // тогда её пытались бы стартовать повторно. Ревью Gemini (2-й круг).
-            match state.begin_or_reuse(
-                uuid::Uuid::new_v4().to_string(),
-                user,
-                remote_path,
-                size,
-            ) {
+            let outcome = if let Some(parent) = retry_parent {
+                let outcome = state.begin_retry_or_reuse(
+                    parent, uuid::Uuid::new_v4().to_string(), user, remote_path, size, query,
+                ).map_err(|error| match error {
+                    crate::state::RetryError::ParentNotFound => "загрузка не найдена".to_owned(),
+                    crate::state::RetryError::ParentNotFailed => "повторить можно только проваленную загрузку".to_owned(),
+                    crate::state::RetryError::PeerAlreadyTried(peer) => format!("пир уже использован в семействе повторов: {peer}"),
+                    crate::state::RetryError::FamilySaturated => "достигнут лимит истории пиров семейства повторов".to_owned(),
+                    crate::state::RetryError::FamilySucceeded(id) => format!("семейство уже завершено успешно: {id}"),
+                    crate::state::RetryError::IdExists => "коллизия идентификатора повтора".to_owned(),
+                })?;
+                // Persist ancestry and the reserved peer BEFORE claiming a slot
+                // or calling vendor: even synchronous start failures are attempts.
+                if matches!(outcome, BeginOutcome::Created(_)) { store.save_state(state); }
+                outcome
+            } else {
+                state.begin_or_reuse(uuid::Uuid::new_v4().to_string(), user, remote_path, size)
+            };
+            match outcome {
                 // Этот файл уже качается — второй раз не стартуем.
                 BeginOutcome::Existing(id) => return Ok(id),
                 BeginOutcome::Created(id) => id,
@@ -610,11 +746,24 @@ fn start_download_claimed(
     // просто возвращать Err: запись осталась бы `running` вне очереди, висела
     // в лимите навсегда и занимала место среди max_active_downloads. Живой
     // замер: три подряд отказа → три вечно `running` записи с нулём байт.
-    let (_download, mut updates) = match client.download(
+    // Isolate each transfer: library output names are only basenames and can
+    // collide across peers/requests when all downloads share one directory.
+    let transfer_dir = transfer_directory(&config.download_dir, &id);
+    std::fs::create_dir_all(&transfer_dir).map_err(|error| {
+        let reason = format!("создать каталог загрузки {}: {error}", transfer_dir.display());
+        fail_start(state, store, &id, &reason);
+        reason
+    })?;
+    let transfer_dir = transfer_dir.to_string_lossy().into_owned();
+    operation.check().map_err(|reason| {
+        fail_start(state, store, &id, &reason);
+        reason
+    })?;
+    let (_download, updates) = match client.download(
         remote_path.to_owned(),
         user.to_owned(),
         size,
-        config.download_dir.clone(),
+        transfer_dir.clone(),
     ) {
         Ok(pair) => pair,
         Err(error) => {
@@ -631,13 +780,13 @@ fn start_download_claimed(
     let id_for_updates = id.clone();
     // Каталог стока нужен потоку watcher'а: по нему проверяется, что файл
     // действительно лёг на диск (единственное доказательство приёмки).
-    let download_dir = config.download_dir.clone();
+    let download_dir = transfer_dir;
     let store_for_updates = store.clone();
     std::thread::Builder::new()
         .name("slskrd-dl".to_owned())
         .spawn(move || {
             state_for_updates.note_progress(&id_for_updates, 0);
-            state_for_updates.update_download(&id_for_updates, |record| {
+            state_for_updates.update_active(&id_for_updates, |record| {
                 record.status = "running".to_owned();
             });
             store_for_updates.save_state(&state_for_updates);
@@ -645,7 +794,7 @@ fn start_download_claimed(
             state_for_updates.trim_history(200);
             while let Ok(status) = updates.recv() {
                 match status {
-                    DownloadStatus::Queued => {}
+                    DownloadStatus::Queued => state_for_updates.note_remote_queued(&id_for_updates),
                     DownloadStatus::InProgress {
                         bytes_downloaded,
                         total_bytes,
@@ -656,7 +805,7 @@ fn start_download_claimed(
                         // ещё InProgress. Они дописывали байты, и API показывал
                         // «отменено», но с растущим прогрессом. Проверено живьём.
                         // Найдено ревью Qwen.
-                        state_for_updates.update_download(&id_for_updates, |record| {
+                        state_for_updates.update_active(&id_for_updates, |record| {
                             if record.status == "queued" || record.status == "running" {
                                 record.status = "running".to_owned();
                                 record.bytes_downloaded = bytes_downloaded;
@@ -683,7 +832,7 @@ fn start_download_claimed(
                         total_bytes,
                     } => {
                         state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
-                        state_for_updates.update_download(&id_for_updates, |record| {
+                        state_for_updates.update_active(&id_for_updates, |record| {
                             record.bytes_downloaded = bytes_downloaded;
                             if total_bytes > 0 {
                                 record.size = total_bytes;
@@ -708,7 +857,7 @@ fn start_download_claimed(
                         break;
                     }
                     DownloadStatus::Cancelled => {
-                        state_for_updates.update_download(&id_for_updates, |record| {
+                        state_for_updates.update_active(&id_for_updates, |record| {
                             // Терминальный исход, поставленный раньше (например
                             // «остановлено: нет прогресса»), не переписываем.
                             if record.status == "queued" || record.status == "running" {
@@ -720,14 +869,14 @@ fn start_download_claimed(
                     }
                     DownloadStatus::Failed(reason) => {
                         warn!("загрузка {id_for_updates} провалена: {reason:?}");
-                        state_for_updates.update_download(&id_for_updates, |record| {
+                        state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
                             record.error = reason;
                         });
                         break;
                     }
                     DownloadStatus::TimedOut => {
-                        state_for_updates.update_download(&id_for_updates, |record| {
+                        state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
                             record.error = Some("таймаут".to_owned());
                         });
@@ -749,6 +898,7 @@ fn start_download_claimed(
             reason
         })?;
 
+    store.save_state(state);
     Ok(id)
 }
 
@@ -761,8 +911,9 @@ fn pick_and_start(
     query: &str,
     want_lossless: bool,
     avoid: &[String],
+    operation: &Operation<'_>,
 ) -> Result<String, String> {
-    let hits = search(client, query, config)?;
+    let hits = search(client, query, config, operation)?;
     let mut usable: Vec<_> = hits
         .into_iter()
         .filter(|h| h.free_slot)
@@ -807,17 +958,14 @@ fn pick_and_start(
         return Err("не найдено ни одного пира со свободным слотом".to_owned());
     }
 
-    // До трёх кандидатов, до 15 с наблюдения за каждым: первая попытка («слот свободен»
-    // от пира, который на деле не отвечает) проваливается молча, поэтому
-    // «не взял — берём следующего» должно быть решением, а не исключением.
-    // Слоты ограничивает очередь (`defer`), а не этот цикл: стартовавший
-    // список живёт в `pending` и подхватывается по мере освобождения мест.
+    // Retry only synchronous refusal. An accepted/queued id is not proof of
+    // first bytes; watcher and status polling own the asynchronous outcome.
     const MAX_ATTEMPTS: usize = 3;
     let mut last_error = String::from("нет кандидатов");
     for (n, candidate) in usable.into_iter().take(MAX_ATTEMPTS).enumerate() {
         let id = match start_download_claimed(
             client, state, store, config, &candidate.user, &candidate.path,
-            candidate.size, false, None, Some(query),
+            candidate.size, false, None, Some(query), None, operation,
         ) {
             Ok(id) => id,
             Err(error) => {
@@ -826,9 +974,8 @@ fn pick_and_start(
                 continue;
             }
         };
-        // Запоминаем запрос: по нему следующий автоподбор поймёт, чьи провалы
-        // относятся к этому треку (см. `DownloadRecord::query`).
-        state.set_query(&id, query);
+        // The creation path owns query metadata. Never mutate an Existing id.
+        store.save_state(state);
         info!(
             "[autopick] {}/{}{} ({} байт) -> {id}",
             n + 1,
@@ -840,36 +987,9 @@ fn pick_and_start(
                 .unwrap_or(&candidate.path),
             candidate.size
         );
-        // ⛔ Раньше 60 с на каждого из пяти кандидатов давали до 5 минут ожидания в
-        // HTTP-ручке: `/api/fetch` висел 75 с, а клиент думал, что поиск не
-        // работает. Пир либо отвечает быстро (`running`), либо уже прислал
-        // провал; 15 с достаточно, чтобы увидеть первое событие.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            if let Some(record) = state.download(&id) {
-                match record.status.as_str() {
-                    "succeeded" => return Ok(id),
-                    "running" => return Ok(id),
-                    "failed" => {
-                        last_error = record.error.unwrap_or_else(|| "провал".to_owned());
-                        warn!(
-                            "[autopick] пир {} не отдал: {last_error} — берём следующего",
-                            candidate.user
-                        );
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                info!(
-                    "[autopick] пир {} ещё не начал отдавать за 15 с — оставлен в очереди",
-                    candidate.user
-                );
-                return Ok(id);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
+        // Do not hold the only worker for a queued transfer. Return admission,
+        // allowing pump_queue/cancel to run on the next iteration immediately.
+        return Ok(id);
     }
     Err(last_error)
 }
@@ -932,7 +1052,7 @@ impl Engine {
         let (reply, rx) = std::sync::mpsc::channel();
         // Через канал движка: поиск и старт загрузки должны идти в его потоке,
         // а не в tokio-воркере (иначе ватчер остаётся с мёртвым соединением).
-        self.enqueue(
+        let caller = self.enqueue(
             &self.tx_urgent,
             Command::DownloadBest {
                 query,
@@ -941,13 +1061,12 @@ impl Engine {
                 reply,
             },
         )?;
-        rx.recv_timeout(COMMAND_MAX_WAIT)
-            .map_err(|_| "автоподбор не ответил: движок занят".to_owned())?
+        caller.wait_sync(rx)
     }
 
     /// Отменить активную загрузку. Пока передача идёт в потоке движка,
     /// отмена означает: помечаем запись и просим у движка снять передачу.
-    pub fn cancel(&self, id: &str) -> Result<(), String> {
+    pub async fn cancel(&self, id: &str) -> Result<(), String> {
         let record = self.state.download(id).ok_or_else(|| "загрузка не найдена".to_owned())?;
         if matches!(record.status.as_str(), "succeeded" | "failed") {
             return Err("загрузка уже завершена".to_owned());
@@ -955,26 +1074,27 @@ impl Engine {
         // ⛔ Раньше здесь только ставился статус `failed`, а библиотеку никто
         // не просил сбросить передачу: файл продолжал качаться и занимать слот.
         // Теперь отмена идёт через движок (он владеет клиентом).
-        let deferred = self.state.drop_pending(id);
+        // No mutation here: enqueue can fail or the command can expire.
         let ask = DeferredCancel {
             user: record.user.clone(),
             path: record.remote_path.clone(),
             id: id.to_owned(),
-            was_queued: deferred,
+            was_queued: false, // determined atomically by the command handler
         };
-        let (reply, rx) = mpsc::channel();
-        self.enqueue(&self.tx_urgent, Command::Cancel { ask, reply })?;
-        rx.recv_timeout(COMMAND_MAX_WAIT)
-            .map_err(|_| "движок не ответил на отмену".to_owned())?
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::Cancel { ask, reply })?;
+        caller.wait(rx).await
     }
 }
 
 /// Стартовать из очереди столько загрузок, сколько позволяет лимит слотов.
-fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Config) {
+fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Config, operation: &Operation<'_>) {
     // ⚠️ Слот занимается здесь, в момент выдачи из очереди: `take_pending_for_slot`
     // переводит запись в `queued` в той же блокировке. Иначе два соседних
     // вызова видят «всего один running» и выдают по загрузке каждый.
-    while let Some((id, user, remote_path, size)) = state.take_pending_for_slot() {
+    loop {
+        if operation.check().is_err() { break; }
+        let Some((id, user, remote_path, size)) = state.take_pending_for_slot() else { break };
         // ⛔ Запись взята из очереди и УЖЕ в `running`: передаём её id явно,
         // иначе `begin_or_reuse` перезапишет её копией и сбросит статус.
         // Найдено ревью Claude.
@@ -989,9 +1109,22 @@ fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Confi
             false,
             Some(id.clone()),
             None,
+            None,
+            operation,
         ) {
             Ok(_) => {}
             Err(error) => {
+                if error == "движок остановлен" {
+                    // Stop won before the vendor start (either at admission
+                    // or at the final pre-download barrier). Preserve durable
+                    // pending work instead of losing the popped reservation.
+                    state.update_download(&id, |record| {
+                        record.status = "queued".into(); record.error = None;
+                    });
+                    state.push_pending(id, user, remote_path, size);
+                    store.save_state(state);
+                    break;
+                }
                 fail_start(state, store, &id, &error);
             }
         }
@@ -1097,55 +1230,30 @@ const STALE_PART_SECONDS: u64 = 24 * 60 * 60;
 
 /// Удалить `.part` старше `max_age_secs`. Возвращает число удалённых.
 pub fn clean_stale_parts(dir: &str, max_age_secs: u64) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let now = std::time::SystemTime::now();
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_part = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
-        if !is_part {
-            continue;
+    fn clean(path: &std::path::Path, now: std::time::SystemTime, max_age_secs: u64) -> usize {
+        let Ok(entries) = std::fs::read_dir(path) else { return 0 };
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let item = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                removed += clean(&item, now, max_age_secs);
+                continue;
+            }
+            if !item.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("part")) { continue; }
+            let old_enough = entry.metadata().and_then(|meta| meta.modified()).ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age.as_secs() > max_age_secs);
+            if old_enough && std::fs::remove_file(&item).is_ok() { removed += 1; }
         }
-        let old_enough = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age.as_secs() > max_age_secs);
-        if old_enough && std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
+        removed
     }
-    removed
+    clean(std::path::Path::new(dir), std::time::SystemTime::now(), max_age_secs)
 }
 
 /// Число потоков в сотнях (для лога; на слабой ARM это видно до EAGAIN).
 fn thread_count_mb() -> Option<u64> {
     let count = std::fs::read_dir("/proc/self/task").ok()?.count() as u64;
     Some(count / 100)
-}
-
-/// Самый свежий файл в стоке с таким хвостом имени.
-///
-/// Библиотека срезает из имени общий префикс пути пира (`...\Nevermind\1-07 -
-/// Lithium.mp3` -> `1-07 - Lithium.mp3`), а при докачке пишет временное имя.
-/// Поэтому точное совпадение — только первый вариант, иначе смотрим хвост.
-fn newest_matching(dir: &str, name: &str) -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .map(|n| n.to_string_lossy().ends_with(name))
-                    .unwrap_or(false)
-        })
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
 /// Запрос на отмену, переданный в поток движка.
@@ -1166,15 +1274,13 @@ fn cancel_download(
 ) -> Result<(), String> {
     // ⛔ Сначала АТОМАРНО отбираем запись, и только потом трогаем библиотеку.
     // Иначе (как раньше) `cancel_download` уходил в библиотеку ещё до проверки
-    // статуса — в том числе для передачи, которая уже завершилась, а по
-    // контракту `Completed` приходит ДО переименования `.part`.
+    // статуса — в том числе для уже завершённой передачи. Текущий vendor
+    // отправляет Completed после rename; finalizing защищает проверку файла.
     // Ревью Gemini (двойная блокировка) и ChatGPT (порядок вызова).
-    let label = if ask.was_queued {
-        "отменено пользователем (была в очереди)"
-    } else {
-        "отменено пользователем"
-    };
-    match state.cancel_result(&ask.id, label.to_owned()) {
+    let (outcome, was_queued) = state.cancel_and_dequeue(
+        &ask.id, "отменено пользователем".to_owned(),
+    );
+    match outcome {
         // Уже терминальная или её нет — библиотеку не трогаем, и не врём,
         // будто отменили. Найдено ревью Claude.
         CancelOutcome::AlreadyFinished => {
@@ -1185,11 +1291,10 @@ fn cancel_download(
     }
     // ⛔ Отменённую запись надо вынуть из очереди: иначе элемент переживает
     // запись и висит мусором. Найдено ревью ChatGPT.
-    state.drop_pending(&ask.id);
-    let library_had_it = !ask.was_queued && client.cancel_download(&ask.user, &ask.path);
+    let library_had_it = !was_queued && client.cancel_download(&ask.user, &ask.path);
     let label = if library_had_it {
         "отменено пользователем"
-    } else if ask.was_queued {
+    } else if was_queued {
         "отменено пользователем (была в очереди)"
     } else {
         // Библиотека уже не знала эту передачу: отменять нечего,
@@ -1206,17 +1311,24 @@ fn cancel_download(
 /// Ответить отказом тому, кто ждёт результат протухшей команды.
 fn reject_stale(command: Command, waited: std::time::Duration) {
     let reason = format!("движок занят {:.0} с — команда устарела", waited.as_secs_f64());
+    reject_command(command, reason);
+}
+
+fn reject_command(command: Command, reason: String) {
     match command {
         Command::Search { reply, .. } => {
             // У поиска ответ — просто список: пустой означает «ничего не нашли».
             // Отказ виден в журнале; клиент не должен ждать ещё раз.
             warn!("устаревший поиск отклонён: {reason}");
-            let _ = reply.send(Vec::new());
+            let _ = reply.send(Err(reason));
         }
         Command::Download { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
         Command::DownloadBest { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::DownloadBestAsync { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
         Command::Cancel { reply, .. } => {
@@ -1225,7 +1337,7 @@ fn reject_stale(command: Command, waited: std::time::Duration) {
         Command::Retry { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
-        Command::Shutdown => {}
+        Command::Shutdown { .. } => {} // never acknowledge a rejected shutdown as completed
     }
 }
 
@@ -1289,18 +1401,48 @@ pub fn retry_download(
     config: &Config,
     id: &str,
 ) -> Result<String, String> {
+    // Preserve the standalone library API; Engine dispatch always supplies its
+    // own shared stop signal and caller admission through the guarded entry.
+    let control = WorkerControl::default();
+    let request = Request::new(std::time::Instant::now() + COMMAND_MAX_WAIT);
+    let operation = Operation { control: &control, request: Some(&request) };
+    retry_download_guarded(client, state, store, config, id, &operation)
+}
+
+fn retry_download_guarded(
+    client: &mut Client,
+    state: &Arc<State>,
+    store: &Store,
+    config: &Config,
+    id: &str,
+    operation: &Operation<'_>,
+) -> Result<String, String> {
+    operation.check()?;
     let record = state.download(id).ok_or_else(|| "загрузка не найдена".to_owned())?;
     if record.status != "failed" {
         return Err("повторить можно только проваленную загрузку".to_owned());
     }
+    match state.retry_family_existing(id) {
+        Ok(Some(existing)) => return Ok(existing),
+        Ok(None) => {},
+        Err(crate::state::RetryError::FamilySucceeded(done)) =>
+            return Err(format!("семейство уже завершено успешно: {done}")),
+        Err(error) => return Err(error.to_string()),
+    }
     let query = retry_query(&record);
-    let hits = search(client, &query, config)?;
-    let candidates = retry_candidates(&record, hits);
+    let hits = search(client, &query, config, operation)?;
+    let tried_peers = state.retry_family_peers(id);
+    let mut unique_peers = std::collections::HashSet::new();
+    let candidates = retry_candidates(&record, hits)
+        .into_iter()
+        .filter(|hit| !tried_peers.contains(&hit.user))
+        .filter(|hit| unique_peers.insert(hit.user.clone()))
+        .collect::<Vec<_>>();
     let mut last_error = "другого пира с этим треком в исходном формате не нашлось".to_owned();
     for candidate in candidates.into_iter().take(3) {
         match start_download_claimed(
             client, state, store, config, &candidate.user, &candidate.path,
-            candidate.size, false, None, Some(&query),
+            candidate.size, false, None, Some(&query), Some(id), operation,
         ) {
             Ok(new_id) => {
                 state.update_download(id, |old| {
@@ -1390,7 +1532,7 @@ fn cancel_stuck(
     let claimed = state.finish_if_running(
         &ask.id,
         "failed",
-        Some("остановлено: нет прогресса".to_owned()),
+        Some("остановлено: истёк бюджет прогресса или удалённой очереди".to_owned()),
     );
     if !claimed {
         // Запись уже терминальная: трогать библиотеку нельзя, это не наша передача.
@@ -1400,7 +1542,7 @@ fn cancel_stuck(
     if !library_had_it {
         state.update_download(&ask.id, |record| {
             record.error =
-                Some("остановлено: нет прогресса (передача в библиотеке уже не шла)".to_owned());
+                Some("остановлено: истёк бюджет ожидания (передача в библиотеке уже не шла)".to_owned());
         });
     }
     store.save_state(state);

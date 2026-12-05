@@ -2,6 +2,10 @@
 use super::*;
 use crate::state::DownloadRecord;
 
+pub(super) fn transfer_directory(root: &str, id: &str) -> std::path::PathBuf {
+    std::path::Path::new(root).join(id)
+}
+
 pub(super) fn fail_start(state: &State, store: &Store, id: &str, reason: &str) {
     state.update_download(id, |record| {
         if matches!(record.status.as_str(), "queued" | "running") {
@@ -26,8 +30,9 @@ pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::ti
             return;
         }
         let exact = std::path::Path::new(dir).join(tail);
-        let found = if !tail.is_empty() && exact.is_file() { Some(exact) }
-            else if !tail.is_empty() { newest_matching(dir, tail) } else { None };
+        // The library writes exactly the remote basename inside this transfer's
+        // private directory. A suffix match can belong to an unrelated file.
+        let found = if !tail.is_empty() && exact.is_file() { Some(exact) } else { None };
         if found.is_some() || std::time::Instant::now() >= deadline { break found; }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
@@ -83,12 +88,24 @@ pub(super) fn retry_query(record: &DownloadRecord) -> String {
         })
 }
 
+fn retry_track_key(path: &str) -> Vec<String> {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    // Conservative filename identity: never infer a track from a broad query.
+    // Keep numbers, artists, versions and editions; a false negative is safer
+    // than silently substituting another track or live/remastered version.
+    stem.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty()).map(str::to_owned).collect()
+}
+
 pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) -> Vec<SearchHit> {
     // Preserve the original format. Do not silently downgrade a failed FLAC.
     let ext = extension(&record.remote_path);
     let expected = record.expected_size;
+    let identity = retry_track_key(&record.remote_path);
     let mut candidates: Vec<_> = hits.into_iter().filter(|h| h.free_slot && h.user != record.user)
-        .filter(|h| !ext.is_empty() && extension(&h.path) == ext).collect();
+        .filter(|h| !ext.is_empty() && extension(&h.path) == ext)
+        .filter(|h| !identity.is_empty() && retry_track_key(&h.path) == identity).collect();
     candidates.sort_by(|a, b| {
         let exact = |h: &SearchHit| expected > 0 && h.size == expected;
         exact(b).cmp(&exact(a)).then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
@@ -116,6 +133,30 @@ mod tests {
     impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
     fn hit(user: &str, path: &str, size: u64, speed: u64) -> SearchHit {
         SearchHit { user: user.into(), path: path.into(), size, free_slot: true, speed: Some(speed) }
+    }
+    #[test] fn each_transfer_has_an_isolated_output_directory() {
+        let first = transfer_directory("/downloads", "id-a");
+        let second = transfer_directory("/downloads", "id-b");
+        assert_ne!(first, second);
+        assert_eq!(first, std::path::PathBuf::from("/downloads/id-a"));
+    }
+    #[test] fn unrelated_suffix_file_is_not_accepted() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.join("someone-else-song.flac"), b"fLaC1234").unwrap();
+        f.complete();
+        assert_eq!(f.record().status, "failed");
+        assert!(f.record().local_path.is_none());
+    }
+    #[test] fn same_basename_in_other_transfer_is_not_accepted() {
+        let f = Fixture::new();
+        let mine = transfer_directory(f.dir.to_str().unwrap(), "id");
+        let other = transfer_directory(f.dir.to_str().unwrap(), "other");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("song.flac"), b"fLaC1234").unwrap();
+        finish_completed(&f.state, "id", mine.to_str().unwrap(), std::time::Duration::ZERO);
+        assert_eq!(f.record().status, "failed");
+        assert!(f.record().local_path.is_none());
     }
     #[test] fn missing_file_fails_instead_of_claiming_success() {
         let f = Fixture::new(); f.complete();

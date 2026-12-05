@@ -20,6 +20,8 @@ fn record(id: &str, user: &str, path: &str) -> DownloadRecord {
         local_path: None,
         error: Some("The user went offline".to_owned()),
         query: None,
+        retry_of: None,
+        retry_family: None,
         created_at: 1,
     }
 }
