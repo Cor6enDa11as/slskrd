@@ -17,6 +17,8 @@ fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
         local_path: None,
         error: None,
         query: None,
+        retry_of: None,
+        retry_family: None,
         created_at,
     }
 }

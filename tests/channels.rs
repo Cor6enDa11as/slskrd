@@ -16,12 +16,11 @@ fn command(name: &'static str) -> Command {
 }
 
 fn queued(name: &'static str, age: Duration) -> Queued {
-    Queued {
-        command: command(name),
+    Queued::new(command(name),
         // Instant нельзя сдвинуть назад, поэтому возраст задаём через `now - age`
         // только для уже прошедшего времени.
-        queued_at: Instant::now() - age.min(Duration::from_secs(3600)),
-    }
+        Instant::now() - age.min(Duration::from_secs(3600)),
+    )
 }
 
 fn query_of(queued: &Queued) -> &str {

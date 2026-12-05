@@ -63,9 +63,17 @@ async fn main() {
     };
     info!("HTTP API на http://{bind}");
 
-    let shutdown = async {
+    let engine_for_shutdown = engine.clone();
+    let shutdown = async move {
         let _ = tokio::signal::ctrl_c().await;
         info!("получен сигнал остановки");
+        engine_for_shutdown.request_shutdown();
+        // Do not wait for HTTP draining before monitoring worker exit: an
+        // accepted request itself may be waiting on a wedged vendor call.
+        if let Err(error) = engine_for_shutdown.shutdown().await {
+            error!("остановка движка не подтверждена: {error}");
+            std::process::exit(5);
+        }
     };
 
     if let Err(error) = axum::serve(listener, app)
@@ -75,6 +83,9 @@ async fn main() {
         error!("HTTP-сервер завершился с ошибкой: {error}");
     }
 
-    engine.shutdown().await;
+    if let Err(error) = engine.shutdown().await {
+        error!("остановка движка не подтверждена: {error}");
+        std::process::exit(5);
+    }
     info!("slskrd остановлен");
 }
