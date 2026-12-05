@@ -36,6 +36,9 @@ const INDEX: &str = r#"<!doctype html>
 <div class="empty" id="empty" hidden>загрузок пока нет</div>
 <script>
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const meta = document.getElementById("meta");
+let latest = 0;    // монотонный номер тика: устаревший ответ не перезаписывает свежий
+let lastData = ""; // сериализованный снимок: таблица перерисовывается только при изменении
 
 async function tick() {
   try {
@@ -43,34 +46,105 @@ async function tick() {
     const token = localStorage.getItem("slskrd-token");
     if (token) headers["Authorization"] = "Bearer " + token;
 
+    const check = (r) => {
+      if (!r.ok) {
+        const err = new Error("HTTP " + r.status);
+        err.status = r.status;
+        throw err;
+      }
+      return r.json();
+    };
+
+    const seq = ++latest;
     const [status, list] = await Promise.all([
-      fetch("/api/status", { headers }).then((r) => r.json()),
-      fetch("/api/downloads", { headers }).then((r) => r.json()),
+      fetch("/api/status", { headers }).then(check),
+      // Сервер clamp'ит limit до 10000: запрос без limit отдаёт только
+      // последние 100 записей с truncated: true, который легко пропустить.
+      fetch("/api/downloads?limit=10000", { headers }).then(check),
     ]);
+    if (seq !== latest) return; // ответ раннего тика пришёл после позднего
 
-    document.getElementById("meta").textContent =
+    meta.textContent =
       `версия ${status.version} · активных загрузок: ${status.active_downloads}` +
-      (status.last_error ? ` · ошибка: ${status.last_error}` : "");
+      (status.last_error ? ` · ошибка: ${status.last_error}` : "") +
+      ` · обновлено: ${new Date().toTimeString().slice(0, 8)}`;
 
-    const rows = document.getElementById("rows");
+    const data = JSON.stringify([status, list]);
     const items = list.downloads || [];
     document.getElementById("empty").hidden = items.length > 0;
-    rows.innerHTML = items.map((d) => {
-      const pct = d.size > 0 ? Math.min(100, Math.round((d.bytes_downloaded / d.size) * 100)) : 0;
-      return `<tr>
-        <td>${esc(d.user)}</td>
-        <td>${esc(d.remote_path)}</td>
-        <td class="${esc(d.status)}">${esc(d.status)}${d.error ? " — " + esc(d.error) : ""}</td>
-        <td><div class="bar"><i style="width:${pct}%"></i></div><small>${pct}% · ${Math.round(d.bytes_downloaded / 1048576)} МБ</small></td>
-      </tr>`;
-    }).join("");
+    if (list.truncated) {
+      meta.textContent += ` · показаны ${list.returned} из ${list.total}`;
+    }
+    if (data !== lastData) {
+      lastData = data;
+      document.getElementById("rows").innerHTML = items.map((d) => {
+        const pct = d.size > 0 ? Math.min(100, Math.round((d.bytes_downloaded / d.size) * 100)) : 0;
+        return `<tr>
+          <td>${esc(d.user)}</td>
+          <td>${esc(d.remote_path)}</td>
+          <td class="${esc(d.status)}">${esc(d.status)}${d.error ? " — " + esc(d.error) : ""}</td>
+          <td><div class="bar"><i style="width:${pct}%"></i></div><small>${pct}% · ${Math.round(d.bytes_downloaded / 1048576)} МБ</small></td>
+        </tr>`;
+      }).join("");
+    }
   } catch (e) {
-    document.getElementById("meta").textContent = "нет связи с демоном: " + e;
+    if (e && e.status === 401) {
+      meta.textContent = "доступ запрещён: требуется токен API (slskrd-token в localStorage)";
+    } else {
+      meta.textContent = "нет связи с демоном: " + e +
+        (lastData ? " · данные устарели" : "");
+    }
+  } finally {
+    // Цепочка вместо setInterval: следующий тик только после завершения
+    // предыдущего, параллельные опросы невозможны.
+    setTimeout(tick, 2000);
   }
 }
 tick();
-setInterval(tick, 2000);
 </script>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::INDEX;
+
+    /// Регрессии по ревью страницы (Qwen, 247bdd2): клиент обязан проверять
+    /// HTTP-статус, не наслаивать опросы и не терять усечённый список.
+    #[test]
+    fn index_page_review_guards() {
+        assert!(
+            INDEX.contains("if (!r.ok)"),
+            "клиент не проверяет HTTP-статус: 401/500 маскируются под пустые данные"
+        );
+        assert!(
+            INDEX.contains("e.status === 401"),
+            "401 должен показываться отдельным сообщением про токен"
+        );
+        assert!(
+            INDEX.contains("setTimeout(tick, 2000)") && !INDEX.contains("setInterval("),
+            "опрос должен идти цепочкой setTimeout, а не наслаивающимся setInterval"
+        );
+        assert!(
+            INDEX.contains("seq !== latest"),
+            "устаревший ответ должен отбрасываться, а не перезаписывать свежий снимок"
+        );
+        assert!(
+            INDEX.contains("limit=10000"),
+            "список должен запрашиваться целиком: дефолт сервера — 100 записей"
+        );
+        assert!(
+            INDEX.contains("list.truncated"),
+            "усечение должно доводиться до оператора"
+        );
+        assert!(
+            INDEX.contains("данные устарели"),
+            "при сбое опроса нужна пометка устаревания данных"
+        );
+        assert!(
+            INDEX.contains("data !== lastData"),
+            "таблица должна перерисовываться только при изменении данных"
+        );
+    }
+}
