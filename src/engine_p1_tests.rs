@@ -1,0 +1,336 @@
+//! Offline regressions exercising the real worker, dispatch, search and start.
+use super::*;
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
+
+#[path = "engine_claude_integration_tests.rs"]
+mod integration_tests;
+
+thread_local! {
+    static SEARCH: RefCell<Option<Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>>> = RefCell::new(None);
+    static START: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
+pub(super) fn set_search_hook(hook: Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>) {
+    SEARCH.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+pub(super) fn mock_search() -> Option<Result<Vec<SearchHit>, String>> {
+    SEARCH.with(|hook| hook.borrow_mut().as_mut().map(|f| f()))
+}
+pub(super) fn before_start() {
+    START.with(|hook| { if let Some(f) = hook.borrow_mut().as_mut() { f(); } });
+}
+fn hit() -> SearchHit {
+    SearchHit { user: "candidate".into(), path: "song.flac".into(), size: 8, free_slot: true, speed: Some(1) }
+}
+struct Fixture { config: Config, state: Arc<State>, store: Store, dir: std::path::PathBuf }
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::var_os("BH_AGENT_WORKSPACE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = root.join(format!("engine-p1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config: Config = toml::from_str("username='offline-test'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1").unwrap();
+        config.download_dir = dir.join("downloads").to_string_lossy().into_owned();
+        config.state_dir = dir.join("state").to_string_lossy().into_owned();
+        Self { state: Arc::new(initial_state(&config)), store: Store::new(&dir.join("state")), config, dir }
+    }
+    fn occupy(&self) {
+        self.state.begin_or_reuse("holder".into(), "holder-peer", "other.flac", 8);
+        self.state.claim_slot("holder");
+    }
+    fn client(&self) -> Client {
+        Client::with_settings(ClientSettings::new(self.config.username.clone(), self.config.password.clone()))
+    }
+    fn engine(&self, capacity: usize) -> (Engine, mpsc::Receiver<Queued>, mpsc::Receiver<Queued>, Client) {
+        let (tx_urgent, urgent) = mpsc::sync_channel(capacity);
+        let (tx_normal, normal) = mpsc::sync_channel(capacity);
+        let client = self.client();
+        (Engine { tx_urgent, tx_normal, state: self.state.clone(), config: self.config.clone(),
+            store: self.store.clone(), cancel: client.cancel_handle(), live: Default::default(),
+            control: Arc::new(WorkerControl::default()), worker: Default::default(), started_at: Instant::now() }, urgent, normal, client)
+    }
+    fn spawn(&self, engine: &Engine, urgent: mpsc::Receiver<Queued>, normal: mpsc::Receiver<Queued>, client: Client,
+        search_hook: Option<Box<dyn FnMut() -> Result<Vec<SearchHit>, String> + Send>>,
+        start_hook: Option<Box<dyn FnMut() + Send>>) {
+        let state = self.state.clone(); let store = self.store.clone(); let config = self.config.clone(); let control = engine.control.clone();
+        let worker = std::thread::spawn(move || {
+            if let Some(hook) = search_hook { set_search_hook(hook as Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>); }
+            START.with(|hook| *hook.borrow_mut() = start_hook.map(|h| h as Box<dyn FnMut()>));
+            run_engine(client, urgent, normal, state, store, config, control);
+        });
+        *engine.worker.lock().unwrap() = Some(worker);
+    }
+}
+impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+fn queued_best(deadline: Instant) -> (Queued, Caller, mpsc::Receiver<Result<String, String>>) {
+    let (reply, rx) = mpsc::channel();
+    let mut queued = Queued::new(Command::DownloadBest { query: "song".into(), want_lossless: true, avoid: vec![], reply }, Instant::now());
+    queued.request = Request::new(deadline);
+    let caller = Caller(queued.request.clone());
+    (queued, caller, rx)
+}
+async fn dispatch_barrier(engine: &Engine) {
+    // A real dispatched command after the operation under test proves the
+    // worker has completed that operation before shutdown can mask a bug.
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    engine.tx_urgent.send(Queued::new(Command::Cancel {
+        ask: DeferredCancel { id: "missing".into(), user: "none".into(), path: "none".into(), was_queued: false }, reply,
+    }, Instant::now())).unwrap();
+    assert!(rx.await.unwrap().is_err());
+}
+fn wait_until(deadline: Instant) {
+    // No arbitrary race sleeps: do not release the search/start until the
+    // absolute deadline has definitely passed, even on a heavily loaded host.
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    assert!(Instant::now() >= deadline);
+}
+
+#[tokio::test]
+async fn full_urgent_queue_cannot_lose_shutdown_or_start_pending() {
+    let f = Fixture::new();
+    f.state.begin_or_reuse("pending".into(), "peer", "song.flac", 8);
+    f.state.push_pending("pending".into(), "peer".into(), "song.flac".into(), 8);
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (queued, _caller, rx) = queued_best(Instant::now() + Duration::from_secs(10));
+    engine.tx_urgent.try_send(queued).unwrap();
+    let (ready, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
+    let control = engine.control.clone(); let state = f.state.clone(); let config = f.config.clone(); let store = f.store.clone();
+    let worker = std::thread::spawn(move || {
+        ready.send(()).unwrap(); gate.recv().unwrap();
+        run_engine(client, urgent, normal, state, store, config, control);
+    });
+    *engine.worker.lock().unwrap() = Some(worker);
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Poll the actual public shutdown future: flag set, queue remains full,
+    // cancellation must not occur before worker termination.
+    let shutdown = engine.shutdown(); tokio::pin!(shutdown);
+    assert!(tokio::time::timeout(Duration::from_millis(20), &mut shutdown).await.is_err());
+    assert!(engine.control.check().is_err()); assert!(!engine.cancel.is_cancelled());
+    go.send(()).unwrap(); shutdown.await.unwrap();
+    assert!(engine.cancel.is_cancelled()); assert!(engine.worker.lock().unwrap().is_none());
+    assert!(rx.recv().is_err());
+    assert_eq!(f.state.download("pending").unwrap().status, "queued");
+    assert_eq!(f.store.load_pending().len(), 1);
+    assert!(engine.download_best("late".into(), true).unwrap_err().contains("остановлен"));
+    assert!(engine.search("late".into()).await.is_err());
+    assert!(engine.download("peer".into(), "late.flac".into(), 8).await.is_err());
+    assert!(engine.retry("pending".into()).await.is_err());
+    assert!(engine.cancel("pending").await.is_err());
+}
+
+#[tokio::test]
+async fn stale_shutdown_exits_worker_instead_of_acknowledging_discard() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(2);
+    let (reply, ack) = tokio::sync::oneshot::channel();
+    engine.tx_urgent.send(Queued::new(Command::Shutdown { reply }, Instant::now() - Duration::from_secs(301))).unwrap();
+    let (queued, _caller, rx) = queued_best(Instant::now() + Duration::from_secs(10));
+    engine.tx_urgent.send(queued).unwrap();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(|| panic!("search after Shutdown"))), None);
+    ack.await.unwrap();
+    engine.shutdown().await.unwrap(); // JoinHandle, not ack, proves actual exit
+    assert!(rx.recv().is_err()); assert_eq!(f.state.downloads().len(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_during_search_blocks_start_and_subsequent_commands() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(2);
+    let (entered, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(move || {
+        entered.send(()).unwrap(); gate.recv().unwrap(); Ok(vec![hit()])
+    })), Some(Box::new(|| panic!("start after stop"))));
+    let (queued, caller, rx) = queued_best(Instant::now() + Duration::from_secs(10));
+    engine.tx_urgent.send(queued).unwrap(); wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    engine.request_shutdown();
+    let (late, _late_caller, late_rx) = queued_best(Instant::now() + Duration::from_secs(10));
+    engine.tx_urgent.send(late).unwrap();
+    go.send(()).unwrap();
+    assert!(caller.wait_sync(rx).unwrap_err().contains("остановлен"));
+    engine.shutdown().await.unwrap(); assert!(late_rx.recv().is_err());
+    assert_eq!(f.state.downloads().len(), 1); assert!(f.state.pending_snapshot().is_empty());
+}
+
+#[tokio::test]
+async fn deadline_before_dispatch_does_not_even_search() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (queued, _caller, rx) = queued_best(Instant::now() - Duration::from_secs(1));
+    engine.tx_urgent.send(queued).unwrap();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(|| panic!("expired search"))), None);
+    assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_err());
+    engine.shutdown().await.unwrap(); assert_eq!(f.state.downloads().len(), 1);
+}
+
+#[tokio::test]
+async fn deadline_after_slow_search_blocks_real_start_even_without_caller_poll() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (entered, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(move || {
+        entered.send(()).unwrap(); gate.recv().unwrap(); Ok(vec![hit()])
+    })), Some(Box::new(|| panic!("expired start"))));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (queued, _caller, rx) = queued_best(deadline);
+    engine.tx_urgent.send(queued).unwrap(); wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_until(deadline); go.send(()).unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err().contains("срок"));
+    engine.shutdown().await.unwrap(); assert_eq!(f.state.downloads().len(), 1);
+}
+
+#[tokio::test]
+async fn caller_expiration_wins_during_slow_search() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (entered, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(move || {
+        entered.send(()).unwrap(); gate.recv().unwrap(); Ok(vec![hit()])
+    })), Some(Box::new(|| panic!("start after caller expiration"))));
+    let (queued, caller, rx) = queued_best(Instant::now() + Duration::from_secs(1));
+    engine.tx_urgent.send(queued).unwrap(); wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(caller.wait_sync(rx).unwrap_err().contains("срок"));
+    go.send(()).unwrap(); dispatch_barrier(&engine).await; engine.shutdown().await.unwrap();
+    assert_eq!(f.state.downloads().len(), 1);
+}
+
+#[tokio::test]
+async fn acceptance_wins_caller_deadline_and_returns_persisted_id() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (entered, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(|| Ok(vec![hit()]))), Some(Box::new(move || {
+        entered.send(()).unwrap(); gate.recv().unwrap();
+    })));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (queued, caller, rx) = queued_best(deadline);
+    engine.tx_urgent.send(queued).unwrap(); wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    wait_until(deadline);
+    assert!(!caller.0.expire(), "acceptance has already won atomically");
+    let waiter = std::thread::spawn(move || caller.wait_sync(rx));
+    go.send(()).unwrap();
+    let id = waiter.join().unwrap().unwrap();
+    assert_eq!(f.state.download(&id).unwrap().status, "queued");
+    assert!(f.store.load().iter().any(|r| r.id == id));
+    assert_eq!(f.store.load_pending()[0].0, id);
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn async_caller_acceptance_waits_for_actual_result_after_deadline() {
+    let deadline = Instant::now() + Duration::from_millis(20);
+    let caller = Caller(Request::new(deadline));
+    let control = WorkerControl::default();
+    let operation = Operation { control: &control, request: Some(&caller.0) };
+    drop(operation.accept().unwrap());
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    wait_until(deadline);
+    let wait = caller.wait(rx); tokio::pin!(wait);
+    assert!(tokio::time::timeout(Duration::from_millis(20), &mut wait).await.is_err());
+    reply.send(Ok("actual-id")).unwrap();
+    assert_eq!(wait.await.unwrap(), "actual-id");
+}
+
+#[tokio::test]
+async fn dropped_async_caller_expires_before_worker_side_effects() {
+    let f = Fixture::new(); f.occupy();
+    let (engine, urgent, normal, client) = f.engine(1);
+    // Poll and cancel the actual public future before any worker can accept.
+    assert!(tokio::time::timeout(Duration::from_millis(10),
+        engine.download("candidate".into(), "song.flac".into(), 8)).await.is_err());
+    f.spawn(&engine, urgent, normal, client, None, Some(Box::new(|| panic!("start after dropped caller"))));
+    dispatch_barrier(&engine).await;
+    engine.shutdown().await.unwrap(); assert_eq!(f.state.downloads().len(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_timeout_is_explicit_and_does_not_cancel_live_worker() {
+    let f = Fixture::new();
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (go, gate) = mpsc::channel();
+    let control = engine.control.clone(); let state = f.state.clone(); let store = f.store.clone(); let config = f.config.clone();
+    let worker = std::thread::spawn(move || {
+        gate.recv().unwrap(); run_engine(client, urgent, normal, state, store, config, control);
+    });
+    *engine.worker.lock().unwrap() = Some(worker);
+    let error = engine.shutdown_until(tokio::time::Instant::now()).await.unwrap_err();
+    assert!(error.contains("ещё работает")); assert!(!engine.cancel.is_cancelled());
+    assert!(engine.worker.lock().unwrap().is_some());
+    go.send(()).unwrap(); engine.shutdown().await.unwrap(); assert!(engine.cancel.is_cancelled());
+}
+
+#[test]
+fn expiration_and_actual_start_admission_are_atomic_under_race() {
+    use std::sync::Barrier;
+    for _ in 0..32 {
+        let f = Fixture::new(); f.occupy();
+        let request = Request::new(Instant::now() + Duration::from_secs(10));
+        let gate = Arc::new(Barrier::new(3));
+        let worker_request = request.clone(); let worker_gate = gate.clone();
+        let state = f.state.clone(); let config = f.config.clone(); let store = f.store.clone(); let client = f.client();
+        let worker = std::thread::spawn(move || {
+            let control = WorkerControl::default();
+            let operation = Operation { control: &control, request: Some(&worker_request) };
+            worker_gate.wait();
+            start_download(&client, &state, &store, &config, "candidate", "song.flac", 8, false, &operation)
+        });
+        let expire_gate = gate.clone();
+        let expire = std::thread::spawn(move || { expire_gate.wait(); request.expire() });
+        gate.wait();
+        let expired = expire.join().unwrap(); let result = worker.join().unwrap();
+        if expired {
+            assert!(result.is_err()); assert_eq!(f.state.downloads().len(), 1); assert!(f.state.pending_snapshot().is_empty());
+        } else {
+            let id = result.unwrap(); assert_eq!(f.state.download(&id).unwrap().status, "queued");
+            assert_eq!(f.store.load_pending()[0].0, id);
+        }
+    }
+}
+
+#[test]
+fn shutdown_at_final_start_barrier_never_calls_vendor_download() {
+    let f = Fixture::new(); let client = f.client();
+    let control = Arc::new(WorkerControl::default()); let stop = control.clone();
+    START.with(|hook| *hook.borrow_mut() = Some(Box::new(move || stop.stop())));
+    let operation = Operation { control: &control, request: None };
+    let result = start_download(&client, &f.state, &f.store, &f.config, "candidate", "song.flac", 8, false, &operation);
+    START.with(|hook| *hook.borrow_mut() = None);
+    assert!(result.unwrap_err().contains("остановлен"));
+    assert!(client.get_all_downloads().is_empty());
+    let records = f.state.downloads(); assert_eq!(records.len(), 1); assert_eq!(records[0].status, "failed");
+}
+
+#[test]
+fn pump_restores_pending_if_shutdown_wins_at_final_start_barrier() {
+    let f = Fixture::new(); let client = f.client();
+    f.state.begin_or_reuse("pending".into(), "peer", "song.flac", 8);
+    f.state.push_pending("pending".into(), "peer".into(), "song.flac".into(), 8);
+    let control = Arc::new(WorkerControl::default()); let stop = control.clone();
+    START.with(|hook| *hook.borrow_mut() = Some(Box::new(move || stop.stop())));
+    let operation = Operation { control: &control, request: None };
+    pump_queue(&client, &f.state, &f.store, &f.config, &operation);
+    START.with(|hook| *hook.borrow_mut() = None);
+    assert!(client.get_all_downloads().is_empty());
+    assert_eq!(f.state.download("pending").unwrap().status, "queued");
+    assert_eq!(f.store.load_pending()[0].0, "pending");
+}
+
+#[tokio::test]
+async fn retry_slow_search_cannot_start_after_absolute_deadline() {
+    let f = Fixture::new();
+    f.state.begin_or_reuse("failed".into(), "old-peer", "song.flac", 8);
+    f.state.update_download("failed", |r| r.status = "failed".into());
+    let (engine, urgent, normal, client) = f.engine(1);
+    let (entered, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
+    f.spawn(&engine, urgent, normal, client, Some(Box::new(move || {
+        entered.send(()).unwrap(); gate.recv().unwrap(); Ok(vec![hit()])
+    })), Some(Box::new(|| panic!("retry start after expiration"))));
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    let mut queued = Queued::new(Command::Retry { id: "failed".into(), reply }, Instant::now());
+    queued.request = Request::new(Instant::now() + Duration::from_secs(1));
+    let caller = Caller(queued.request.clone());
+    engine.tx_urgent.send(queued).unwrap(); wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(caller.wait(rx).await.unwrap_err().contains("срок"));
+    go.send(()).unwrap(); dispatch_barrier(&engine).await; engine.shutdown().await.unwrap();
+    assert_eq!(f.state.downloads().len(), 1); assert_eq!(f.state.download("failed").unwrap().status, "failed");
+}

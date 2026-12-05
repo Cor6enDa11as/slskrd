@@ -36,6 +36,69 @@ pub struct DownloadRecord {
     /// Пусто у явно заданных загрузок — им автоподбор не нужен.
     #[serde(default)]
     pub query: Option<String>,
+    /// Parent download ID for bounded retry chains.
+    #[serde(default)]
+    pub retry_of: Option<String>,
+    /// Replicated on surviving family members; independent of history trimming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_family: Option<RetryFamily>,
+}
+
+/// Hard bound, including the original peer. Never evict a peer to allow retry.
+pub const MAX_RETRY_FAMILY_PEERS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetryFamily {
+    pub root_id: String,
+    pub attempted_peers: Vec<String>,
+    #[serde(default)]
+    pub saturated: bool,
+    /// Preserve success even when the successful record itself is trimmed.
+    #[serde(default)]
+    pub succeeded_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryError {
+    ParentNotFound,
+    ParentNotFailed,
+    PeerAlreadyTried(String),
+    FamilySaturated,
+    FamilySucceeded(String),
+    IdExists,
+}
+
+impl std::fmt::Display for RetryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ParentNotFound => write!(f, "retry parent not found"),
+            Self::ParentNotFailed => write!(f, "retry parent is no longer failed"),
+            Self::PeerAlreadyTried(peer) => write!(f, "retry peer already tried: {peer}"),
+            Self::FamilySaturated => write!(f, "retry family peer history saturated"),
+            Self::FamilySucceeded(id) => write!(f, "retry family already succeeded as {id} (history trimmed)"),
+            Self::IdExists => write!(f, "retry download ID already exists"),
+        }
+    }
+}
+
+impl std::error::Error for RetryError {}
+
+impl DownloadRecord {
+    pub fn started(&self) -> bool { self.bytes_downloaded > 0 }
+
+    pub fn slot_reserved(&self) -> bool { self.status == "running" }
+
+    pub fn phase(&self) -> &'static str {
+        match self.status.as_str() {
+            "queued" => "queued_local",
+            "running" if self.started() => "transferring",
+            "running" => "reserved",
+            "succeeded" => "succeeded",
+            "failed" => "failed",
+            "cancelled" => "cancelled",
+            _ => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +109,14 @@ pub struct SearchHit {
     pub free_slot: bool,
     pub speed: Option<u64>,
 }
+
+#[cfg(test)]
+#[path = "state_remote_queue_tests.rs"]
+mod remote_queue_tests;
+
+#[cfg(test)]
+#[path = "state_retry_tests.rs"]
+mod retry_tests;
 
 #[derive(Default)]
 pub struct Inner {
@@ -59,6 +130,8 @@ pub struct Inner {
     /// id -> (последний замеченный объём, когда он изменился).
     /// Нужно, чтобы отличить медленную загрузку от зависшей.
     pub progress: HashMap<String, (u64, std::time::Instant)>,
+    /// First remote Queued event; repeated queue reports do not extend the budget.
+    pub remote_queued: HashMap<String, std::time::Instant>,
     /// Только счётчик последнего поиска: сами результаты держать в памяти
     /// незачем — их никто не читает, а поиск отдаёт тысячи записей (утечка до 400 МБ).
     pub last_search_count: usize,
@@ -73,10 +146,149 @@ pub struct State {
     pub max_active: std::sync::atomic::AtomicUsize,
 }
 
+// Only the retained records are indexed. Missing ancestors contribute IDs, not
+// an all-history cache. Both retry_of and persisted roots connect legacy branches.
+fn retry_family_members(inner: &Inner, id: &str) -> Vec<String> {
+    let mut linked = std::collections::HashSet::from([id.to_owned()]);
+    loop {
+        let before = linked.len();
+        for record in inner.downloads.values() {
+            let parent = record.retry_of.as_ref();
+            let root = record.retry_family.as_ref().map(|family| &family.root_id);
+            if linked.contains(&record.id)
+                || parent.is_some_and(|p| linked.contains(p))
+                || root.is_some_and(|r| linked.contains(r))
+            {
+                linked.insert(record.id.clone());
+                if let Some(parent) = parent { linked.insert(parent.clone()); }
+                if let Some(root) = root { linked.insert(root.clone()); }
+            }
+        }
+        if linked.len() == before { break; }
+    }
+    let mut members: Vec<_> = inner.downloads.values()
+        .filter(|record| linked.contains(&record.id))
+        .map(|record| record.id.clone()).collect();
+    members.sort_by(|a, b| {
+        let a = &inner.downloads[a];
+        let b = &inner.downloads[b];
+        (a.created_at, &a.id).cmp(&(b.created_at, &b.id))
+    });
+    members
+}
+
+fn remember_retry_peer(family: &mut RetryFamily, peer: &str) {
+    if family.attempted_peers.iter().any(|p| p == peer) { return; }
+    if family.attempted_peers.len() < MAX_RETRY_FAMILY_PEERS {
+        family.attempted_peers.push(peer.to_owned());
+    }
+    if family.attempted_peers.len() >= MAX_RETRY_FAMILY_PEERS {
+        family.saturated = true;
+    }
+}
+
+/// Merge/reconstruct before retry, persistence, or trimming. Replication keeps
+/// siblings usable after arbitrary ancestors disappear. An incomplete legacy
+/// chain cannot reveal peers that were already deleted before this migration.
+fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, Vec<String>)> {
+    if !inner.downloads.contains_key(id) { return None; }
+    let members = retry_family_members(inner, id);
+    let mut roots = std::collections::BTreeSet::new();
+    let mut family = RetryFamily {
+        root_id: String::new(), attempted_peers: Vec::new(),
+        saturated: false, succeeded_id: None,
+    };
+    // Merge the fullest persisted histories first. In particular, loading a
+    // previously missing older ancestor must not evict any remembered peer
+    // from an already full survivor's history just because it sorts earlier.
+    let mut persisted: Vec<_> = members.iter()
+        .filter_map(|key| inner.downloads[key].retry_family.as_ref()).collect();
+    persisted.sort_by_key(|old| std::cmp::Reverse(old.attempted_peers.len()));
+    for old in persisted {
+        family.saturated |= old.saturated;
+        if family.succeeded_id.is_none() { family.succeeded_id = old.succeeded_id.clone(); }
+        for peer in &old.attempted_peers { remember_retry_peer(&mut family, peer); }
+    }
+    for key in &members {
+        let record = &inner.downloads[key];
+        if let Some(old) = &record.retry_family {
+            roots.insert(old.root_id.clone());
+        } else {
+            roots.insert(record.retry_of.clone().unwrap_or_else(|| record.id.clone()));
+        }
+        if record.retry_of.is_none() { roots.insert(record.id.clone()); }
+        remember_retry_peer(&mut family, &record.user);
+        if record.status == "succeeded" { family.succeeded_id = Some(record.id.clone()); }
+    }
+    // Resolve formerly standalone roots through newly attached ancestry.
+    // Dropping such a candidate would leave no root while its parent is still
+    // missing and permanently (but incorrectly) mark the family saturated.
+    // Stop at missing IDs: a persisted older root survives trimmed ancestors.
+    let candidates = std::mem::take(&mut roots);
+    for mut root in candidates {
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            if !seen.insert(root.clone()) {
+                family.saturated = true; // actual ancestry cycle: fail closed
+                break;
+            }
+            match inner.downloads.get(&root).and_then(|record| record.retry_of.as_ref()) {
+                Some(parent) => root = parent.clone(),
+                None => {
+                    roots.insert(root);
+                    break;
+                }
+            }
+        }
+    }
+    if roots.len() != 1 { family.saturated = true; } // corrupt/cyclic ancestry: fail closed
+    family.root_id = roots.into_iter().next().unwrap_or_else(|| members[0].clone());
+    for key in &members {
+        inner.downloads.get_mut(key).unwrap().retry_family = Some(family.clone());
+    }
+    Some((family, members))
+}
+
+fn normalize_retry_families(inner: &mut Inner) {
+    let mut todo: std::collections::HashSet<_> = inner.downloads.keys().cloned().collect();
+    while let Some(id) = todo.iter().next().cloned() {
+        if let Some((_, members)) = normalize_retry_family(inner, &id) {
+            for member in members { todo.remove(&member); }
+        } else { todo.remove(&id); }
+    }
+}
+
+fn existing_retry_member(inner: &Inner, family: &RetryFamily, members: &[String]) -> Result<Option<String>, RetryError> {
+    if let Some(done) = &family.succeeded_id {
+        return if inner.downloads.contains_key(done) {
+            Ok(Some(done.clone()))
+        } else { Err(RetryError::FamilySucceeded(done.clone())) };
+    }
+    Ok(members.iter().find(|key| {
+        let record = &inner.downloads[*key];
+        matches!(record.status.as_str(), "queued" | "running") || inner.finalizing.contains(*key)
+    }).cloned())
+}
+
 impl State {
-    pub fn put_download(&self, record: DownloadRecord) {
+    pub fn put_download(&self, mut record: DownloadRecord) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.downloads.insert(record.id.clone(), record);
+        // A stale snapshot must not erase already remembered ancestry/peers.
+        if let Some(old) = inner.downloads.get(&record.id) {
+            if old.retry_of.is_some() { record.retry_of = old.retry_of.clone(); }
+            if let Some(previous) = &old.retry_family {
+                let mut merged = previous.clone();
+                if let Some(incoming) = &record.retry_family {
+                    merged.saturated |= incoming.saturated;
+                    for peer in &incoming.attempted_peers { remember_retry_peer(&mut merged, peer); }
+                    if merged.succeeded_id.is_none() { merged.succeeded_id = incoming.succeeded_id.clone(); }
+                }
+                record.retry_family = Some(merged);
+            }
+        }
+        let id = record.id.clone();
+        inner.downloads.insert(id.clone(), record);
+        normalize_retry_family(&mut inner, &id);
     }
 
     /// Обновить запись и вернуть значение, вычисленное в той же блокировке.
@@ -107,6 +319,7 @@ impl State {
         if inner.downloads.len() <= keep {
             return;
         }
+        normalize_retry_families(&mut inner);
         let mut finished: Vec<(String, u64)> = inner
             .downloads
             .iter()
@@ -124,6 +337,8 @@ impl State {
         let excess = inner.downloads.len().saturating_sub(keep);
         for (id, _) in finished.into_iter().take(excess) {
             inner.downloads.remove(&id);
+            inner.progress.remove(&id);
+            inner.remote_queued.remove(&id);
         }
     }
 
@@ -257,6 +472,9 @@ pub struct SlskdDownload<'a> {
     pub error_message: Option<&'a str>,
     #[serde(flatten)]
     pub native: &'a DownloadRecord,
+    pub phase: &'static str,
+    pub started: bool,
+    pub slot_reserved: bool,
 }
 
 impl<'a> SlskdDownload<'a> {
@@ -286,6 +504,9 @@ impl<'a> SlskdDownload<'a> {
             percent,
             error_message: record.error.as_deref(),
             native: record,
+            phase: record.phase(),
+            started: record.started(),
+            slot_reserved: record.slot_reserved(),
         }
     }
 }
@@ -330,6 +551,91 @@ impl State {
         self.update_download_with(id, |record| {
             record.query = Some(query.to_owned());
         });
+    }
+
+    /// Legacy import helper only. New retries MUST use begin_retry_or_reuse,
+    /// never attach a parent to an ID returned as Existing by begin_or_reuse.
+    pub fn set_retry_parent(&self, id: &str, parent: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = inner.downloads.get_mut(id) else { return };
+        if record.retry_of.is_some() || id == parent { return; }
+        record.retry_of = Some(parent.to_owned());
+        normalize_retry_family(&mut inner, id);
+    }
+
+    /// All known peers, including persisted peers whose records were trimmed.
+    pub fn retry_family_peers(&self, id: &str) -> Vec<String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut peers = normalize_retry_family(&mut inner, id)
+            .map(|(family, _)| family.attempted_peers).unwrap_or_default();
+        peers.sort();
+        peers
+    }
+
+    /// Reuse before searching: filtering attempted peers must not hide an
+    /// already accepted or successful child of an old failed parent.
+    pub fn retry_family_existing(&self, parent_id: &str) -> Result<Option<String>, RetryError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let parent = inner.downloads.get(parent_id).ok_or(RetryError::ParentNotFound)?;
+        if parent.status != "failed" || inner.finalizing.contains(parent_id) {
+            return Err(RetryError::ParentNotFailed);
+        }
+        let (family, members) = normalize_retry_family(&mut inner, parent_id).unwrap();
+        existing_retry_member(&inner, &family, &members)
+    }
+
+    /// Atomically recheck the failed parent and the entire retained family, then
+    /// reserve a UNIQUE peer and link the queued record BEFORE any start/save.
+    /// Only Created authorizes a start. Existing is read-only with respect to
+    /// the reused record, even if it belongs to a completely different family.
+    /// Caller must save state before claim_slot/start_download_claimed; pass the
+    /// Created ID as pre-created, do not call begin_or_reuse on this attempt.
+    pub fn begin_retry_or_reuse(
+        &self,
+        parent_id: &str,
+        id: String,
+        user: &str,
+        remote_path: &str,
+        size: u64,
+        query: Option<&str>,
+    ) -> Result<BeginOutcome, RetryError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let parent = inner.downloads.get(parent_id).ok_or(RetryError::ParentNotFound)?;
+        if parent.status != "failed" || inner.finalizing.contains(parent_id) {
+            return Err(RetryError::ParentNotFailed);
+        }
+        let query = query.map(str::to_owned).or_else(|| parent.query.clone());
+        let (mut family, members) = normalize_retry_family(&mut inner, parent_id).unwrap();
+        if let Some(existing) = existing_retry_member(&inner, &family, &members)? {
+            return Ok(BeginOutcome::Existing(existing));
+        }
+        if family.attempted_peers.iter().any(|peer| peer == user) {
+            return Err(RetryError::PeerAlreadyTried(user.to_owned()));
+        }
+        if family.saturated || family.attempted_peers.len() >= MAX_RETRY_FAMILY_PEERS {
+            return Err(RetryError::FamilySaturated);
+        }
+        if let Some(existing) = inner.downloads.values()
+            .filter(|record| record.user == user && record.remote_path == remote_path
+                && matches!(record.status.as_str(), "queued" | "running"))
+            .min_by_key(|record| (record.created_at, record.id.as_str()))
+        {
+            return Ok(BeginOutcome::Existing(existing.id.clone()));
+        }
+        if inner.downloads.contains_key(&id) { return Err(RetryError::IdExists); }
+        remember_retry_peer(&mut family, user);
+        for member in members {
+            inner.downloads.get_mut(&member).unwrap().retry_family = Some(family.clone());
+        }
+        inner.downloads.insert(id.clone(), DownloadRecord {
+            id: id.clone(), user: user.to_owned(), remote_path: remote_path.to_owned(),
+            size, expected_size: size, status: "queued".to_owned(), bytes_downloaded: 0,
+            local_path: None, error: None, query,
+            retry_of: Some(parent_id.to_owned()), retry_family: Some(family),
+            created_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs()).unwrap_or(0),
+        });
+        Ok(BeginOutcome::Created(id))
     }
 
     /// Взять следующую загрузку из очереди, если есть свободный слот.
@@ -386,6 +692,23 @@ impl State {
     }
 
     /// Снимок очереди — для сохранения на диск.
+    /// One lock gives persistence a consistent history/queue pair.
+    pub fn persistence_snapshot(&self) -> (Vec<DownloadRecord>, Vec<(String, String, String, u64)>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        normalize_retry_families(&mut inner);
+        (inner.downloads.values().cloned().collect(), inner.pending.clone())
+    }
+
+    /// Apply watcher updates only while the transfer is still active.
+    pub fn update_active(&self, id: &str, f: impl FnOnce(&mut DownloadRecord)) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return false; }
+        let Some(record) = inner.downloads.get_mut(id) else { return false };
+        if !matches!(record.status.as_str(), "queued" | "running") { return false; }
+        f(record);
+        true
+    }
+
     pub fn pending_snapshot(&self) -> Vec<(String, String, String, u64)> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.pending.clone()
@@ -514,8 +837,20 @@ impl State {
     }
 
     /// Отметить прогресс загрузки. Вызывается на каждом событии передачи.
+    pub fn note_remote_queued(&self, id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) || !inner.downloads.get(id).is_some_and(|r| r.status == "running") { return; }
+        inner.remote_queued.entry(id.to_owned()).or_insert_with(std::time::Instant::now);
+    }
+
     pub fn note_progress(&self, id: &str, bytes: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) || !inner.downloads.get(id).is_some_and(|r| r.status == "running") { return; }
+        // A zero-byte handshake is not proof that the remote queue was left.
+        if bytes > 0 && inner.remote_queued.remove(id).is_some() {
+            inner.progress.insert(id.to_owned(), (bytes, std::time::Instant::now()));
+            return;
+        }
         match inner.progress.get(id) {
             Some((seen, _)) if *seen == bytes => {}
             _ => {
@@ -540,7 +875,7 @@ impl State {
             .downloads
             .iter()
             .filter(|(_, record)| record.status == "running")
-            .filter(|(id, _)| !inner.finalizing.contains(*id))
+            .filter(|(id, _)| !inner.finalizing.contains(*id) && !inner.remote_queued.contains_key(*id))
             .filter(|(id, _)| {
                 inner
                     .progress
@@ -550,6 +885,17 @@ impl State {
             .map(|(id, _)| id.clone())
             .collect();
         (!stalled.is_empty()).then_some(stalled)
+    }
+
+    /// Remote queue wait has its own budget, independent of byte-progress stalls.
+    pub fn expired_remote_queues(&self, timeout_secs: u64) -> Vec<String> {
+        if timeout_secs == 0 { return Vec::new(); }
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let limit = std::time::Duration::from_secs(timeout_secs);
+        inner.remote_queued.iter()
+            .filter(|(id, at)| at.elapsed() > limit && !inner.finalizing.contains(*id)
+                && inner.downloads.get(*id).is_some_and(|r| r.status == "running"))
+            .map(|(id, _)| id.clone()).collect()
     }
 
     /// Atomically claim post-transfer validation, without publishing success.
@@ -700,6 +1046,8 @@ impl State {
                 local_path: None,
                 error: None,
                 query: None,
+                retry_of: None,
+                retry_family: None,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -735,16 +1083,24 @@ pub enum CancelOutcome {
 impl State {
     /// Отменить, различая исходы.
     pub fn cancel_result(&self, id: &str, error: String) -> CancelOutcome {
+        self.cancel_and_dequeue(id, error).0
+    }
+
+    /// Cancellation and queue removal must be one operation in the worker,
+    /// never a side effect of merely trying to enqueue a cancel command.
+    pub fn cancel_and_dequeue(&self, id: &str, error: String) -> (CancelOutcome, bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) { return CancelOutcome::AlreadyFinished; }
+        if inner.finalizing.contains(id) { return (CancelOutcome::AlreadyFinished, false); }
         let Some(record) = inner.downloads.get_mut(id) else {
-            return CancelOutcome::NotFound;
+            return (CancelOutcome::NotFound, false);
         };
-        if record.status != "running" && record.status != "queued" {
-            return CancelOutcome::AlreadyFinished;
+        if !matches!(record.status.as_str(), "running" | "queued") {
+            return (CancelOutcome::AlreadyFinished, false);
         }
         record.status = "cancelled".to_owned();
         record.error = Some(error);
-        CancelOutcome::Cancelled
+        let was_queued = inner.pending.iter().any(|entry| entry.0 == id);
+        inner.pending.retain(|entry| entry.0 != id);
+        (CancelOutcome::Cancelled, was_queued)
     }
 }
