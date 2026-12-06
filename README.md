@@ -29,7 +29,7 @@ Self-hosted Soulseek clients already exist (`slskd`, `slskr`). Three things drov
 - search the network (`POST /api/searches`)
 - download from a given peer or by auto-picking (`POST /api/downloads`)
 - per-download state and progress, cancel (`DELETE /api/downloads/:id`)
-- history survives restarts (`downloads.json`, atomic writes)
+- history and pending queue survive restarts (one versioned `state.json` snapshot)
 - built-in status page at `/` — no frontend build step
 - TOML config; password and API token from the environment
 - small footprint: tens of MB resident, two tokio workers
@@ -83,6 +83,34 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | GET | `/api/downloads` | all downloads |
 | GET | `/api/downloads/{id}` | one download |
 | DELETE | `/api/downloads/{id}` | cancel |
+
+## Persistence and recovery
+
+`state_dir/state.json` is the authoritative snapshot: version 1 stores `downloads`
+and `pending` together. A save writes a temporary file, synchronizes its contents,
+renames it over the snapshot, then synchronizes the containing directory. A failed
+write, rename or synchronization is an error, not a successful durable commit.
+These guarantees require a local filesystem/storage stack that honors file and
+directory synchronization. Run only one daemon per `state_dir`; the save lock is
+shared between clones in one process, not between independent processes.
+
+If `state.json` does not exist, startup reads the legacy `downloads.json` (an array
+or a `downloads` wrapper) and `pending.json`, then migrates to the single snapshot.
+Legacy files remain untouched, but are no longer updated or authoritative after
+migration. Back up the whole state directory before upgrading or downgrading;
+running an older binary against migrated state would read stale legacy files.
+
+Malformed, unreadable or unsupported-version state aborts startup before any
+snapshot is rewritten. Preserve the original files for manual recovery; startup
+does not silently replace damaged history with an empty array. Queue recovery
+rejects missing/terminal records and mismatching peer/path/size tuples.
+
+Runtime save failures are logged with the failing path and exposed by
+`GET /api/status` as HTTP 503 with `degraded: true` and `persistence_error`.
+Background persistence is retried before queue dispatch; new transfers are not
+started while that retry fails. Request-side failures return `persistence_failed`
+instead of success. Such an operation may already exist in memory or on disk;
+when supplied, inspect `downloadId` rather than blindly resubmitting it.
 
 ## Security
 

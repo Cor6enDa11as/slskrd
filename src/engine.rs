@@ -94,6 +94,12 @@ pub struct Engine {
     started_at: std::time::Instant,
 }
 
+/// All asynchronous saves surface failures in Store health and the log.
+/// Request paths propagate this Result instead of reporting durable success.
+fn persist_state(state: &State, store: &Store) -> Result<(), String> {
+    store.save_state(state).map_err(|error| format!("состояние не сохранено: {error}"))
+}
+
 fn initial_state(config: &Config) -> State {
     let state = State::default();
     state.set_max_active(config.max_active_downloads);
@@ -107,6 +113,10 @@ mod block_a_tests;
 #[cfg(test)]
 #[path = "engine_p1_tests.rs"]
 mod p1_tests;
+
+#[cfg(test)]
+#[path = "engine_persistence_tests.rs"]
+mod persistence_tests;
 
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
@@ -132,14 +142,17 @@ impl Engine {
         let store = Store::new(&state_dir);
         // Заполнение и подрезка меняют структуру состояния — делаем это ДО
         // того, как оно уйдёт в Arc и станет доступно HTTP.
-        for record in store.load() {
+        // Read the history/queue pair once. Any unreadable/corrupt snapshot
+        // aborts startup BEFORE migration or saving can overwrite evidence.
+        let snapshot = store.load_snapshot().map_err(|error| error.to_string())?;
+        for record in snapshot.downloads {
             state.put_download(record);
         }
         // Старая история могла накопиться до сотен записей — подрезаем на старте.
         state.trim_history(200);
         // Очередь ожидания переживает рестарт: без этого поставленные, но не
         // начатые загрузки просто исчезали.
-        let restored = state.restore_pending(store.load_pending());
+        let restored = state.restore_pending(snapshot.pending);
         if restored > 0 {
             info!("очередь восстановлена после рестарта: {restored}");
         }
@@ -147,7 +160,7 @@ impl Engine {
         if interrupted > 0 {
             warn!("помечено прерванными ({interrupted}): передача умерла вместе с процессом");
         }
-        store.save_state(&state);
+        persist_state(&state, &store)?;
         // Мусор от прошлых обрывов: .part, которым уже не суждено докачаться.
         verify_shares(&config);
         let removed = clean_stale_parts(&config.download_dir, STALE_PART_SECONDS);
@@ -225,6 +238,9 @@ impl Engine {
             started_at: std::time::Instant::now(),
         })
     }
+
+    /// A failed save is visible independently from network/search errors.
+    pub fn persistence_error(&self) -> Option<String> { self.store.health_error() }
 
     /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
@@ -305,7 +321,7 @@ impl Engine {
                     self.cancel.cancel(); // only after the actual thread has finished (including Client::drop)
                     return match outcome {
                         Some(Err(_)) => Err("поток движка аварийно завершился".into()),
-                        _ => Ok(()),
+                        _ => self.persistence_error().map_or(Ok(()), |error| Err(format!("состояние не сохранено: {error}"))),
                     };
                 }
             }
@@ -476,7 +492,7 @@ fn run_engine(
         // the out-of-band control and the JoinHandle, not this reply.
         if let Command::Shutdown { reply } = queued.command {
             control.stop();
-            store.save_state(&state);
+            let _ = persist_state(&state, &store);
             drop(client);
             let _ = reply.send(());
             return;
@@ -562,7 +578,7 @@ fn run_engine(
             Command::Shutdown { .. } => unreachable!("handled before stale checks"),
         }
     }
-    store.save_state(&state);
+    let _ = persist_state(&state, &store);
 }
 
 fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) {
@@ -674,6 +690,7 @@ fn start_download_claimed(
     operation: &Operation<'_>,
 ) -> Result<String, String> {
     let _admission = operation.accept()?;
+    if store.health_error().is_some() { persist_state(state, store)?; }
     #[cfg(test)]
     p1_tests::before_start();
     // ⛔ Повтор того же файла с того же пира — всегда дубль: пир не отдаст его
@@ -703,7 +720,12 @@ fn start_download_claimed(
                 })?;
                 // Persist ancestry and the reserved peer BEFORE claiming a slot
                 // or calling vendor: even synchronous start failures are attempts.
-                if matches!(outcome, BeginOutcome::Created(_)) { store.save_state(state); }
+                if let BeginOutcome::Created(ref id) = outcome {
+                    if let Err(error) = persist_state(state, store) {
+                        fail_start(state, store, id, &error);
+                        return Err(format!("{error}; downloadId={id}"));
+                    }
+                }
                 outcome
             } else {
                 state.begin_or_reuse(uuid::Uuid::new_v4().to_string(), user, remote_path, size)
@@ -721,7 +743,7 @@ fn start_download_claimed(
     }
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
-        store.save_state(state);
+        persist_state(state, store).map_err(|error| format!("{error}; downloadId={id}"))?;
         return Ok(id);
     }
     if !from_queue {
@@ -730,10 +752,17 @@ fn start_download_claimed(
             // Раньше это отдавалось как ошибка без сохранения: агент не получал
             // id, а после рестарта запись и место в очереди пропадали. Это
             // очередь, а не отказ. Найдено ревью Claude.
-            store.save_state(state);
+            persist_state(state, store).map_err(|error| format!("{error}; downloadId={id}"))?;
             debug!("загрузка {id} поставлена в очередь (держит {holder_id})");
             return Ok(id);
         }
+    }
+
+    // Commit admission before the external transfer. On failure, release the
+    // reservation and return an explicit error; no vendor start has happened.
+    if let Err(error) = persist_state(state, store) {
+        if !from_queue { fail_start(state, store, &id, &error); }
+        return Err(format!("{error}; downloadId={id}"));
     }
 
     // ⛔ Отметку прогресса ставим ДО `client.download`: запись уже `running`
@@ -771,7 +800,7 @@ fn start_download_claimed(
                 record.status = "failed".to_owned();
                 record.error = Some(format!("не удалось начать передачу: {error}"));
             });
-            store.save_state(state);
+            persist_state(state, store)?;
             return Err(format!("download: {error}"));
         }
     };
@@ -789,7 +818,7 @@ fn start_download_claimed(
             state_for_updates.update_active(&id_for_updates, |record| {
                 record.status = "running".to_owned();
             });
-            store_for_updates.save_state(&state_for_updates);
+            let _ = persist_state(&state_for_updates, &store_for_updates);
             // История не растёт бесконечно: держим последние 200 записей.
             state_for_updates.trim_history(200);
             while let Ok(status) = updates.recv() {
@@ -885,9 +914,9 @@ fn start_download_claimed(
                 }
                 // История пишется после каждого шага: файл маленький,
                 // а потеря прогресса при падении демона — раздражает.
-                store_for_updates.save_state(&state_for_updates);
+                let _ = persist_state(&state_for_updates, &store_for_updates);
             }
-            store_for_updates.save_state(&state_for_updates);
+            let _ = persist_state(&state_for_updates, &store_for_updates);
         })
         .map_err(|error| {
             // No watcher means nobody can account for this transfer: stop it
@@ -898,7 +927,9 @@ fn start_download_claimed(
             reason
         })?;
 
-    store.save_state(state);
+    // Admission was committed before vendor start; the watcher owns subsequent
+    // updates. A redundant save here could fail AFTER a real transfer started,
+    // causing queue dispatch to treat that live transfer as a failed start.
     Ok(id)
 }
 
@@ -970,12 +1001,13 @@ fn pick_and_start(
             Ok(id) => id,
             Err(error) => {
                 warn!("[autopick] старт у {} отклонён: {error} — берём следующего", candidate.user);
+                if store.health_error().is_some() { return Err(error); }
                 last_error = error;
                 continue;
             }
         };
-        // The creation path owns query metadata. Never mutate an Existing id.
-        store.save_state(state);
+        // Creation durably saved query metadata before admission. Existing ids
+        // are not mutated; do not add a fallible commit after vendor start.
         info!(
             "[autopick] {}/{}{} ({} байт) -> {id}",
             n + 1,
@@ -1089,6 +1121,8 @@ impl Engine {
 
 /// Стартовать из очереди столько загрузок, сколько позволяет лимит слотов.
 fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Config, operation: &Operation<'_>) {
+    // Retry failed background persistence before issuing any new transfer.
+    if store.health_error().is_some() && persist_state(state, store).is_err() { return; }
     // ⚠️ Слот занимается здесь, в момент выдачи из очереди: `take_pending_for_slot`
     // переводит запись в `queued` в той же блокировке. Иначе два соседних
     // вызова видят «всего один running» и выдают по загрузке каждый.
@@ -1114,15 +1148,11 @@ fn pump_queue(client: &Client, state: &Arc<State>, store: &Store, config: &Confi
         ) {
             Ok(_) => {}
             Err(error) => {
-                if error == "движок остановлен" {
-                    // Stop won before the vendor start (either at admission
-                    // or at the final pre-download barrier). Preserve durable
-                    // pending work instead of losing the popped reservation.
-                    state.update_download(&id, |record| {
-                        record.status = "queued".into(); record.error = None;
-                    });
-                    state.push_pending(id, user, remote_path, size);
-                    store.save_state(state);
+                if error == "движок остановлен" || error.starts_with("состояние не сохранено:") {
+                    // Stop or storage failure won before vendor start. Restore
+                    // the popped reservation and stop dispatch while degraded.
+                    state.requeue_unstarted_front(&id, &error);
+                    let _ = persist_state(state, store);
                     break;
                 }
                 fail_start(state, store, &id, &error);
@@ -1304,7 +1334,7 @@ fn cancel_download(
     state.update_download(&ask.id, |record| {
         record.error = Some(label.to_owned());
     });
-    store.save_state(state);
+    persist_state(state, store)?;
     Ok(())
 }
 
@@ -1448,10 +1478,13 @@ fn retry_download_guarded(
                 state.update_download(id, |old| {
                     old.error = Some(format!("повторено как {new_id}"));
                 });
-                store.save_state(state);
+                persist_state(state, store).map_err(|error| format!("{error}; downloadId={new_id}"))?;
                 return Ok(new_id);
             }
-            Err(error) => last_error = error,
+            Err(error) => {
+                if store.health_error().is_some() { return Err(error); }
+                last_error = error;
+            },
         }
     }
     Err(last_error)
@@ -1545,6 +1578,6 @@ fn cancel_stuck(
                 Some("остановлено: истёк бюджет ожидания (передача в библиотеке уже не шла)".to_owned());
         });
     }
-    store.save_state(state);
+    persist_state(state, store)?;
     Ok(())
 }

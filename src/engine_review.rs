@@ -13,7 +13,7 @@ pub(super) fn fail_start(state: &State, store: &Store, id: &str, reason: &str) {
             record.error = Some(reason.to_owned());
         }
     });
-    store.save_state(state);
+    let _ = persist_state(state, store);
 }
 
 pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::time::Duration) {
@@ -210,7 +210,7 @@ mod tests {
         let f = Fixture::new(); let store = Store::new(&f.dir); f.state.set_query("id", "artist song");
         fail_start(&f.state, &store, "id", "spawn download watcher: EAGAIN");
         assert_eq!(f.state.active_count(), 0);
-        let r = store.load().pop().unwrap(); assert_eq!(r.status, "failed");
+        let r = store.load().unwrap().pop().unwrap(); assert_eq!(r.status, "failed");
         assert_eq!(r.query.as_deref(), Some("artist song")); assert!(r.error.unwrap().contains("EAGAIN"));
     }
 }

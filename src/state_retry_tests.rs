@@ -39,8 +39,8 @@ fn retry_is_linked_before_start_and_first_save_including_sync_failure() {
         .unwrap_or_else(std::env::temp_dir);
     let dir = root.join(format!("slskrd-state-retry-{}", uuid::Uuid::new_v4()));
     let store = crate::store::Store::new(&dir);
-    store.save_state(&state);
-    let saved = store.load();
+    store.save_state(&state).unwrap();
+    let saved = store.load().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let child = saved.iter().find(|r| r.id == "b").unwrap();
     assert_eq!(child.status, "queued");
