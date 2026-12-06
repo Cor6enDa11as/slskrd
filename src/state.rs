@@ -333,7 +333,9 @@ impl State {
             })
             .map(|(id, record)| (id.clone(), record.created_at))
             .collect();
-        finished.sort_by_key(|(_, created_at)| *created_at);
+        finished.sort_by(|(a_id, a_created_at), (b_id, b_created_at)| {
+            (a_created_at, a_id).cmp(&(b_created_at, b_id))
+        });
         let excess = inner.downloads.len().saturating_sub(keep);
         for (id, _) in finished.into_iter().take(excess) {
             inner.downloads.remove(&id);
@@ -691,6 +693,23 @@ impl State {
         }
     }
 
+    /// Return a popped reservation only when no transfer was started. Preserve
+    /// FIFO position and never resurrect an unrelated terminal outcome.
+    pub fn requeue_unstarted_front(&self, id: &str, reason: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) { return false; }
+        let Some(record) = inner.downloads.get_mut(id) else { return false };
+        if !matches!(record.status.as_str(), "queued" | "running")
+            && !(record.status == "failed" && record.error.as_deref() == Some(reason))
+        { return false; }
+        record.status = "queued".to_owned();
+        record.error = None;
+        let entry = (record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size);
+        inner.pending.retain(|entry| entry.0 != id);
+        inner.pending.insert(0, entry);
+        true
+    }
+
     /// Снимок очереди — для сохранения на диск.
     /// One lock gives persistence a consistent history/queue pair.
     pub fn persistence_snapshot(&self) -> (Vec<DownloadRecord>, Vec<(String, String, String, u64)>) {
@@ -726,14 +745,19 @@ impl State {
             if inner.pending.iter().any(|entry| entry.0 == id) {
                 continue;
             }
-            if let Some(record) = inner.downloads.get_mut(&id) {
-                // `cancelled` — тоже терминальное: отменённое не возвращаем в очередь.
-                if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled") {
-                    continue;
-                }
-                record.status = "queued".to_owned();
+            let Some(record) = inner.downloads.get_mut(&id) else {
+                continue;
+            };
+            // History is authoritative: never revive a terminal record or let
+            // stale/corrupt queue metadata redirect an otherwise valid ID.
+            if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
+                || record.user != user || record.remote_path != remote_path || record.size != size
+            {
+                continue;
             }
-            inner.pending.push((id, user, remote_path, size));
+            record.status = "queued".to_owned();
+            let entry = (record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size);
+            inner.pending.push(entry);
             restored += 1;
         }
         restored

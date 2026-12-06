@@ -62,6 +62,39 @@ mod engine {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn persistence_failure_is_not_success_from_either_http_handler() {
+            for fetch in [true, false] {
+                let f = Fixture::new();
+                let state_dir = std::path::PathBuf::from(&f.config.state_dir);
+                let blocker = state_dir.join("state.json.tmp");
+                let block = blocker.clone();
+                let engine = f.start(move || {
+                    std::fs::create_dir_all(&state_dir).unwrap();
+                    std::fs::create_dir(&block).unwrap();
+                    Ok(vec![hit()])
+                });
+                let response = crate::api::lifecycle_test_request(engine.clone(), fetch, 0).await;
+                assert_eq!(response.status(), 503);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["code"], "persistence_failed");
+                assert_eq!(body["retryable"], false);
+                let id = body["downloadId"].as_str().expect("uncertain admission exposes id");
+                assert_eq!(f.state.download(id).unwrap().status, "queued");
+                let response = crate::api::lifecycle_test_status(engine.clone()).await;
+                assert_eq!(response.status(), 503);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["degraded"], true);
+                assert!(body["persistence_error"].as_str().unwrap().contains("state.json.tmp"));
+                std::fs::remove_dir(&blocker).unwrap();
+                persist_state(&f.state, &engine.store).unwrap();
+                assert_eq!(crate::api::lifecycle_test_status(engine.clone()).await.status(), 200);
+                engine.shutdown().await.unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn aborting_each_autopick_http_handler_expires_before_admission() {
             for fetch in [true, false] {
                 let f = Fixture::new();
@@ -75,7 +108,7 @@ mod engine {
                 go.send(()).unwrap(); barrier(&engine).await;
                 assert_eq!(f.state.downloads().len(), 1);
                 assert!(f.state.pending_snapshot().is_empty());
-                assert!(engine.store.load_pending().is_empty());
+                assert!(engine.store.load_pending().unwrap().is_empty());
                 engine.shutdown().await.unwrap();
             }
         }

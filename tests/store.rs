@@ -25,10 +25,10 @@ fn record(id: &str, status: &str) -> DownloadRecord {
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = std::path::PathBuf::from(std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests")).join(format!(
         "slskrd-store-{}-{name}-{:?}",
         std::process::id(),
-        std::thread::current().id()
+        uuid::Uuid::new_v4()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -39,9 +39,9 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 fn save_and_load_round_trip() {
     let dir = temp_dir("roundtrip");
     let store = Store::new(&dir);
-    store.save(&[record("a", "succeeded"), record("b", "failed")]);
+    store.save(&[record("a", "succeeded"), record("b", "failed")]).unwrap();
 
-    let loaded = Store::new(&dir).load();
+    let loaded = Store::new(&dir).load().unwrap();
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].id, "a");
     assert_eq!(loaded[1].status, "failed");
@@ -50,17 +50,15 @@ fn save_and_load_round_trip() {
 #[test]
 fn missing_file_is_empty_history_not_an_error() {
     let dir = temp_dir("missing");
-    assert!(Store::new(&dir).load().is_empty());
+    assert!(Store::new(&dir).load().unwrap().is_empty());
 }
 
 #[test]
-fn corrupt_file_does_not_panic() {
+fn corrupt_file_is_an_error_and_untouched() {
     let dir = temp_dir("corrupt");
     std::fs::write(dir.join("downloads.json"), "{не json").unwrap();
-    assert!(
-        Store::new(&dir).load().is_empty(),
-        "битый файл — это пустая история, а не падение демона"
-    );
+    assert!(Store::new(&dir).load().is_err());
+    assert_eq!(std::fs::read_to_string(dir.join("downloads.json")).unwrap(), "{не json");
 }
 
 #[test]
@@ -72,7 +70,7 @@ fn old_wrapped_format_is_still_read() {
         "error":null,"created_at":5}]}"#;
     std::fs::write(dir.join("downloads.json"), wrapped).unwrap();
 
-    let loaded = Store::new(&dir).load();
+    let loaded = Store::new(&dir).load().unwrap();
     assert_eq!(loaded.len(), 1, "старая история не должна теряться");
     assert_eq!(loaded[0].id, "legacy");
     assert_eq!(loaded[0].size, 7);
@@ -82,13 +80,13 @@ fn old_wrapped_format_is_still_read() {
 fn no_temporary_file_is_left_behind() {
     let dir = temp_dir("tmpfile");
     let store = Store::new(&dir);
-    store.save(&[record("a", "succeeded")]);
+    store.save(&[record("a", "succeeded")]).unwrap();
 
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "downloads.json")
+        .filter(|name| name != "state.json")
         .collect();
     assert!(leftovers.is_empty(), "остались файлы: {leftovers:?}");
 }
@@ -97,10 +95,10 @@ fn no_temporary_file_is_left_behind() {
 fn saving_twice_replaces_history() {
     let dir = temp_dir("twice");
     let store = Store::new(&dir);
-    store.save(&[record("a", "succeeded"), record("b", "succeeded")]);
-    store.save(&[record("c", "succeeded")]);
+    store.save(&[record("a", "succeeded"), record("b", "succeeded")]).unwrap();
+    store.save(&[record("c", "succeeded")]).unwrap();
 
-    let loaded = Store::new(&dir).load();
+    let loaded = Store::new(&dir).load().unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].id, "c");
 }
@@ -113,14 +111,14 @@ fn save_state_takes_a_snapshot() {
     state.put_download(record("b", "succeeded"));
 
     let store = Store::new(&dir);
-    store.save_state(&state);
+    store.save_state(&state).unwrap();
 
-    let loaded = Store::new(&dir).load();
+    let loaded = Store::new(&dir).load().unwrap();
     assert_eq!(loaded.len(), 2, "в снимок попадают все записи, включая активные");
 }
 
 #[test]
-fn save_state_preserves_both_files_and_clears_them_when_empty() {
+fn save_state_preserves_both_collections_and_clears_them_when_empty() {
     let dir = temp_dir("both-files").join("new-state-dir");
     let store = Store::new(&dir);
     let state = State::default();
@@ -132,16 +130,16 @@ fn save_state_preserves_both_files_and_clears_them_when_empty() {
         "music/b.flac".to_owned(),
         42,
     );
-    store.save_state(&state);
+    store.save_state(&state).unwrap();
 
     let fresh = Store::new(&dir);
-    let loaded = fresh.load();
+    let loaded = fresh.load().unwrap();
     assert_eq!(
         loaded.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         ["a", "b"]
     );
     assert_eq!(
-        fresh.load_pending(),
+        fresh.load_pending().unwrap(),
         vec![(
             "b".to_owned(),
             "peer".to_owned(),
@@ -149,33 +147,26 @@ fn save_state_preserves_both_files_and_clears_them_when_empty() {
             42,
         )]
     );
-    assert!(serde_json::from_str::<serde_json::Value>(
-        &std::fs::read_to_string(dir.join("downloads.json")).unwrap()
-    )
-    .unwrap()
-    .is_array());
-    assert!(!dir.join("downloads.json.tmp").exists());
-    assert!(!dir.join("pending.json.tmp").exists());
-
-    store.save_state(&State::default());
-    assert_eq!(
-        std::fs::read_to_string(dir.join("downloads.json")).unwrap(),
-        "[]"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("pending.json")).unwrap(),
-        "[]"
-    );
+    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(json["version"], 1);
+    assert!(json["downloads"].is_array());
+    assert!(json["pending"].is_array());
+    assert!(!dir.join("downloads.json").exists());
+    assert!(!dir.join("pending.json").exists());
+    store.save_state(&State::default()).unwrap();
+    let snapshot = store.load_snapshot().unwrap();
+    assert!(snapshot.downloads.is_empty());
+    assert!(snapshot.pending.is_empty());
 }
 
 #[test]
-fn missing_or_corrupt_pending_file_is_an_empty_queue() {
+fn missing_pending_is_empty_but_corrupt_pending_is_an_error() {
     let dir = temp_dir("bad-pending");
     let store = Store::new(&dir);
-    assert!(store.load_pending().is_empty());
+    assert!(store.load_pending().unwrap().is_empty());
     for contents in ["not json", "{}", "[[\"id\",\"peer\",\"file\"]]"] {
         std::fs::write(dir.join("pending.json"), contents).unwrap();
-        assert!(store.load_pending().is_empty());
+        assert!(store.load_pending().is_err());
     }
 }
 
@@ -207,7 +198,7 @@ fn cloned_state_saves_never_mix_history_and_queue_generations() {
             }
             for _ in 0..ROUNDS {
                 barrier.wait();
-                store.save_state(&state);
+                store.save_state(&state).unwrap();
                 barrier.wait();
                 barrier.wait();
             }
@@ -219,8 +210,9 @@ fn cloned_state_saves_never_mix_history_and_queue_generations() {
         barrier.wait();
         // All writers finished this round and cannot start another until the
         // read completes, so an inconsistent pair cannot be blamed on a reader.
-        let records = store.load();
-        let pending = store.load_pending();
+        let snapshot = store.load_snapshot().unwrap();
+        let records = snapshot.downloads;
+        let pending = snapshot.pending;
         let matching = records.len() == 16
             && pending.len() == 16
             && records.iter().zip(&pending).all(|(record, entry)| {
@@ -241,8 +233,7 @@ fn cloned_state_saves_never_mix_history_and_queue_generations() {
         mismatched_rounds.is_empty(),
         "mixed snapshots in rounds {mismatched_rounds:?}"
     );
-    assert!(!dir.join("downloads.json.tmp").exists());
-    assert!(!dir.join("pending.json.tmp").exists());
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
 }
 
 #[test]
@@ -262,7 +253,7 @@ fn cloned_public_saves_do_not_collide_on_the_temporary_file() {
                 download.remote_path = writer.to_string().repeat(16_384);
                 barrier.wait();
                 for _ in 0..24 {
-                    store.save(std::slice::from_ref(&download));
+                    store.save(std::slice::from_ref(&download)).unwrap();
                 }
             })
         })
@@ -270,8 +261,98 @@ fn cloned_public_saves_do_not_collide_on_the_temporary_file() {
     for worker in workers {
         worker.join().unwrap();
     }
-    let loaded = store.load();
+    let loaded = store.load().unwrap();
     assert_eq!(loaded.len(), 1, "a complete JSON snapshot must remain");
     assert_eq!(loaded[0].remote_path, loaded[0].id.repeat(16_384));
     assert!(!dir.join("downloads.json.tmp").exists());
+}
+
+#[test]
+fn canonical_errors_never_fall_back_or_get_overwritten_by_save() {
+    for contents in ["{bad", r#"{"version":2,"downloads":[],"pending":[]}"#, r#"{"version":1,"downloads":[]}"#] {
+        let dir = temp_dir("canonical-error");
+        std::fs::write(dir.join("downloads.json"), "[]").unwrap();
+        std::fs::write(dir.join("state.json"), contents).unwrap();
+        let store = Store::new(&dir);
+        assert!(store.load_snapshot().is_err());
+        assert!(store.save(&[]).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("state.json")).unwrap(), contents);
+        assert!(store.health_error().is_some());
+    }
+}
+
+#[test]
+fn canonical_read_error_does_not_fall_back() {
+    let dir = temp_dir("read-error");
+    std::fs::write(dir.join("downloads.json"), "[]").unwrap();
+    std::fs::create_dir(dir.join("state.json")).unwrap();
+    assert!(Store::new(&dir).load_snapshot().is_err());
+}
+
+#[test]
+fn legacy_read_error_does_not_default() {
+    for name in ["downloads.json", "pending.json"] {
+        let dir = temp_dir("legacy-read-error");
+        std::fs::create_dir(dir.join(name)).unwrap();
+        assert!(Store::new(&dir).load_snapshot().is_err());
+    }
+}
+
+#[test]
+fn nonempty_legacy_queue_requires_history() {
+    let dir = temp_dir("orphan-queue");
+    std::fs::write(dir.join("pending.json"), r#"[["id","peer","file",42]]"#).unwrap();
+    assert!(Store::new(&dir).load_snapshot().is_err());
+}
+
+#[test]
+fn migration_preserves_queue_and_leaves_legacy_files_untouched() {
+    let dir = temp_dir("migration");
+    let history = serde_json::to_string(&[record("queued", "queued")]).unwrap();
+    let pending = r#"[["queued","peer","music/queued.flac",42]]"#;
+    std::fs::write(dir.join("downloads.json"), &history).unwrap();
+    std::fs::write(dir.join("pending.json"), pending).unwrap();
+    let store = Store::new(&dir);
+    assert_eq!(store.load_snapshot().unwrap().pending[0].0, "queued");
+    assert!(!dir.join("state.json").exists(), "load must be read-only");
+    store.save(&[record("queued", "queued")]).unwrap();
+    assert_eq!(Store::new(&dir).load_snapshot().unwrap().pending[0].0, "queued");
+    assert_eq!(std::fs::read_to_string(dir.join("downloads.json")).unwrap(), history);
+    assert_eq!(std::fs::read_to_string(dir.join("pending.json")).unwrap(), pending);
+    // Once canonical exists, invalid legacy data is irrelevant.
+    std::fs::write(dir.join("pending.json"), "bad").unwrap();
+    assert!(store.load_snapshot().is_ok());
+    store.save(&[record("replacement", "succeeded")]).unwrap();
+    assert_eq!(store.load_pending().unwrap()[0].0, "queued");
+}
+
+#[test]
+fn actual_write_error_is_returned_shared_and_sticky_until_success() {
+    let dir = temp_dir("write-error");
+    let store = Store::new(&dir);
+    let clone = store.clone();
+    std::fs::create_dir(dir.join("state.json")).unwrap();
+    let error = store.save_state(&State::default()).unwrap_err();
+    assert!(error.to_string().contains("state.json"));
+    assert_eq!(store.health_error(), clone.health_error());
+    assert!(clone.health_error().is_some());
+    assert!(clone.load_snapshot().is_err());
+    assert!(clone.health_error().is_some());
+    std::fs::remove_dir(dir.join("state.json")).unwrap();
+    clone.save(&[]).unwrap();
+    assert!(store.health_error().is_none());
+}
+
+#[test]
+fn stale_temporary_file_is_replaced_but_directory_blocker_is_an_error() {
+    let dir = temp_dir("stale-tmp");
+    let store = Store::new(&dir);
+    std::fs::write(dir.join("state.json.tmp"), "interrupted partial write").unwrap();
+    store.save(&[record("old", "succeeded")]).unwrap();
+    assert!(!dir.join("state.json.tmp").exists());
+    std::fs::create_dir(dir.join("state.json.tmp")).unwrap();
+    assert!(store.save(&[record("new", "succeeded")]).is_err());
+    assert!(store.health_error().is_some());
+    assert_eq!(store.load().unwrap()[0].id, "old");
+    assert!(dir.join("state.json.tmp").is_dir());
 }

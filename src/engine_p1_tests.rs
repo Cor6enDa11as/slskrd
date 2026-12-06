@@ -16,6 +16,9 @@ pub(super) fn set_search_hook(hook: Box<dyn FnMut() -> Result<Vec<SearchHit>, St
 pub(super) fn mock_search() -> Option<Result<Vec<SearchHit>, String>> {
     SEARCH.with(|hook| hook.borrow_mut().as_mut().map(|f| f()))
 }
+pub(super) fn set_start_hook(hook: Option<Box<dyn FnMut()>>) {
+    START.with(|slot| *slot.borrow_mut() = hook);
+}
 pub(super) fn before_start() {
     START.with(|hook| { if let Some(f) = hook.borrow_mut().as_mut() { f(); } });
 }
@@ -111,7 +114,7 @@ async fn full_urgent_queue_cannot_lose_shutdown_or_start_pending() {
     assert!(engine.cancel.is_cancelled()); assert!(engine.worker.lock().unwrap().is_none());
     assert!(rx.recv().is_err());
     assert_eq!(f.state.download("pending").unwrap().status, "queued");
-    assert_eq!(f.store.load_pending().len(), 1);
+    assert_eq!(f.store.load_pending().unwrap().len(), 1);
     assert!(engine.download_best("late".into(), true).unwrap_err().contains("остановлен"));
     assert!(engine.search("late".into()).await.is_err());
     assert!(engine.download("peer".into(), "late.flac".into(), 8).await.is_err());
@@ -211,8 +214,8 @@ async fn acceptance_wins_caller_deadline_and_returns_persisted_id() {
     go.send(()).unwrap();
     let id = waiter.join().unwrap().unwrap();
     assert_eq!(f.state.download(&id).unwrap().status, "queued");
-    assert!(f.store.load().iter().any(|r| r.id == id));
-    assert_eq!(f.store.load_pending()[0].0, id);
+    assert!(f.store.load().unwrap().iter().any(|r| r.id == id));
+    assert_eq!(f.store.load_pending().unwrap()[0].0, id);
     engine.shutdown().await.unwrap();
 }
 
@@ -282,7 +285,7 @@ fn expiration_and_actual_start_admission_are_atomic_under_race() {
             assert!(result.is_err()); assert_eq!(f.state.downloads().len(), 1); assert!(f.state.pending_snapshot().is_empty());
         } else {
             let id = result.unwrap(); assert_eq!(f.state.download(&id).unwrap().status, "queued");
-            assert_eq!(f.store.load_pending()[0].0, id);
+            assert_eq!(f.store.load_pending().unwrap()[0].0, id);
         }
     }
 }
@@ -312,7 +315,7 @@ fn pump_restores_pending_if_shutdown_wins_at_final_start_barrier() {
     START.with(|hook| *hook.borrow_mut() = None);
     assert!(client.get_all_downloads().is_empty());
     assert_eq!(f.state.download("pending").unwrap().status, "queued");
-    assert_eq!(f.store.load_pending()[0].0, "pending");
+    assert_eq!(f.store.load_pending().unwrap()[0].0, "pending");
 }
 
 #[tokio::test]

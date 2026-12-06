@@ -37,19 +37,19 @@ fn pending_survives_a_restart() {
     let mut state = State::default();
     state.put_download(record("a", "queued"));
     state.put_download(record("b", "running"));
-    state.push_pending("a".into(), "peer".into(), "a.flac".into(), 10);
-    state.push_pending("b".into(), "peer".into(), "b.flac".into(), 10);
+    state.push_pending("a".into(), "peer".into(), "music/a.flac".into(), 10);
+    state.push_pending("b".into(), "peer".into(), "music/b.flac".into(), 10);
 
     let store = slskrd::store::Store::new(&dir);
-    store.save_state(&state);
+    store.save_state(&state).unwrap();
 
     // «Рестарт»: новый демон читает тот же каталог.
     let fresh_store = slskrd::store::Store::new(&dir);
     let mut fresh = State::default();
-    for saved in fresh_store.load() {
+    for saved in fresh_store.load().unwrap() {
         fresh.put_download(saved);
     }
-    let restored = fresh.restore_pending(fresh_store.load_pending());
+    let restored = fresh.restore_pending(fresh_store.load_pending().unwrap());
 
     assert_eq!(restored, 2, "обе ожидающие загрузки должны вернуться");
     assert_eq!(fresh.pending_len(), 2);
@@ -65,16 +65,16 @@ fn finished_downloads_are_not_restored_into_the_queue() {
     let dir = temp_dir("finished");
     let mut state = State::default();
     state.put_download(record("done", "succeeded"));
-    state.push_pending("done".into(), "peer".into(), "done.flac".into(), 10);
+    state.push_pending("done".into(), "peer".into(), "music/done.flac".into(), 10);
 
     let store = slskrd::store::Store::new(&dir);
-    store.save_state(&state);
+    store.save_state(&state).unwrap();
 
     let mut fresh = State::default();
-    for saved in store.load() {
+    for saved in store.load().unwrap() {
         fresh.put_download(saved);
     }
-    let restored = fresh.restore_pending(store.load_pending());
+    let restored = fresh.restore_pending(store.load_pending().unwrap());
 
     assert_eq!(restored, 0, "завершённую загрузку в очередь не возвращаем");
     assert_eq!(fresh.pending_len(), 0);
@@ -85,12 +85,12 @@ fn interrupted_transfers_are_marked_failed() {
     let mut state = State::default();
     state.put_download(record("dead", "running"));
     state.put_download(record("alive", "running"));
-    state.push_pending("alive".into(), "peer".into(), "alive.flac".into(), 10);
+    state.push_pending("alive".into(), "peer".into(), "music/alive.flac".into(), 10);
     // ⛔ `queued` без элемента в очереди — заготовка, прерванная остановкой:
     // до правки такая запись висела в `queued` навсегда (живой прогон).
     state.put_download(record("orphan", "queued"));
     state.put_download(record("queued-ok", "queued"));
-    state.push_pending("queued-ok".into(), "peer".into(), "queued.flac".into(), 10);
+    state.push_pending("queued-ok".into(), "peer".into(), "music/queued-ok.flac".into(), 10);
     // ⛔ Терминальные записи трогать нельзя: живьём рестарт переметил ВСЮ
     // историю в `failed`, и успешные теряли `succeeded` вместе с путём.
     state.put_download(record("done", "succeeded"));
