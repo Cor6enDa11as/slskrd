@@ -65,7 +65,7 @@ fn retry_sync_failures_are_linked_persisted_and_duplicate_peers_do_not_eat_budge
     SEARCH.with(|hook| *hook.borrow_mut() = None);
     assert!(result.is_err());
     assert!(client.get_all_downloads().is_empty());
-    let records = f.store.load();
+    let records = f.store.load().unwrap();
     let attempts: Vec<_> = records.iter().filter(|r| r.retry_of.as_deref() == Some("parent")).collect();
     assert_eq!(attempts.len(), 3);
     let peers: std::collections::HashSet<_> = attempts.iter().map(|r| r.user.as_str()).collect();
@@ -87,7 +87,7 @@ fn retry_reused_foreign_id_keeps_ancestry_and_query() {
     f.state.push_pending("foreign".into(), "candidate".into(), "song.flac".into(), 8);
     // Normalize persistence metadata before comparing; adding the record's own
     // root during save is not adoption into the unrelated retry family.
-    f.store.save_state(&f.state);
+    f.store.save_state(&f.state).unwrap();
     let before = serde_json::to_value(f.state.download("foreign").unwrap()).unwrap();
     SEARCH.with(|hook| *hook.borrow_mut() = Some(Box::new(|| Ok(vec![hit()]))));
     let mut client = f.client();

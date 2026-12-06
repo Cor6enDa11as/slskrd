@@ -33,6 +33,11 @@ pub(crate) async fn lifecycle_test_request(engine: Arc<Engine>, fetch_request: b
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
+    status(State(ApiState { engine, token: None }), HeaderMap::new()).await
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct ListQuery {
     limit: Option<usize>,
@@ -79,6 +84,17 @@ fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
     matches!(given, Some(value) if value == expected)
 }
 
+/// A failed durable commit may already be visible in memory/on disk. Do not
+/// encourage automatic retries that hide this uncertainty; expose its id.
+fn persistence_failure(error: &str) -> Option<Response> {
+    if !error.starts_with("состояние не сохранено:") { return None; }
+    let id = error.rsplit_once("; downloadId=").map(|(_, id)| id);
+    Some((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+        "error": error, "code": "persistence_failed", "retryable": false,
+        "downloadId": id,
+    }))).into_response())
+}
+
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -91,13 +107,17 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    Json(json!({
+    let persistence_error = state.engine.persistence_error();
+    let code = if persistence_error.is_some() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
+    (code, Json(json!({
         "service": "slskrd",
         "version": env!("CARGO_PKG_VERSION"),
         "active_downloads": state.engine.state.active_count(),
         "total_downloads": state.engine.state.downloads().len(),
         "last_error": state.engine.state.last_error(),
-    }))
+        "degraded": persistence_error.is_some(),
+        "persistence_error": persistence_error,
+    })))
     .into_response()
 }
 
@@ -200,6 +220,7 @@ async fn cancel_outcome(state: &ApiState, id: &str) -> Response {
             .into_response()
         }
         Err(error) => {
+            if let Some(response) = persistence_failure(&error) { return response; }
             let (code, retryable) = if error.contains("не найдена") {
                 ("not_found", false)
             } else {
@@ -259,6 +280,7 @@ async fn add_download(
     match result {
         Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "downloadId": id }))).into_response(),
         Err(error) => {
+            if let Some(response) = persistence_failure(&error) { return response; }
             // ⛔ Отказ обработчика уходил наружу без `code`/`retryable`, и все
             // такие ответы несли код по умолчанию: адаптер не мог отличить
             // «сеть занята, повтори» от «файла нет, не повторяй». Найдено
@@ -545,6 +567,7 @@ async fn fetch(
     let id = match engine.download_best_async(query, lossless, avoid).await {
         Ok(id) => id,
         Err(error) => {
+            if let Some(response) = persistence_failure(&error) { return response; }
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"error": error, "code": "fetch_failed", "retryable": false})),
@@ -700,6 +723,7 @@ async fn retry_download(
     match state.engine.retry(id.clone()).await {
         Ok(new_id) => Json(json!({"retried": id, "downloadId": new_id})).into_response(),
         Err(error) => {
+            if let Some(response) = persistence_failure(&error) { return response; }
             // «Повторить можно только проваленную» и «другого пира нет» —
             // постоянные отказы: агент не должен повторять по кругу.
             let (code, retryable) = if error.contains("лимит истории пиров") {
