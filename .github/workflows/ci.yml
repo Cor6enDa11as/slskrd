@@ -12,9 +12,6 @@ jobs:
     name: Rust checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      TMPDIR: ${{ github.workspace }}/.ci-tmp
-      BH_AGENT_WORKSPACE: ${{ github.workspace }}/.ci-workspace
 
     steps:
       - name: Check out repository
@@ -38,7 +35,9 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Prepare test workspace
-        run: mkdir -p "$TMPDIR" "$BH_AGENT_WORKSPACE"
+        env:
+          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
+        run: mkdir -p "$BH_AGENT_WORKSPACE"
 
       - name: Check formatting of changed Rust files
         shell: bash
@@ -70,15 +69,24 @@ jobs:
         run: cargo clippy --all-targets --all-features --locked
 
       - name: Run slskrd tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
         run: cargo test --all-targets --locked
 
       - name: Build release binary
         run: cargo build --release --locked
 
       - name: Run vendored library unit tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
         run: cargo test --manifest-path vendor/soulseek-rs-lib/Cargo.toml --lib --locked
 
       - name: Run server-independent vendored integration tests
+        env:
+          TMPDIR: ${{ runner.temp }}
+          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
         run: cargo test --manifest-path vendor/soulseek-rs-lib/Cargo.toml --test resume_e2e --locked
 
   mcp:
