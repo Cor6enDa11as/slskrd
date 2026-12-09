@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust with required components
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            vendor/soulseek-rs-lib/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting of changed Rust files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            git fetch --no-tags --depth=1 origin "$GITHUB_BASE_SHA"
+            changed=$(git diff --name-only "$GITHUB_BASE_SHA" "$GITHUB_SHA" -- '*.rs')
+          elif [[ "${GITHUB_EVENT_BEFORE:-}" =~ ^0+$ ]]; then
+            changed=$(git show --format= --name-only "$GITHUB_SHA" -- '*.rs')
+          else
+            git fetch --no-tags --depth=1 origin "$GITHUB_EVENT_BEFORE"
+            changed=$(git diff --name-only "$GITHUB_EVENT_BEFORE" "$GITHUB_SHA" -- '*.rs')
+          fi
+          if [[ -z "$changed" ]]; then
+            echo "No Rust files changed; existing formatting baseline is unchanged."
+            exit 0
+          fi
+          while IFS= read -r file; do
+            [[ -z "$file" ]] || rustfmt --check "$file"
+          done <<< "$changed"
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Run slskrd tests
+        run: cargo test --all-targets --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run vendored library unit tests
+        run: cargo test --manifest-path vendor/soulseek-rs-lib/Cargo.toml --lib --locked
+
+      - name: Run server-independent vendored integration tests
+        run: cargo test --manifest-path vendor/soulseek-rs-lib/Cargo.toml --test resume_e2e --locked
+
+  mcp:
+    name: MCP adapter checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: mcp
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: mcp/package-lock.json
+
+      - name: Install pinned dependencies
+        run: npm ci
+
+      - name: Run TypeScript typecheck
+        run: npm run typecheck
+
+      - name: Build MCP adapter
+        run: npm run build

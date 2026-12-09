@@ -120,9 +120,9 @@ when supplied, inspect `downloadId` rather than blindly resubmitting it.
 
 ## Status
 
-**Beta.** The daemon runs in a personal production setup for weeks at a time, but there is
-no automated test suite yet and the API surface is intentionally small. Interfaces may change
-before 1.0.
+**Beta.** The daemon runs in a personal production setup for weeks at a time. The repository
+contains automated Rust and MCP checks, including a GitHub Actions CI workflow, but the API
+surface is intentionally small and interfaces may change before 1.0.
 
 ## License
 
