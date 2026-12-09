@@ -61,8 +61,7 @@ fn flac(path: &Path) -> Option<Vec<(u32, u32)>> {
 const MPEG1_BITRATES: [u32; 15] = [
     0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
 ];
-const MPEG2_BITRATES: [u32; 15] =
-    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+const MPEG2_BITRATES: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 /// Sample rates by the header's two-bit index, one row per version: MPEG-2.5,
 /// MPEG-2, MPEG-1.
 const SAMPLE_RATES: [[u32; 3]; 3] = [
@@ -88,12 +87,7 @@ fn frame(h: &[u8]) -> Option<Frame> {
     let layer = (h[1] >> 1) & 3; // 1 = Layer III
     let bitrate_index = usize::from(h[2] >> 4);
     let rate_index = usize::from((h[2] >> 2) & 3);
-    if version == 1
-        || layer != 1
-        || bitrate_index == 0
-        || bitrate_index == 15
-        || rate_index == 3
-    {
+    if version == 1 || layer != 1 || bitrate_index == 0 || bitrate_index == 15 || rate_index == 3 {
         return None;
     }
     let mpeg1 = version == 3;
@@ -153,13 +147,10 @@ fn mp3(path: &Path) -> Option<Vec<(u32, u32)>> {
         return None;
     }
     let head = &head[..len];
-    let start = (audio_at..=len - 4)
-        .find(|&i| frame(&head[i..]).is_some())?;
+    let start = (audio_at..=len - 4).find(|&i| frame(&head[i..]).is_some())?;
     let frame = frame(&head[start..])?;
     let audio_bytes = total.saturating_sub((base + start) as u64);
-    let at_frame_rate = |bytes: u64| {
-        (bytes * 8 / (u64::from(frame.bitrate_kbps) * 1000)) as u32
-    };
+    let at_frame_rate = |bytes: u64| (bytes * 8 / (u64::from(frame.bitrate_kbps) * 1000)) as u32;
 
     let xing = start + frame.xing_at;
     let tag = head.get(xing..xing + 4);
@@ -171,13 +162,11 @@ fn mp3(path: &Path) -> Option<Vec<(u32, u32)>> {
             (VBR, 0),
         ]);
     }
-    let flags =
-        u32::from_be_bytes(head.get(xing + 4..xing + 8)?.try_into().ok()?);
+    let flags = u32::from_be_bytes(head.get(xing + 4..xing + 8)?.try_into().ok()?);
     let mut at = xing + 8;
     let mut frames = None;
     if flags & 1 != 0 {
-        frames =
-            Some(u32::from_be_bytes(head.get(at..at + 4)?.try_into().ok()?));
+        frames = Some(u32::from_be_bytes(head.get(at..at + 4)?.try_into().ok()?));
         at += 4;
     }
     let bytes = if flags & 2 != 0 {
@@ -193,8 +182,7 @@ fn mp3(path: &Path) -> Option<Vec<(u32, u32)>> {
             (VBR, vbr),
         ]);
     };
-    let seconds = f64::from(frames) * f64::from(frame.samples)
-        / f64::from(frame.sample_rate);
+    let seconds = f64::from(frames) * f64::from(frame.samples) / f64::from(frame.sample_rate);
     let kbps = if seconds > 0.0 {
         (bytes as f64 * 8.0 / seconds / 1000.0) as u32
     } else {
@@ -225,8 +213,7 @@ pub(in crate::shares) mod tests {
     }
 
     fn write(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("soulseek-audio-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("soulseek-audio-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -285,10 +272,14 @@ pub(in crate::shares) mod tests {
     fn regression_last_four_bytes_can_contain_a_frame_header() {
         let mut bytes = vec![0; HEAD - 4];
         bytes.extend_from_slice(&cbr_mp3(100));
-        assert_eq!(probe(&write("last-header.mp3", &bytes)),
-            [(0, 128), (1, 2), (2, 0)]);
-        assert_eq!(probe(&write("only-header.mp3", &CBR_128)),
-            [(0, 128), (1, 0), (2, 0)]);
+        assert_eq!(
+            probe(&write("last-header.mp3", &bytes)),
+            [(0, 128), (1, 2), (2, 0)]
+        );
+        assert_eq!(
+            probe(&write("only-header.mp3", &CBR_128)),
+            [(0, 128), (1, 0), (2, 0)]
+        );
     }
 
     #[test]
@@ -318,8 +309,7 @@ pub(in crate::shares) mod tests {
         bytes[xing_at..xing_at + 4].copy_from_slice(b"Xing");
         bytes[xing_at + 4..xing_at + 8].copy_from_slice(&3u32.to_be_bytes());
         bytes[xing_at + 8..xing_at + 12].copy_from_slice(&200u32.to_be_bytes());
-        bytes[xing_at + 12..xing_at + 16]
-            .copy_from_slice(&104_250u32.to_be_bytes());
+        bytes[xing_at + 12..xing_at + 16].copy_from_slice(&104_250u32.to_be_bytes());
         let path = write("crc.mp3", &bytes);
         assert_eq!(probe(&path), [(0, 159), (1, 5), (2, 1)]);
     }
@@ -330,8 +320,7 @@ pub(in crate::shares) mod tests {
         let xing_at = 4 + 32;
         bytes[xing_at..xing_at + 4].copy_from_slice(b"Xing");
         bytes[xing_at + 4..xing_at + 8].copy_from_slice(&2u32.to_be_bytes());
-        bytes[xing_at + 8..xing_at + 12]
-            .copy_from_slice(&41_700u32.to_be_bytes());
+        bytes[xing_at + 8..xing_at + 12].copy_from_slice(&41_700u32.to_be_bytes());
         let path = write("no-frames.mp3", &bytes);
         assert_eq!(probe(&path), [(0, 128), (1, 2), (2, 1)]);
     }
@@ -345,8 +334,7 @@ pub(in crate::shares) mod tests {
         bytes[xing_at..xing_at + 4].copy_from_slice(b"Xing");
         bytes[xing_at + 4..xing_at + 8].copy_from_slice(&3u32.to_be_bytes());
         bytes[xing_at + 8..xing_at + 12].copy_from_slice(&200u32.to_be_bytes());
-        bytes[xing_at + 12..xing_at + 16]
-            .copy_from_slice(&104_250u32.to_be_bytes());
+        bytes[xing_at + 12..xing_at + 16].copy_from_slice(&104_250u32.to_be_bytes());
         let path = write("vbr.mp3", &bytes);
         assert_eq!(probe(&path), [(0, 159), (1, 5), (2, 1)]);
     }
@@ -358,8 +346,7 @@ pub(in crate::shares) mod tests {
         bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
         bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]); // block sizes
         bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // frame sizes
-        let packed: u64 =
-            (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 0x0006_BAA8;
+        let packed: u64 = (44_100u64 << 44) | (1u64 << 41) | (15u64 << 36) | 0x0006_BAA8;
         bytes.extend_from_slice(&packed.to_be_bytes());
         bytes.extend_from_slice(&[0u8; 16]); // md5
         let path = write("lossless.flac", &bytes);
