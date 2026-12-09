@@ -149,8 +149,11 @@ fn mp3(path: &Path) -> Option<Vec<(u32, u32)>> {
             audio_at = 0;
         }
     }
+    if len < 4 {
+        return None;
+    }
     let head = &head[..len];
-    let start = (audio_at..len.saturating_sub(4))
+    let start = (audio_at..=len - 4)
         .find(|&i| frame(&head[i..]).is_some())?;
     let frame = frame(&head[start..])?;
     let audio_bytes = total.saturating_sub((base + start) as u64);
@@ -266,6 +269,44 @@ pub(in crate::shares) mod tests {
         bytes.extend_from_slice(&cbr_mp3(100));
         let path = write("big-tag.mp3", &bytes);
         assert_eq!(probe(&path), [(0, 128), (1, 2), (2, 0)]);
+    }
+
+    #[test]
+    fn regression_id3_frames_at_read_boundary_keep_metadata() {
+        for size in [8177, 8178, 8179] {
+            let mut bytes = id3v2(size);
+            bytes.extend_from_slice(&cbr_mp3(100));
+            let path = write(&format!("boundary-{size}.mp3"), &bytes);
+            assert_eq!(probe(&path), [(0, 128), (1, 2), (2, 0)], "tag size {size}");
+        }
+    }
+
+    #[test]
+    fn regression_last_four_bytes_can_contain_a_frame_header() {
+        let mut bytes = vec![0; HEAD - 4];
+        bytes.extend_from_slice(&cbr_mp3(100));
+        assert_eq!(probe(&write("last-header.mp3", &bytes)),
+            [(0, 128), (1, 2), (2, 0)]);
+        assert_eq!(probe(&write("only-header.mp3", &CBR_128)),
+            [(0, 128), (1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn regression_tiny_or_malformed_mp3_does_not_panic() {
+        for len in 0..=4 {
+            assert!(probe(&write(&format!("tiny-{len}.mp3"), &vec![0; len])).is_empty());
+        }
+        for len in 1..4 {
+            assert!(probe(&write(&format!("partial-{len}.mp3"), &CBR_128[..len])).is_empty());
+        }
+        for len in 0..4 {
+            let mut bytes = id3v2(8178);
+            bytes.extend_from_slice(&CBR_128[..len]);
+            assert!(probe(&write(&format!("tag-truncated-{len}.mp3"), &bytes)).is_empty());
+        }
+        let mut oversized = id3v2(0);
+        oversized[6..10].fill(0x7F);
+        assert!(probe(&write("tag-beyond-eof.mp3", &oversized)).is_empty());
     }
 
     #[test]

@@ -84,6 +84,22 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | GET | `/api/downloads/{id}` | one download |
 | DELETE | `/api/downloads/{id}` | cancel |
 
+## Shared paths and audio metadata
+
+Shared roots with equal names receive unique numbered suffixes; natural names such as
+`music (2)` are reserved so generated suffixes cannot shadow them. Paths advertised to
+peers use backslashes between components. A literal backslash inside a filesystem name
+is escaped as `%5C`, and a literal percent sign as `%25`. Other valid UTF-8 characters
+keep their spelling. Browse listings and transfer requests use the same advertised path;
+lookup does not percent-decode it.
+
+This changes advertised paths containing percent signs or literal backslashes, and may
+change generated suffixes in conflicting root sets. Saved old paths for those files need
+to be refreshed. Search matches the advertised path, so literal searches for the original
+special-character spelling may differ. Lossy conversion of non-UTF-8 names remains a
+limitation. MP3 metadata probing includes frame headers at the final four-byte position
+of its read buffer and safely rejects truncated headers.
+
 ## Persistence and recovery
 
 `state_dir/state.json` is the authoritative snapshot: version 1 stores `downloads`

@@ -3,6 +3,8 @@
 //! Scanning a directory produces a read-only [`Shares`] snapshot keyed by the
 //! peer-facing *virtual path* (the shared directory's own name followed by the
 //! backslash-separated relative path, matching the Soulseek wire convention).
+//! Within each component, `%` and literal backslashes are escaped as `%25`
+//! and `%5C`; all other valid UTF-8 characters retain their spelling.
 
 mod audio;
 
@@ -66,7 +68,11 @@ impl Shares {
     pub fn scan_many(roots: &[PathBuf]) -> Self {
         let mut files = Vec::new();
         let mut folder_count = 0;
-        let mut name_uses: HashMap<String, u32> = HashMap::new();
+        // Reserve natural names before assigning suffixes, including names
+        // such as "music (2)" that might otherwise be generated for "music".
+        let reserved_names: HashSet<_> = roots.iter()
+            .map(|root| root_display_name(root)).collect();
+        let mut used_names = HashSet::new();
 
         for root in roots {
             if std::fs::read_dir(root).is_err() {
@@ -77,13 +83,18 @@ impl Shares {
                 continue;
             }
             let base = root_display_name(root);
-            let uses = name_uses.entry(base.clone()).or_insert(0);
-            *uses += 1;
-            let name = if *uses == 1 {
-                base
-            } else {
-                format!("{base} ({uses})")
-            };
+            let mut name = base.clone();
+            let mut suffix = 2usize;
+            if used_names.contains(&name) {
+                loop {
+                    name = format!("{base} ({suffix})");
+                    suffix += 1;
+                    if !reserved_names.contains(&name) && !used_names.contains(&name) {
+                        break;
+                    }
+                }
+            }
+            used_names.insert(name.clone());
             scan_root(root, &name, &mut files, &mut folder_count);
         }
 
@@ -179,8 +190,15 @@ impl Shares {
 fn root_display_name(root: &Path) -> String {
     root.file_name().map_or_else(
         || "shared".to_string(),
-        |n| n.to_string_lossy().into_owned(),
+        |n| encode_component(&n.to_string_lossy()),
     )
+}
+
+/// Escape the wire separator and the escape marker in each component. Replacing
+/// percent first keeps literal "%5C" distinct from a literal backslash; ordinary
+/// Unicode names are unchanged. This does not change existing lossy UTF-8 handling.
+fn encode_component(name: &str) -> String {
+    name.replace('%', "%25").replace('\\', "%5C")
 }
 
 /// Recursively walk `root`, appending its files (under the virtual root name
@@ -239,7 +257,7 @@ fn virtual_path_for(root_name: &str, root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let mut parts = vec![root_name.to_string()];
     for component in rel.components() {
-        parts.push(component.as_os_str().to_string_lossy().into_owned());
+        parts.push(encode_component(&component.as_os_str().to_string_lossy()));
     }
     parts.join("\\")
 }
@@ -395,6 +413,79 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(parent_a);
         let _ = std::fs::remove_dir_all(parent_b);
+    }
+
+    #[test]
+    fn regression_root_names_are_globally_unique() {
+        let parent = temp_tree();
+        let roots: Vec<_> = ["music", "music", "music (2)", "music (3)", "music (2)"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let root = parent.join(i.to_string()).join(name);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("track.mp3"), [i as u8]).unwrap();
+                root
+            })
+            .collect();
+        for order in [roots.clone(), roots.iter().rev().cloned().collect()] {
+            let shares = Shares::scan_many(&order);
+            let paths: std::collections::HashSet<_> = shares.files().iter()
+                .map(|f| &f.virtual_path).collect();
+            assert_eq!(paths.len(), roots.len(), "all final root names must differ");
+            for file in shares.files() {
+                assert_eq!(shares.get(&file.virtual_path).unwrap().real_path, file.real_path);
+            }
+            for natural in ["music", "music (2)", "music (3)"] {
+                let first_root = order.iter().find(|root| {
+                    root.file_name().unwrap() == std::ffi::OsStr::new(natural)
+                }).unwrap();
+                assert_eq!(
+                    shares.get(&format!("{natural}\\track.mp3")).unwrap().real_path,
+                    first_root.join("track.mp3"),
+                    "the first natural name stays unchanged: {natural}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_virtual_components_escape_backslashes_and_percent() {
+        let parent = temp_tree();
+        for (name, encoded) in [("music", "music"), ("mu\\sic%5C", "mu%5Csic%255C")] {
+            let root = parent.join(name);
+            std::fs::create_dir_all(root.join("a")).unwrap();
+            std::fs::create_dir_all(root.join("dir\\%5C")).unwrap();
+            let entries = [
+                ("a\\b.mp3", "a%5Cb.mp3"),
+                ("a/b.mp3", "a\\b.mp3"),
+                ("a%5Cb.mp3", "a%255Cb.mp3"),
+                ("a%255Cb.mp3", "a%25255Cb.mp3"),
+                ("dir\\%5C/plain.mp3", "dir%5C%255C\\plain.mp3"),
+                ("ordinary song.mp3", "ordinary song.mp3"),
+            ];
+            for (real, _) in entries {
+                std::fs::write(root.join(real), b"x").unwrap();
+            }
+            let shares = Shares::scan(&root).unwrap();
+            assert_eq!(shares.file_count() as usize, entries.len());
+            for (real, virtual_rel) in entries {
+                let virtual_path = format!("{encoded}\\{virtual_rel}");
+                let file = shares.get(&virtual_path).expect(&virtual_path);
+                assert_eq!(file.real_path, root.join(real));
+            }
+            let dirs = shares.directories();
+            assert_eq!(dirs.len(), 3);
+            for dir in dirs {
+                for entry in dir.files {
+                    let path = format!("{}\\{}", dir.name, entry.name);
+                    assert!(shares.get(&path).is_some());
+                }
+            }
+        }
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
