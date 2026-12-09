@@ -70,16 +70,12 @@ impl Shares {
         let mut folder_count = 0;
         // Reserve natural names before assigning suffixes, including names
         // such as "music (2)" that might otherwise be generated for "music".
-        let reserved_names: HashSet<_> = roots.iter()
-            .map(|root| root_display_name(root)).collect();
+        let reserved_names: HashSet<_> = roots.iter().map(|root| root_display_name(root)).collect();
         let mut used_names = HashSet::new();
 
         for root in roots {
             if std::fs::read_dir(root).is_err() {
-                crate::warn!(
-                    "Skipping unreadable shared directory {}",
-                    root.display()
-                );
+                crate::warn!("Skipping unreadable shared directory {}", root.display());
                 continue;
             }
             let base = root_display_name(root);
@@ -148,10 +144,8 @@ impl Shares {
     /// backslash), in the form a browse or folder listing carries.
     #[must_use]
     pub fn directories(&self) -> Vec<SharedDirectory> {
-        let mut by_dir: std::collections::BTreeMap<
-            String,
-            Vec<SharedFileEntry>,
-        > = std::collections::BTreeMap::new();
+        let mut by_dir: std::collections::BTreeMap<String, Vec<SharedFileEntry>> =
+            std::collections::BTreeMap::new();
         for file in &self.files {
             let (dir, base) = file
                 .virtual_path
@@ -203,12 +197,7 @@ fn encode_component(name: &str) -> String {
 
 /// Recursively walk `root`, appending its files (under the virtual root name
 /// `root_name`) to `files` and counting folders that contain files.
-fn scan_root(
-    root: &Path,
-    root_name: &str,
-    files: &mut Vec<SharedFile>,
-    folder_count: &mut usize,
-) {
+fn scan_root(root: &Path, root_name: &str, files: &mut Vec<SharedFile>, folder_count: &mut usize) {
     let mut folders_with_files: HashSet<PathBuf> = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -270,30 +259,23 @@ mod tests {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir()
-            .join(format!("soulseek-shares-{}-{n}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("soulseek-shares-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("album")).unwrap();
         std::fs::write(root.join("top.mp3"), b"aaaa").unwrap();
-        std::fs::write(root.join("album").join("song one.flac"), b"bbbbbb")
-            .unwrap();
-        std::fs::write(root.join("album").join("song two.flac"), b"cc")
-            .unwrap();
+        std::fs::write(root.join("album").join("song one.flac"), b"bbbbbb").unwrap();
+        std::fs::write(root.join("album").join("song two.flac"), b"cc").unwrap();
         root
     }
 
     #[test]
     fn a_scanned_mp3_carries_its_bitrate() {
-        let root = std::env::temp_dir()
-            .join(format!("soulseek-shares-audio-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("soulseek-shares-audio-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         // 100 frames at 128 kbps is 2.6 seconds.
-        std::fs::write(
-            root.join("track.mp3"),
-            super::audio::tests::cbr_mp3(100),
-        )
-        .unwrap();
+        std::fs::write(root.join("track.mp3"), super::audio::tests::cbr_mp3(100)).unwrap();
         std::fs::write(root.join("cover.jpg"), b"jpeg").unwrap();
 
         let shares = Shares::scan(&root).unwrap();
@@ -352,12 +334,11 @@ mod tests {
 
     #[test]
     fn a_mixed_case_path_matches_a_lowercase_query() {
-        let root = std::env::temp_dir()
-            .join(format!("soulseek-shares-case-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("soulseek-shares-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("Live Set")).unwrap();
-        std::fs::write(root.join("Live Set").join("Opening TRACK.flac"), b"x")
-            .unwrap();
+        std::fs::write(root.join("Live Set").join("Opening TRACK.flac"), b"x").unwrap();
         let shares = Shares::scan(&root).unwrap();
 
         assert_eq!(shares.search("live opening track").len(), 1);
@@ -430,18 +411,25 @@ mod tests {
             .collect();
         for order in [roots.clone(), roots.iter().rev().cloned().collect()] {
             let shares = Shares::scan_many(&order);
-            let paths: std::collections::HashSet<_> = shares.files().iter()
-                .map(|f| &f.virtual_path).collect();
+            let paths: std::collections::HashSet<_> =
+                shares.files().iter().map(|f| &f.virtual_path).collect();
             assert_eq!(paths.len(), roots.len(), "all final root names must differ");
             for file in shares.files() {
-                assert_eq!(shares.get(&file.virtual_path).unwrap().real_path, file.real_path);
+                assert_eq!(
+                    shares.get(&file.virtual_path).unwrap().real_path,
+                    file.real_path
+                );
             }
             for natural in ["music", "music (2)", "music (3)"] {
-                let first_root = order.iter().find(|root| {
-                    root.file_name().unwrap() == std::ffi::OsStr::new(natural)
-                }).unwrap();
+                let first_root = order
+                    .iter()
+                    .find(|root| root.file_name().unwrap() == std::ffi::OsStr::new(natural))
+                    .unwrap();
                 assert_eq!(
-                    shares.get(&format!("{natural}\\track.mp3")).unwrap().real_path,
+                    shares
+                        .get(&format!("{natural}\\track.mp3"))
+                        .unwrap()
+                        .real_path,
                     first_root.join("track.mp3"),
                     "the first natural name stays unchanged: {natural}"
                 );
@@ -491,10 +479,8 @@ mod tests {
     #[test]
     fn scan_many_skips_unreadable_roots() {
         let root = temp_tree();
-        let shares = Shares::scan_many(&[
-            std::path::PathBuf::from("/does/not/exist"),
-            root.clone(),
-        ]);
+        let shares =
+            Shares::scan_many(&[std::path::PathBuf::from("/does/not/exist"), root.clone()]);
         assert_eq!(shares.file_count(), 3);
         let _ = std::fs::remove_dir_all(root);
     }
