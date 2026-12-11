@@ -412,3 +412,311 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
         "vendor must rename the completed part"
     );
 }
+
+// ---------- salvage of full-size partials ----------
+
+/// Mirrors partial_identity::encode; the manifest is the identity evidence the
+/// engine must authenticate before touching any full-size partial.
+fn manifest_bytes_for(user: &str, filename: &str, size: u64) -> Vec<u8> {
+    let mut bytes = b"SLskResume\0\x01".to_vec();
+    bytes.extend_from_slice(&(user.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(user.as_bytes());
+    bytes.extend_from_slice(&(filename.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(filename.as_bytes());
+    bytes.extend_from_slice(&size.to_le_bytes());
+    let checksum = soulseek_rs::utils::md5(&format!(
+        "v1:{}:{user}:{}:{filename}:{size}",
+        user.len(),
+        filename.len()
+    ));
+    bytes.extend_from_slice(checksum.as_bytes());
+    bytes
+}
+
+fn salvage_record(
+    id: &str,
+    user: &str,
+    remote_path: &str,
+    expected: u64,
+    transfer_size: Option<u64>,
+) -> DownloadRecord {
+    DownloadRecord {
+        id: id.into(),
+        user: user.into(),
+        remote_path: remote_path.into(),
+        size: expected,
+        expected_size: expected,
+        transfer_size,
+        status: "running".into(),
+        bytes_downloaded: 0,
+        local_path: None,
+        error: None,
+        created_at: 1,
+        query: None,
+        retry_of: None,
+        retry_family: None,
+    }
+}
+
+/// Writes a manifest + full-size `.part` (with the given payload bytes) and
+/// returns (final path, partial path).
+fn salvage_fixture(
+    root: &Path,
+    id: &str,
+    user: &str,
+    remote_path: &str,
+    size: u64,
+    payload: &[u8],
+) -> (PathBuf, PathBuf) {
+    let directory = root.join(id);
+    fs::create_dir_all(&directory).unwrap();
+    let name = remote_path.rsplit(['\\', '/']).next().unwrap();
+    let manifest = directory.join(format!(
+        ".soulseek-{}.resume",
+        soulseek_rs::utils::md5(name)
+    ));
+    fs::write(&manifest, manifest_bytes_for(user, remote_path, size)).unwrap();
+    let part =
+        soulseek_rs::part_path_for(user, remote_path, size, &directory.to_string_lossy()).unwrap();
+    fs::write(&part, payload).unwrap();
+    (directory.join(name), PathBuf::from(part))
+}
+
+const FLAC_PAYLOAD_100: [u8; 100] = {
+    let mut bytes = [0u8; 100];
+    bytes[0] = b'f';
+    bytes[1] = b'L';
+    bytes[2] = b'a';
+    bytes[3] = b'C';
+    bytes
+};
+
+#[test]
+fn startup_salvages_full_size_partial_and_renames_it() {
+    let root = Scratch::new("salvage-rename").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    state.put_download(salvage_record(
+        "salvage-a",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    ));
+    let (final_path, part) = salvage_fixture(
+        &root,
+        "salvage-a",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &FLAC_PAYLOAD_100,
+    );
+
+    let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert!(
+        found.is_empty(),
+        "full-size partial is not a resume candidate"
+    );
+    assert_eq!(failed, 0, "salvaged records must not be marked interrupted");
+
+    let record = state.download("salvage-a").unwrap();
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(record.bytes_downloaded, 100);
+    assert_eq!(record.size, 100);
+    assert_eq!(
+        record.local_path.as_deref(),
+        Some(final_path.to_str().unwrap())
+    );
+    assert!(!part.exists(), "partial must be renamed, not copied");
+    assert_eq!(fs::read(&final_path).unwrap(), FLAC_PAYLOAD_100);
+    let manifest = final_path.parent().unwrap().join(format!(
+        ".soulseek-{}.resume",
+        soulseek_rs::utils::md5("song.flac")
+    ));
+    assert!(manifest.exists(), "manifest is retained after salvage");
+}
+
+#[test]
+fn startup_refuses_corrupt_full_size_partial() {
+    let root = Scratch::new("salvage-corrupt").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    state.put_download(salvage_record(
+        "salvage-b",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    ));
+    let (final_path, part) = salvage_fixture(
+        &root,
+        "salvage-b",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &vec![0u8; 100],
+    );
+
+    let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert!(found.is_empty());
+    assert_eq!(failed, 1, "a rejected partial falls back to interrupted");
+
+    let record = state.download("salvage-b").unwrap();
+    assert_eq!(record.status, "failed");
+    assert!(record.local_path.is_none());
+    assert!(part.exists(), "corrupt partial must not be renamed");
+    assert!(!final_path.exists());
+}
+
+#[test]
+fn startup_salvages_renamed_file_without_partial() {
+    let root = Scratch::new("salvage-renamed").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    state.put_download(salvage_record(
+        "salvage-c",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    ));
+    // The vendor renamed the payload already; only the state file missed it.
+    let directory = root.join("salvage-c");
+    fs::create_dir_all(&directory).unwrap();
+    let manifest = directory.join(format!(
+        ".soulseek-{}.resume",
+        soulseek_rs::utils::md5("song.flac")
+    ));
+    fs::write(
+        &manifest,
+        manifest_bytes_for("salvage-peer", "music\\song.flac", 100),
+    )
+    .unwrap();
+    let final_path = directory.join("song.flac");
+    fs::write(&final_path, FLAC_PAYLOAD_100).unwrap();
+
+    let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert!(found.is_empty());
+    assert_eq!(failed, 0);
+
+    let record = state.download("salvage-c").unwrap();
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(
+        record.local_path.as_deref(),
+        Some(final_path.to_str().unwrap())
+    );
+    assert!(manifest.exists());
+}
+
+#[test]
+fn startup_keeps_legacy_full_size_partial_outside_salvage() {
+    let root = Scratch::new("salvage-legacy").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    // Legacy identity: no manifest exists anywhere; transfer_size must not
+    // turn a guessed catalog size into adopted evidence.
+    state.put_download(salvage_record(
+        "salvage-d",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        None,
+    ));
+    let directory = root.join("salvage-d");
+    fs::create_dir_all(&directory).unwrap();
+    let part = soulseek_rs::part_path_for(
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &directory.to_string_lossy(),
+    )
+    .unwrap();
+    fs::write(&part, FLAC_PAYLOAD_100).unwrap();
+
+    let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert!(found.is_empty());
+    assert_eq!(
+        failed, 1,
+        "legacy records stay interrupted, no guessed salvage"
+    );
+
+    let record = state.download("salvage-d").unwrap();
+    assert_eq!(record.status, "failed");
+    assert!(PathBuf::from(&part).exists());
+}
+
+#[test]
+fn startup_salvage_trusts_manifest_size_over_stale_expected() {
+    let root = Scratch::new("salvage-stale").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    // Stale pre-offer snapshot: expected 100, but the manifest and the real
+    // transfer both say 200. The manifest size wins, like in resume.
+    state.put_download(salvage_record(
+        "salvage-e",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        None,
+    ));
+    let mut payload = vec![0u8; 200];
+    payload[..4].copy_from_slice(b"fLaC");
+    let (final_path, part) = salvage_fixture(
+        &root,
+        "salvage-e",
+        "salvage-peer",
+        "music\\song.flac",
+        200,
+        &payload,
+    );
+
+    let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert!(found.is_empty());
+    assert_eq!(failed, 0);
+
+    let record = state.download("salvage-e").unwrap();
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(record.size, 200, "manifest size is authoritative");
+    assert_eq!(record.bytes_downloaded, 200);
+    assert_eq!(
+        record.local_path.as_deref(),
+        Some(final_path.to_str().unwrap())
+    );
+    assert!(!part.exists());
+}
+
+#[test]
+fn salvage_leaves_terminal_records_alone() {
+    let root = Scratch::new("salvage-terminal").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    let mut record = salvage_record(
+        "salvage-f",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    );
+    record.status = "succeeded".into();
+    record.bytes_downloaded = 100;
+    record.local_path = Some("somewhere".into());
+    state.put_download(record);
+    let (_, part) = salvage_fixture(
+        &root,
+        "salvage-f",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &FLAC_PAYLOAD_100,
+    );
+
+    let (_, _, _) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    let record = state.download("salvage-f").unwrap();
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(
+        record.local_path.as_deref(),
+        Some("somewhere"),
+        "terminal records are not touched"
+    );
+    assert!(part.exists(), "no rename for terminal records");
+}
