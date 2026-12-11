@@ -60,7 +60,11 @@ jobs:
             exit 0
           fi
           while IFS= read -r file; do
-            [[ -z "$file" ]] || rustfmt --check "$file"
+            # Bare `rustfmt` parses edition 2015 without --edition and rejects
+            # edition-2024 syntax (async fn) before formatting anything.
+            # The workspace crate is 2021, the vendored lib is 2024.
+            if [[ "$file" == vendor/* ]]; then edition=2024; else edition=2021; fi
+            [[ -z "$file" ]] || rustfmt --edition "$edition" --check "$file"
           done <<< "$changed"
 
       - name: Run Clippy
