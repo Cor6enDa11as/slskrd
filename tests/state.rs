@@ -209,3 +209,12 @@ fn stalled_transfers_are_detected_only_when_progress_stops() {
         .stalled_running(3600)
         .is_none_or(|ids| !ids.contains(&"moving".to_owned())));
 }
+
+#[test]
+fn session_drops_count_each_disconnect() {
+    let state = State::default();
+    assert_eq!(state.session_drops(), 0, "чистый старт без разрывов");
+    assert_eq!(state.record_session_drop(), 1);
+    assert_eq!(state.record_session_drop(), 2);
+    assert_eq!(state.session_drops(), 2);
+}

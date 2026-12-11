@@ -151,6 +151,10 @@ pub struct State {
     inner: Mutex<Inner>,
     /// Предел одновременных передач; задаётся при старте из конфига.
     pub max_active: std::sync::atomic::AtomicUsize,
+    /// Разрывы соединения с сервером за жизнь процесса: «не было» и «было,
+    /// но восстановилось» различимы без grep'а журнала. История за весь срок
+    /// остаётся в журнале — счётчик сознательно не персистится.
+    pub session_drops: std::sync::atomic::AtomicU64,
 }
 
 // Only the retained records are indexed. Missing ancestors contribute IDs, not
@@ -390,6 +394,18 @@ impl State {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.last_error.clone()
     }
+
+    /// Зафиксировать разрыв соединения с сервером; возвращает новое значение.
+    pub fn record_session_drop(&self) -> u64 {
+        self.session_drops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    pub fn session_drops(&self) -> u64 {
+        self.session_drops
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -525,6 +541,7 @@ impl Default for State {
         Self {
             inner: Mutex::new(Inner::default()),
             max_active: std::sync::atomic::AtomicUsize::new(3),
+            session_drops: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
