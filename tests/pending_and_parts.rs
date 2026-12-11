@@ -9,6 +9,7 @@ fn record(id: &str, status: &str) -> DownloadRecord {
         remote_path: format!("music/{id}.flac"),
         size: 10,
         expected_size: 10,
+        transfer_size: Some(10),
         status: status.to_owned(),
         bytes_downloaded: 0,
         local_path: None,
@@ -131,6 +132,33 @@ fn interrupted_transfers_are_marked_failed() {
         "failed",
         "заготовка в queued не должна висеть вечно"
     );
+}
+
+#[test]
+fn recovered_partial_is_queued_once_and_keeps_vendor_size_identity() {
+    let state = State::default();
+    let mut saved = record("resume", "running");
+    saved.size = 40;
+    saved.expected_size = 100;
+    saved.transfer_size = Some(100);
+    state.put_download(saved);
+
+    assert_eq!(state.restore_partials(&[("resume".into(), 100, 40)]), 1);
+    assert_eq!(state.restore_partials(&[("resume".into(), 100, 40)]), 0);
+    assert_eq!(state.pending_snapshot(), vec![(
+        "resume".into(), "peer".into(), "music/resume.flac".into(), 40
+    )]);
+    let restored = state.download("resume").unwrap();
+    assert_eq!(restored.status, "queued");
+    assert_eq!(restored.transfer_size, Some(100));
+}
+
+#[test]
+fn partial_recovery_does_not_revive_terminal_record() {
+    let state = State::default();
+    state.put_download(record("done", "failed"));
+    assert_eq!(state.restore_partials(&[("done".into(), 10, 5)]), 0);
+    assert!(state.pending_snapshot().is_empty());
 }
 
 #[test]

@@ -9,6 +9,7 @@ fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
         remote_path: format!("music\\{id}.flac"),
         size: 123,
         expected_size: 999, // Restoration must compare size, not expected_size.
+        transfer_size: Some(123),
         status: status.to_owned(),
         bytes_downloaded: 0,
         local_path: None,

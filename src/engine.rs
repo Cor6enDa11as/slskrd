@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::state::{BeginOutcome, CancelOutcome, SearchHit, State};
+use crate::state::{BeginOutcome, CancelOutcome, DownloadRecord, SearchHit, State};
 use crate::store::Store;
 
 #[path = "engine_review.rs"]
@@ -106,6 +106,175 @@ fn initial_state(config: &Config) -> State {
     state
 }
 
+/// Find retained vendor partials for unfinished records before the normal
+/// interrupted-record failure pass. The transfer-size identity is persisted
+/// separately because `record.size` is updated from peer progress.
+fn discover_resumable_partials(
+    download_root: &str,
+    records: &[DownloadRecord],
+) -> Vec<(String, u64, u64)> {
+    // Configuration is trusted; allow an administrator's root alias (e.g.
+    // /root on DietPi). Below this boundary every transfer component is checked.
+    let Ok(download_root) = std::fs::canonicalize(download_root) else { return Vec::new(); };
+    records
+        .iter()
+        .filter(|record| matches!(record.status.as_str(), "running" | "queued"))
+        .filter_map(|record| {
+            // The id becomes one directory component. Never let a persisted
+            // or manually edited state file turn discovery into path traversal.
+            if record.id.is_empty()
+                || record.id == "."
+                || record.id == ".."
+                || record.id.contains('/')
+                || record.id.contains('\\')
+            {
+                return None;
+            }
+            // A legacy record has no reliable vendor filename identity. Its
+            // mutable catalog size is deliberately not a fallback: guessing
+            // it could attach another transfer's partial to this record.
+            let directory_path = download_root.join(&record.id);
+            let directory_meta = std::fs::symlink_metadata(&directory_path).ok()?;
+            if !directory_meta.file_type().is_dir() {
+                return None;
+            }
+            let directory = directory_path.to_string_lossy();
+            let (size, partial_len) = soulseek_rs::resumable_partial(
+                &record.user, &record.remote_path, record.transfer_size, &directory,
+            ).ok()??;
+            Some((record.id.clone(), size, partial_len))
+        })
+        .collect()
+}
+
+fn restore_startup_queue(
+    state: &mut State,
+    pending: Vec<(String, String, String, u64)>,
+    download_root: &str,
+) -> (Vec<(String, u64, u64)>, usize, usize) {
+    let candidates = discover_resumable_partials(download_root, &state.downloads());
+    // Discovery has authenticated the full peer/path binding on disk. Adopt
+    // that size before the conservative State API verifies candidate equality.
+    for (id, size, _) in &candidates {
+        state.update_download(id, |record| { record.transfer_size = Some(*size); });
+    }
+    let pending = pending.into_iter().filter(|(id, _, _, _)| {
+        if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\']) {
+            return false;
+        }
+        let Some(record) = state.download(id) else { return false; };
+        let was_started = record.status == "running" || record.bytes_downloaded > 0;
+        !was_started || candidates.iter().any(|(candidate, _, _)| candidate == id)
+    }).collect();
+    let restored = state.restore_pending(pending);
+    let _resumed = state.restore_partials(&candidates);
+    let interrupted = state.fail_interrupted();
+    (candidates, restored, interrupted)
+}
+
+#[cfg(test)]
+mod resume_discovery_tests {
+    use super::*;
+
+    fn record(
+        id: &str,
+        status: &str,
+        size: u64,
+        transfer_size: Option<u64>,
+    ) -> DownloadRecord {
+        DownloadRecord {
+            id: id.into(),
+            user: "peer".into(),
+            remote_path: "music\\song.flac".into(),
+            size,
+            expected_size: size,
+            transfer_size,
+            status: status.into(),
+            bytes_downloaded: 0,
+            local_path: None,
+            error: None,
+            created_at: 1,
+            query: None,
+            retry_of: None,
+            retry_family: None,
+        }
+    }
+
+    fn test_root(label: &str) -> std::path::PathBuf {
+        let base = std::env::var_os("BH_AGENT_WORKSPACE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("target"));
+        let root = base.join(format!("slskrd-resume-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn startup_recovery_restores_partial_and_marks_orphan_failed() {
+        let root = test_root("startup");
+        let dir = root.join("resume");
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = soulseek_rs::part_path_for("peer", "music\\song.flac", 100, &dir.to_string_lossy()).unwrap();
+        std::fs::write(&partial, vec![7u8; 40]).unwrap();
+        let mut state = State::default();
+        state.put_download(record("resume", "running", 40, Some(100)));
+        state.put_download(record("orphan", "running", 40, Some(100)));
+        let pending = vec![("resume".into(), "peer".into(), "music\\song.flac".into(), 40)];
+
+        let (candidates, restored, interrupted) = restore_startup_queue(&mut state, pending, root.to_str().unwrap());
+
+        assert_eq!(candidates, vec![("resume".into(), 100, 40)]);
+        assert_eq!(restored, 1);
+        assert_eq!(interrupted, 1);
+        assert_eq!(state.pending_len(), 1);
+        assert_eq!(state.download("resume").unwrap().status, "queued");
+        assert_eq!(state.download("resume").unwrap().bytes_downloaded, 40);
+        assert_eq!(state.download("orphan").unwrap().status, "failed");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_rejects_legacy_identity_and_symlink_paths() {
+        let root = test_root("safe");
+        let dir = root.join("good");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut legacy = record("good", "running", 40, None);
+        assert!(discover_resumable_partials(root.to_str().unwrap(), &[legacy.clone()]).is_empty());
+        legacy.id = "../outside".into();
+        assert!(discover_resumable_partials(root.to_str().unwrap(), &[legacy]).is_empty());
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink(&dir, root.join("link")).unwrap();
+            let linked = record("link", "running", 40, Some(100));
+            assert!(discover_resumable_partials(root.to_str().unwrap(), &[linked]).is_empty());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovers_only_nonempty_partial_with_original_transfer_size() {
+        let root = std::env::temp_dir().join(format!("slskrd-resume-discovery-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("active");
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = soulseek_rs::part_path_for("peer", "music\\song.flac", 100, &dir.to_string_lossy()).unwrap();
+        std::fs::write(&partial, vec![1u8; 40]).unwrap();
+        let found = discover_resumable_partials(root.to_str().unwrap(), &[record("active", "running", 40, Some(100))]);
+        assert_eq!(found, vec![("active".into(), 100, 40)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ignores_empty_or_complete_partial_and_terminal_records() {
+        let root = std::env::temp_dir().join(format!("slskrd-resume-discovery-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("active");
+        std::fs::create_dir_all(&dir).unwrap();
+        let partial = soulseek_rs::part_path_for("peer", "music\\song.flac", 100, &dir.to_string_lossy()).unwrap();
+        std::fs::write(&partial, vec![1u8; 100]).unwrap();
+        assert!(discover_resumable_partials(root.to_str().unwrap(), &[record("active", "running", 100, Some(100))]).is_empty());
+        assert!(discover_resumable_partials(root.to_str().unwrap(), &[record("active", "failed", 40, Some(100))]).is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[cfg(test)]
 #[path = "engine_block_a_tests.rs"]
 mod block_a_tests;
@@ -117,6 +286,10 @@ mod p1_tests;
 #[cfg(test)]
 #[path = "engine_persistence_tests.rs"]
 mod persistence_tests;
+
+#[cfg(test)]
+#[path = "engine_resume_tests.rs"]
+mod resume_tests;
 
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
@@ -152,18 +325,37 @@ impl Engine {
         state.trim_history(200);
         // Очередь ожидания переживает рестарт: без этого поставленные, но не
         // начатые загрузки просто исчезали.
-        let restored = state.restore_pending(snapshot.pending);
+        let (candidates, restored, interrupted) = restore_startup_queue(
+            &mut state,
+            snapshot.pending,
+            &config.download_dir,
+        );
         if restored > 0 {
             info!("очередь восстановлена после рестарта: {restored}");
         }
-        let interrupted = state.fail_interrupted();
+        let resumed = candidates.iter().filter(|(id, _, _)|
+            state.download(id).is_some_and(|record| record.status == "queued")
+        ).count();
+        if resumed > 0 {
+            info!("возобновление после рестарта: {resumed} загрузок с сохранённым .part");
+        }
         if interrupted > 0 {
             warn!("помечено прерванными ({interrupted}): передача умерла вместе с процессом");
         }
         persist_state(&state, &store)?;
         // Мусор от прошлых обрывов: .part, которым уже не суждено докачаться.
         verify_shares(&config);
-        let removed = clean_stale_parts(&config.download_dir, STALE_PART_SECONDS);
+        let protected: std::collections::HashSet<_> = candidates.iter()
+            .filter_map(|(id, size, _)| {
+                let directory = std::path::Path::new(&config.download_dir).join(id);
+                soulseek_rs::part_path_for(
+                    &state.download(id)?.user,
+                    &state.download(id)?.remote_path,
+                    *size,
+                    &directory.to_string_lossy(),
+                ).map(std::path::PathBuf::from)
+            }).collect();
+        let removed = clean_stale_parts_except(&config.download_dir, STALE_PART_SECONDS, &protected);
         if removed > 0 {
             info!("удалено недокачанных .part на старте: {removed}");
         }
@@ -777,13 +969,24 @@ fn start_download_claimed(
     // замер: три подряд отказа → три вечно `running` записи с нулём байт.
     // Isolate each transfer: library output names are only basenames and can
     // collide across peers/requests when all downloads share one directory.
-    let transfer_dir = transfer_directory(&config.download_dir, &id);
+    let trusted_root = std::fs::create_dir_all(&config.download_dir)
+        .and_then(|()| std::fs::canonicalize(&config.download_dir))
+        .map_err(|error| {
+            let reason = format!("каталог загрузок {}: {error}", config.download_dir);
+            fail_start(state, store, &id, &reason);
+            reason
+        })?;
+    let transfer_dir = transfer_directory(&trusted_root.to_string_lossy(), &id);
     std::fs::create_dir_all(&transfer_dir).map_err(|error| {
         let reason = format!("создать каталог загрузки {}: {error}", transfer_dir.display());
         fail_start(state, store, &id, &reason);
         reason
     })?;
     let transfer_dir = transfer_dir.to_string_lossy().into_owned();
+    let vendor_size = state
+        .download(&id)
+        .and_then(|record| record.transfer_size)
+        .unwrap_or(size);
     operation.check().map_err(|reason| {
         fail_start(state, store, &id, &reason);
         reason
@@ -791,7 +994,7 @@ fn start_download_claimed(
     let (_download, updates) = match client.download(
         remote_path.to_owned(),
         user.to_owned(),
-        size,
+        vendor_size,
         transfer_dir.clone(),
     ) {
         Ok(pair) => pair,
@@ -844,6 +1047,10 @@ fn start_download_claimed(
                                 // посчитать было не из чего.
                                 if total_bytes > 0 {
                                     record.size = total_bytes;
+                                    // The peer may correct the catalog size when
+                                    // it offers the transfer. The vendor uses
+                                    // that corrected value in the .part identity.
+                                    record.transfer_size = Some(total_bytes);
                                 }
                                 // (5) Ориентир для сверки целостности: если
                                 // каталожного размера не было, берём первое
@@ -865,6 +1072,7 @@ fn start_download_claimed(
                             record.bytes_downloaded = bytes_downloaded;
                             if total_bytes > 0 {
                                 record.size = total_bytes;
+                                record.transfer_size = Some(total_bytes);
                             }
                         });
                     }
@@ -1260,24 +1468,43 @@ const STALE_PART_SECONDS: u64 = 24 * 60 * 60;
 
 /// Удалить `.part` старше `max_age_secs`. Возвращает число удалённых.
 pub fn clean_stale_parts(dir: &str, max_age_secs: u64) -> usize {
-    fn clean(path: &std::path::Path, now: std::time::SystemTime, max_age_secs: u64) -> usize {
+    clean_stale_parts_except(dir, max_age_secs, &std::collections::HashSet::new())
+}
+
+fn clean_stale_parts_except(
+    dir: &str,
+    max_age_secs: u64,
+    protected: &std::collections::HashSet<std::path::PathBuf>,
+) -> usize {
+    fn clean(
+        path: &std::path::Path,
+        now: std::time::SystemTime,
+        max_age_secs: u64,
+        protected: &std::collections::HashSet<std::path::PathBuf>,
+    ) -> usize {
         let Ok(entries) = std::fs::read_dir(path) else { return 0 };
         let mut removed = 0;
         for entry in entries.flatten() {
             let item = entry.path();
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                removed += clean(&item, now, max_age_secs);
+                removed += clean(&item, now, max_age_secs, protected);
                 continue;
             }
             if !item.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("part")) { continue; }
             let old_enough = entry.metadata().and_then(|meta| meta.modified()).ok()
                 .and_then(|modified| now.duration_since(modified).ok())
                 .is_some_and(|age| age.as_secs() > max_age_secs);
-            if old_enough && std::fs::remove_file(&item).is_ok() { removed += 1; }
+            if old_enough && !protected.contains(&item)
+                && std::fs::remove_file(&item).is_ok() { removed += 1; }
         }
         removed
     }
-    clean(std::path::Path::new(dir), std::time::SystemTime::now(), max_age_secs)
+    clean(
+        std::path::Path::new(dir),
+        std::time::SystemTime::now(),
+        max_age_secs,
+        protected,
+    )
 }
 
 /// Число потоков в сотнях (для лога; на слабой ARM это видно до EAGAIN).
