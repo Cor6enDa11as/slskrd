@@ -189,8 +189,171 @@ fn restore_startup_queue(
         .collect();
     let restored = state.restore_pending(pending);
     let _resumed = state.restore_partials(&candidates);
+    let salvaged = salvage_full_size_partials(state, download_root, &candidates);
     let interrupted = state.fail_interrupted();
+    if salvaged > 0 {
+        info!("salvage после рестарта: {salvaged} завершённых при обрыве загрузок сохранены");
+    }
     (candidates, restored, interrupted)
+}
+
+/// fsync a directory so a rename survives process death — the same durability
+/// the vendor applies around its own promotion.
+fn sync_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::open(directory)?.sync_all()
+}
+
+/// FLAC signature gate keyed on the FINAL name: a partial named
+/// `<name>.<hash>.part` would otherwise bypass `verify_download_sized`'s
+/// extension check entirely and salvage arbitrary bytes as a FLAC.
+fn verify_signature_by_final_name(part: &std::path::Path, final_name: &str) -> Result<(), String> {
+    let ext = final_name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext != "flac" {
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(part).map_err(|error| format!("не открылся: {error}"))?;
+    let mut header = [0u8; 4];
+    std::io::Read::read_exact(&mut file, &mut header)
+        .map_err(|_| "обрезан: нет сигнатуры FLAC".to_owned())?;
+    if &header != b"fLaC" {
+        return Err("не FLAC (нет сигнатуры fLaC)".to_owned());
+    }
+    Ok(())
+}
+
+/// Salvage interrupted transfers that already hold every byte: the vendor
+/// wrote a durable manifest, the payload reached its full size, and the
+/// process died before the partial could be renamed to the final file — or
+/// after the rename, before the Completed outcome reached the state file.
+/// Validation is the same gate a normal completion passes, so a salvaged file
+/// is never weaker than a routinely accepted one. The manifest is required;
+/// the legacy exact-size path gains no new trust. Returns how many records
+/// were rescued.
+fn salvage_full_size_partials(
+    state: &mut State,
+    download_root: &str,
+    candidates: &[(String, u64, u64)],
+) -> usize {
+    let Ok(root) = std::fs::canonicalize(download_root) else {
+        return 0;
+    };
+    let mut salvaged = 0usize;
+    for record in state.downloads() {
+        if !matches!(record.status.as_str(), "running" | "queued")
+            || candidates.iter().any(|(id, _, _)| *id == record.id)
+        {
+            continue;
+        }
+        // The id becomes one directory component; never let a persisted state
+        // file turn salvage into path traversal.
+        if record.id.is_empty()
+            || record.id == "."
+            || record.id == ".."
+            || record.id.contains('/')
+            || record.id.contains('\\')
+        {
+            continue;
+        }
+        let directory = root.join(&record.id);
+        if !directory.is_dir() {
+            continue;
+        }
+        let dir = directory.to_string_lossy().into_owned();
+        let tail = record
+            .remote_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default();
+        if tail.is_empty() {
+            continue;
+        }
+        let target = directory.join(tail);
+        let adopted: Option<(std::path::PathBuf, u64)> =
+            match soulseek_rs::salvageable_full_size(&record.user, &record.remote_path, &dir) {
+                // Pre-rename window: the partial holds every byte and the
+                // manifest authenticates it. No basename flock here: the only
+                // writer process died before this point, releasing its lock.
+                Ok(Some(size)) => {
+                    let Some(part) =
+                        soulseek_rs::part_path_for(&record.user, &record.remote_path, size, &dir)
+                    else {
+                        continue;
+                    };
+                    let part = std::path::PathBuf::from(part);
+                    // The partial's own extension is ".part": the FLAC gate
+                    // must be keyed on the final name instead.
+                    if verify_download_sized(&part, size).is_err()
+                        || verify_signature_by_final_name(&part, tail).is_err()
+                    {
+                        continue;
+                    }
+                    if target.exists() {
+                        // Both names present is anomalous: adopt the final
+                        // file if it validates, never overwrite it by rename.
+                        if verify_download_sized(&target, size).is_ok() {
+                            Some((target, size))
+                        } else {
+                            continue;
+                        }
+                    } else if std::fs::rename(&part, &target).is_ok()
+                        && sync_directory(&directory).is_ok()
+                    {
+                        Some((target, size))
+                    } else {
+                        continue;
+                    }
+                }
+                // Post-rename window: the vendor renamed the payload and the
+                // manifest is retained; only the state file missed the news.
+                Ok(None) => {
+                    let manifest_size =
+                        soulseek_rs::durable_partial_size(&record.user, &record.remote_path, &dir)
+                            .ok()
+                            .flatten();
+                    let Some(size) = manifest_size else {
+                        continue;
+                    };
+                    let Ok(meta) = std::fs::metadata(&target) else {
+                        continue;
+                    };
+                    if meta.len() != size || verify_download_sized(&target, size).is_err() {
+                        continue;
+                    }
+                    Some((target, size))
+                }
+                Err(_) => continue,
+            };
+        let Some((path, size)) = adopted else {
+            continue;
+        };
+        let committed = state
+            .update_download_with(&record.id, |record| {
+                if !matches!(record.status.as_str(), "running" | "queued") {
+                    return false;
+                }
+                record.status = "succeeded".to_owned();
+                record.error = None;
+                record.size = size;
+                record.transfer_size = Some(size);
+                record.bytes_downloaded = size;
+                record.local_path = Some(path.to_string_lossy().into_owned());
+                true
+            })
+            .unwrap_or(false);
+        if committed {
+            state.bump_completed();
+            salvaged += 1;
+            info!(
+                "salvage: загрузка {} остановлена после последнего байта — файл сохранён",
+                record.id
+            );
+        }
+    }
+    salvaged
 }
 
 #[cfg(test)]
