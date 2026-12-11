@@ -43,7 +43,11 @@ fn a_batch_takes_the_limit_and_clears_the_drop_counter() {
 
     let batch = backlog.take_batch(RECONNECT_PER_MINUTE);
     assert_eq!(batch.peers.len(), RECONNECT_PER_MINUTE);
-    assert_eq!(batch.dropped, Some(10), "счётчик отброшенных отдаётся один раз");
+    assert_eq!(
+        batch.dropped,
+        Some(10),
+        "счётчик отброшенных отдаётся один раз"
+    );
     assert_eq!(backlog.dropped, None, "повторно о нём не сообщаем");
     // Потолка 500, но взяли только 60: под очереди имён ещё осталось.
     assert_eq!(backlog.queue.len(), BACKLOG_MAX - RECONNECT_PER_MINUTE);

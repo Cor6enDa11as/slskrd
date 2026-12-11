@@ -91,7 +91,12 @@ fn interrupted_transfers_are_marked_failed() {
     // до правки такая запись висела в `queued` навсегда (живой прогон).
     state.put_download(record("orphan", "queued"));
     state.put_download(record("queued-ok", "queued"));
-    state.push_pending("queued-ok".into(), "peer".into(), "music/queued-ok.flac".into(), 10);
+    state.push_pending(
+        "queued-ok".into(),
+        "peer".into(),
+        "music/queued-ok.flac".into(),
+        10,
+    );
     // ⛔ Терминальные записи трогать нельзя: живьём рестарт переметил ВСЮ
     // историю в `failed`, и успешные теряли `succeeded` вместе с путём.
     state.put_download(record("done", "succeeded"));
@@ -145,9 +150,15 @@ fn recovered_partial_is_queued_once_and_keeps_vendor_size_identity() {
 
     assert_eq!(state.restore_partials(&[("resume".into(), 100, 40)]), 1);
     assert_eq!(state.restore_partials(&[("resume".into(), 100, 40)]), 0);
-    assert_eq!(state.pending_snapshot(), vec![(
-        "resume".into(), "peer".into(), "music/resume.flac".into(), 40
-    )]);
+    assert_eq!(
+        state.pending_snapshot(),
+        vec![(
+            "resume".into(),
+            "peer".into(),
+            "music/resume.flac".into(),
+            40
+        )]
+    );
     let restored = state.download("resume").unwrap();
     assert_eq!(restored.status, "queued");
     assert_eq!(restored.transfer_size, Some(100));
@@ -194,12 +205,16 @@ fn nested_transfer_parts_are_cleaned_without_following_directory_symlinks() {
         std::fs::write(path, b"data").unwrap();
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_times(std::fs::FileTimes::new().set_modified(
-            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400)
-        )).unwrap();
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400),
+        ))
+        .unwrap();
     }
     #[cfg(unix)]
     std::os::unix::fs::symlink(&external, dir.join("external-link")).unwrap();
-    assert_eq!(slskrd::engine::clean_stale_parts(dir.to_str().unwrap(), 86400), 1);
+    assert_eq!(
+        slskrd::engine::clean_stale_parts(dir.to_str().unwrap(), 86400),
+        1
+    );
     assert!(!old.exists());
     assert!(outside.exists());
     assert!(ready.exists());

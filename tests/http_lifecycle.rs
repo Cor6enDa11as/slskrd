@@ -1,12 +1,20 @@
 //! Source-linked offline integration harness: exercise the actual HTTP handlers
 //! and engine together without production login, sockets, or a second session.
 extern crate self as slskrd;
-#[path = "../src/config.rs"] pub mod config;
-#[path = "../src/state.rs"] pub mod state;
-#[path = "../src/store.rs"] pub mod store;
-#[path = "../src/api.rs"] mod api;
+#[path = "../src/api.rs"]
+mod api;
+#[path = "../src/config.rs"]
+pub mod config;
+#[path = "../src/state.rs"]
+pub mod state;
+#[path = "../src/store.rs"]
+pub mod store;
 // The index page is unrelated to command admission or HTTP drain.
-mod web { pub async fn index() -> &'static str { "offline" } }
+mod web {
+    pub async fn index() -> &'static str {
+        "offline"
+    }
+}
 
 mod engine {
     include!("../src/engine.rs");
@@ -15,7 +23,11 @@ mod engine {
     mod http_tests {
         use super::*;
         use std::time::{Duration, Instant};
-        struct Fixture { dir: std::path::PathBuf, config: Config, state: Arc<State> }
+        struct Fixture {
+            dir: std::path::PathBuf,
+            config: Config,
+            state: Arc<State>,
+        }
         impl Fixture {
             fn new() -> Self {
                 let root = std::env::var_os("BH_AGENT_WORKSPACE")
@@ -23,7 +35,10 @@ mod engine {
                     .unwrap_or_else(std::env::temp_dir);
                 let dir = root.join(format!("http-lifecycle-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&dir).unwrap();
-                let mut config: Config = toml::from_str("username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1").unwrap();
+                let mut config: Config = toml::from_str(
+                    "username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1",
+                )
+                .unwrap();
                 config.download_dir = dir.join("downloads").to_string_lossy().into_owned();
                 config.state_dir = dir.join("state").to_string_lossy().into_owned();
                 let state = Arc::new(initial_state(&config));
@@ -31,16 +46,29 @@ mod engine {
                 state.claim_slot("holder");
                 Self { dir, config, state }
             }
-            fn start(&self, mut search: impl FnMut() -> Result<Vec<SearchHit>, String> + Send + 'static) -> Arc<Engine> {
+            fn start(
+                &self,
+                mut search: impl FnMut() -> Result<Vec<SearchHit>, String> + Send + 'static,
+            ) -> Arc<Engine> {
                 let (tx_urgent, urgent) = mpsc::sync_channel(4);
                 let (tx_normal, normal) = mpsc::sync_channel(4);
                 let client = Client::with_settings(ClientSettings::new("offline", "unused"));
-                let engine = Arc::new(Engine { tx_urgent, tx_normal, state: self.state.clone(),
-                    config: self.config.clone(), store: Store::new(&std::path::PathBuf::from(&self.config.state_dir)),
-                    cancel: client.cancel_handle(), live: Default::default(), control: Arc::new(WorkerControl::default()),
-                    worker: Default::default(), started_at: Instant::now() });
-                let state = self.state.clone(); let config = self.config.clone();
-                let store = engine.store.clone(); let control = engine.control.clone();
+                let engine = Arc::new(Engine {
+                    tx_urgent,
+                    tx_normal,
+                    state: self.state.clone(),
+                    config: self.config.clone(),
+                    store: Store::new(&std::path::PathBuf::from(&self.config.state_dir)),
+                    cancel: client.cancel_handle(),
+                    live: Default::default(),
+                    control: Arc::new(WorkerControl::default()),
+                    worker: Default::default(),
+                    started_at: Instant::now(),
+                });
+                let state = self.state.clone();
+                let config = self.config.clone();
+                let store = engine.store.clone();
+                let control = engine.control.clone();
                 let worker = std::thread::spawn(move || {
                     // Search is the only simulated network boundary; dispatch,
                     // admission, persistence and both HTTP handlers are real.
@@ -51,13 +79,37 @@ mod engine {
                 engine
             }
         }
-        impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
-        fn hit() -> SearchHit { SearchHit { user: "candidate".into(), path: "song.flac".into(), size: 8, free_slot: true, speed: Some(1) } }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        fn hit() -> SearchHit {
+            SearchHit {
+                user: "candidate".into(),
+                path: "song.flac".into(),
+                size: 8,
+                free_slot: true,
+                speed: Some(1),
+            }
+        }
         async fn barrier(engine: &Engine) {
             let (reply, rx) = tokio::sync::oneshot::channel();
-            engine.tx_urgent.send(Queued::new(Command::Cancel { ask: DeferredCancel {
-                user: "none".into(), path: "none".into(), id: "missing".into(), was_queued: false,
-            }, reply }, Instant::now())).unwrap();
+            engine
+                .tx_urgent
+                .send(Queued::new(
+                    Command::Cancel {
+                        ask: DeferredCancel {
+                            user: "none".into(),
+                            path: "none".into(),
+                            id: "missing".into(),
+                            was_queued: false,
+                        },
+                        reply,
+                    },
+                    Instant::now(),
+                ))
+                .unwrap();
             assert!(rx.await.unwrap().is_err());
         }
 
@@ -75,21 +127,35 @@ mod engine {
                 });
                 let response = crate::api::lifecycle_test_request(engine.clone(), fetch, 0).await;
                 assert_eq!(response.status(), 503);
-                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["code"], "persistence_failed");
                 assert_eq!(body["retryable"], false);
-                let id = body["downloadId"].as_str().expect("uncertain admission exposes id");
+                let id = body["downloadId"]
+                    .as_str()
+                    .expect("uncertain admission exposes id");
                 assert_eq!(f.state.download(id).unwrap().status, "queued");
                 let response = crate::api::lifecycle_test_status(engine.clone()).await;
                 assert_eq!(response.status(), 503);
-                let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
                 let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["degraded"], true);
-                assert!(body["persistence_error"].as_str().unwrap().contains("state.json.tmp"));
+                assert!(body["persistence_error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("state.json.tmp"));
                 std::fs::remove_dir(&blocker).unwrap();
                 persist_state(&f.state, &engine.store).unwrap();
-                assert_eq!(crate::api::lifecycle_test_status(engine.clone()).await.status(), 200);
+                assert_eq!(
+                    crate::api::lifecycle_test_status(engine.clone())
+                        .await
+                        .status(),
+                    200
+                );
                 engine.shutdown().await.unwrap();
             }
         }
@@ -98,14 +164,23 @@ mod engine {
         async fn aborting_each_autopick_http_handler_expires_before_admission() {
             for fetch in [true, false] {
                 let f = Fixture::new();
-                let (entered, wait) = mpsc::channel(); let (go, gate) = mpsc::channel();
-                let engine = f.start(move || { entered.send(()).unwrap(); gate.recv().unwrap(); Ok(vec![hit()]) });
+                let (entered, wait) = mpsc::channel();
+                let (go, gate) = mpsc::channel();
+                let engine = f.start(move || {
+                    entered.send(()).unwrap();
+                    gate.recv().unwrap();
+                    Ok(vec![hit()])
+                });
                 let clone = engine.clone();
-                let handler = tokio::spawn(async move { crate::api::lifecycle_test_request(clone, fetch, 86400).await });
+                let handler = tokio::spawn(async move {
+                    crate::api::lifecycle_test_request(clone, fetch, 86400).await
+                });
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert_eq!(f.state.downloads().len(), 1);
-                handler.abort(); assert!(handler.await.unwrap_err().is_cancelled());
-                go.send(()).unwrap(); barrier(&engine).await;
+                handler.abort();
+                assert!(handler.await.unwrap_err().is_cancelled());
+                go.send(()).unwrap();
+                barrier(&engine).await;
                 assert_eq!(f.state.downloads().len(), 1);
                 assert!(f.state.pending_snapshot().is_empty());
                 assert!(engine.store.load_pending().unwrap().is_empty());
@@ -117,27 +192,41 @@ mod engine {
         async fn accepted_fetch_returns_snapshot_on_shutdown_instead_of_waiting_a_day() {
             let f = Fixture::new();
             let (entered, wait) = mpsc::channel();
-            let engine = f.start(move || { entered.send(()).unwrap(); Ok(vec![hit()]) });
+            let engine = f.start(move || {
+                entered.send(()).unwrap();
+                Ok(vec![hit()])
+            });
             // Control: an ordinary non-aborted request still accepts work.
             let response = crate::api::lifecycle_test_request(engine.clone(), true, 0).await;
             assert_eq!(response.status(), 200);
-            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
             let first: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(first["phase"], "queued_local"); assert_eq!(first["started"], false);
+            assert_eq!(first["phase"], "queued_local");
+            assert_eq!(first["started"], false);
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             let clone = engine.clone();
-            let mut handler = tokio::spawn(async move { crate::api::lifecycle_test_request(clone, true, 86400).await });
+            let mut handler = tokio::spawn(async move {
+                crate::api::lifecycle_test_request(clone, true, 86400).await
+            });
             // A real search entry plus the following dispatched barrier prove
             // that the second request has completed admission before stopping.
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             barrier(&engine).await;
             engine.shutdown().await.unwrap();
-            let response = tokio::time::timeout(Duration::from_secs(2), &mut handler).await.unwrap().unwrap();
+            let response = tokio::time::timeout(Duration::from_secs(2), &mut handler)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(response.status(), 200);
-            let bytes = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["id"], first["id"]);
-            assert_eq!(body["phase"], "queued_local"); assert_eq!(body["stopping"], true);
+            assert_eq!(body["phase"], "queued_local");
+            assert_eq!(body["stopping"], true);
             assert!(body["waited_seconds"].as_u64().unwrap() < 86400);
         }
     }

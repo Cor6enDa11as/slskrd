@@ -22,20 +22,51 @@ struct ApiState {
 
 /// Test seam invokes the actual private handlers, never a replacement policy.
 #[cfg(test)]
-pub(crate) async fn lifecycle_test_request(engine: Arc<Engine>, fetch_request: bool, wait_seconds: u64) -> Response {
-    let state = State(ApiState { engine, token: None });
+pub(crate) async fn lifecycle_test_request(
+    engine: Arc<Engine>,
+    fetch_request: bool,
+    wait_seconds: u64,
+) -> Response {
+    let state = State(ApiState {
+        engine,
+        token: None,
+    });
     if fetch_request {
-        fetch(state, HeaderMap::new(), Json(FetchRequest { query: "song".into(), lossless: true, wait_seconds })).await
+        fetch(
+            state,
+            HeaderMap::new(),
+            Json(FetchRequest {
+                query: "song".into(),
+                lossless: true,
+                wait_seconds,
+            }),
+        )
+        .await
     } else {
-        add_download(state, HeaderMap::new(), Json(DownloadRequest {
-            user: None, remote_path: "song".into(), size: 0, want_lossless: true,
-        })).await
+        add_download(
+            state,
+            HeaderMap::new(),
+            Json(DownloadRequest {
+                user: None,
+                remote_path: "song".into(),
+                size: 0,
+                want_lossless: true,
+            }),
+        )
+        .await
     }
 }
 
 #[cfg(test)]
 pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
-    status(State(ApiState { engine, token: None }), HeaderMap::new()).await
+    status(
+        State(ApiState {
+            engine,
+            token: None,
+        }),
+        HeaderMap::new(),
+    )
+    .await
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -80,19 +111,31 @@ fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .or_else(|| headers.get("x-api-key").and_then(|value| value.to_str().ok()));
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+        });
     matches!(given, Some(value) if value == expected)
 }
 
 /// A failed durable commit may already be visible in memory/on disk. Do not
 /// encourage automatic retries that hide this uncertainty; expose its id.
 fn persistence_failure(error: &str) -> Option<Response> {
-    if !error.starts_with("состояние не сохранено:") { return None; }
+    if !error.starts_with("состояние не сохранено:") {
+        return None;
+    }
     let id = error.rsplit_once("; downloadId=").map(|(_, id)| id);
-    Some((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
-        "error": error, "code": "persistence_failed", "retryable": false,
-        "downloadId": id,
-    }))).into_response())
+    Some(
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": error, "code": "persistence_failed", "retryable": false,
+                "downloadId": id,
+            })),
+        )
+            .into_response(),
+    )
 }
 
 fn unauthorized() -> Response {
@@ -108,17 +151,24 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
         return unauthorized();
     }
     let persistence_error = state.engine.persistence_error();
-    let code = if persistence_error.is_some() { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::OK };
-    (code, Json(json!({
-        "service": "slskrd",
-        "version": env!("CARGO_PKG_VERSION"),
-        "active_downloads": state.engine.state.active_count(),
-        "total_downloads": state.engine.state.downloads().len(),
-        "last_error": state.engine.state.last_error(),
-        "degraded": persistence_error.is_some(),
-        "persistence_error": persistence_error,
-    })))
-    .into_response()
+    let code = if persistence_error.is_some() {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    (
+        code,
+        Json(json!({
+            "service": "slskrd",
+            "version": env!("CARGO_PKG_VERSION"),
+            "active_downloads": state.engine.state.active_count(),
+            "total_downloads": state.engine.state.downloads().len(),
+            "last_error": state.engine.state.last_error(),
+            "degraded": persistence_error.is_some(),
+            "persistence_error": persistence_error,
+        })),
+    )
+        .into_response()
 }
 
 async fn config(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -146,7 +196,10 @@ async fn list_downloads(
     let mut sorted: Vec<_> = records;
     sorted.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     let total = sorted.len();
-    let limit = query.limit.unwrap_or(DEFAULT_DOWNLOAD_LIMIT).clamp(1, 10_000);
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_DOWNLOAD_LIMIT)
+        .clamp(1, 10_000);
     let truncated = sorted.len() > limit;
     let downloads: Vec<SlskdDownload<'_>> = sorted
         .iter()
@@ -220,7 +273,9 @@ async fn cancel_outcome(state: &ApiState, id: &str) -> Response {
             .into_response()
         }
         Err(error) => {
-            if let Some(response) = persistence_failure(&error) { return response; }
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
             let (code, retryable) = if error.contains("не найдена") {
                 ("not_found", false)
             } else {
@@ -269,7 +324,9 @@ async fn add_download(
         let engine = state.engine.clone();
         let query = request.remote_path.clone();
         let lossless = request.want_lossless;
-        engine.download_best_async(query, lossless, Vec::new()).await
+        engine
+            .download_best_async(query, lossless, Vec::new())
+            .await
     } else {
         state
             .engine
@@ -280,7 +337,9 @@ async fn add_download(
     match result {
         Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "downloadId": id }))).into_response(),
         Err(error) => {
-            if let Some(response) = persistence_failure(&error) { return response; }
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
             // ⛔ Отказ обработчика уходил наружу без `code`/`retryable`, и все
             // такие ответы несли код по умолчанию: адаптер не мог отличить
             // «сеть занята, повтори» от «файла нет, не повторяй». Найдено
@@ -401,7 +460,10 @@ async fn search(
     }
     // ⛔ Полный выхлоп — мегабайты JSON (8 000 файлов на «korn»). Обрезаем и
     // сортируем на сервере: агенту нужны лучшие кандидаты, а не простыня.
-    let limit = request.limit.unwrap_or(DEFAULT_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT);
+    let limit = request
+        .limit
+        .unwrap_or(DEFAULT_SEARCH_LIMIT)
+        .clamp(1, MAX_SEARCH_LIMIT);
     let dedupe = request.dedupe;
     let lossless_only = request.lossless_only;
     let free_slot_only = request.free_slot_only;
@@ -427,9 +489,7 @@ async fn search(
             if dedupe {
                 for hit in sorted.into_iter() {
                     match groups.last_mut() {
-                        Some(group)
-                            if track_key(&group[0].path) == track_key(&hit.path) =>
-                        {
+                        Some(group) if track_key(&group[0].path) == track_key(&hit.path) => {
                             group.push(hit);
                         }
                         _ => groups.push(vec![hit]),
@@ -567,11 +627,14 @@ async fn fetch(
     let id = match engine.download_best_async(query, lossless, avoid).await {
         Ok(id) => id,
         Err(error) => {
-            if let Some(response) = persistence_failure(&error) { return response; }
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"error": error, "code": "fetch_failed", "retryable": false})),
-            ).into_response();
+            )
+                .into_response();
         }
     };
 
@@ -581,7 +644,8 @@ async fn fetch(
     let transfer_started = tokio::time::Instant::now();
     // An unrepresentable waiting budget becomes polling-only, never a panic
     // after acceptance that would hide the already created download id.
-    let deadline = transfer_started.checked_add(std::time::Duration::from_secs(request.wait_seconds))
+    let deadline = transfer_started
+        .checked_add(std::time::Duration::from_secs(request.wait_seconds))
         .unwrap_or(transfer_started);
     loop {
         // One snapshot: terminal handling and the waiting response must agree.
@@ -634,7 +698,10 @@ async fn fetch(
         if stopping || tokio::time::Instant::now() >= deadline {
             // Preserve the legacy state/status fields, but do not present a
             // reserved slot as proof of transferred bytes. Same projection as GET.
-            let status = record.as_ref().map(|r| r.status.as_str()).unwrap_or("unknown");
+            let status = record
+                .as_ref()
+                .map(|r| r.status.as_str())
+                .unwrap_or("unknown");
             let phase = record.as_ref().map(|r| r.phase()).unwrap_or("unknown");
             let started = record.as_ref().is_some_and(|r| r.started());
             let slot_reserved = record.as_ref().is_some_and(|r| r.slot_reserved());
@@ -672,10 +739,7 @@ async fn fetch(
 ///
 /// Зачем: всё это раньше читалось только снаружи (`/proc/<pid>/task`,
 /// `systemctl show`, `memory.stat`). Теперь видно одним `curl`.
-async fn stats(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-) -> Response {
+async fn stats(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
@@ -699,36 +763,35 @@ async fn retry_download(
     // ...»), а не в проверку статуса: ответ был бесполезный `retry_failed`
     // вместо «такой загрузки нет». Состояние проверяем ДО похода в движок.
     match state.engine.state.download(&id).map(|record| record.status) {
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": "загрузка не найдена", "code": "not_found", "retryable": false})),
-            )
-                .into_response()
-        }
-        Some(status) if status != "failed" => {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": format!("повторить можно только проваленную загрузку (сейчас: {status})"),
-                    "code": "not_failed",
-                    "state": status,
-                    "retryable": false,
-                })),
-            )
-                .into_response()
-        }
+        None => return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "загрузка не найдена", "code": "not_found", "retryable": false})),
+        )
+            .into_response(),
+        Some(status) if status != "failed" => return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("повторить можно только проваленную загрузку (сейчас: {status})"),
+                "code": "not_failed",
+                "state": status,
+                "retryable": false,
+            })),
+        )
+            .into_response(),
         Some(_) => {}
     }
     match state.engine.retry(id.clone()).await {
         Ok(new_id) => Json(json!({"retried": id, "downloadId": new_id})).into_response(),
         Err(error) => {
-            if let Some(response) = persistence_failure(&error) { return response; }
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
             // «Повторить можно только проваленную» и «другого пира нет» —
             // постоянные отказы: агент не должен повторять по кругу.
             let (code, retryable) = if error.contains("лимит истории пиров") {
                 ("retry_exhausted", false)
-            } else if error.contains("семейство уже завершено успешно") {
+            } else if error.contains("семейство уже завершено успешно")
+            {
                 ("already_succeeded", false)
             } else if error.contains("другого пира") {
                 ("no_other_peer", false)

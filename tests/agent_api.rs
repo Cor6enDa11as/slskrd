@@ -66,8 +66,14 @@ fn two_versions_of_one_title_under_different_albums_keep_different_keys() {
 
 #[test]
 fn different_tracks_keep_different_keys() {
-    assert_ne!(track_key("01 - Blind.flac"), track_key("02 - Ball Tongue.flac"));
-    assert_ne!(track_key("01 Clown.flac"), track_key("01 Clown (live).flac"));
+    assert_ne!(
+        track_key("01 - Blind.flac"),
+        track_key("02 - Ball Tongue.flac")
+    );
+    assert_ne!(
+        track_key("01 Clown.flac"),
+        track_key("01 Clown (live).flac")
+    );
 }
 
 #[test]
@@ -79,12 +85,20 @@ fn dedupe_keeps_one_entry_per_album_track() {
         "peer1\\Korn\\(2007) MTV Unplugged\\01 - Blind.flac",
     ];
     let mut seen = std::collections::HashSet::new();
-    let kept: Vec<_> = paths.iter().filter(|path| seen.insert(track_key(path))).collect();
+    let kept: Vec<_> = paths
+        .iter()
+        .filter(|path| seen.insert(track_key(path)))
+        .collect();
 
-    assert_eq!(kept.len(), 3, "два пира одного трека → один, две версии → две");
+    assert_eq!(
+        kept.len(),
+        3,
+        "два пира одного трека → один, две версии → две"
+    );
     assert!(kept[0].ends_with("01 - Blind.flac"));
     assert!(
-        kept.iter().any(|p| p.ends_with("MTV Unplugged\\01 - Blind.flac")),
+        kept.iter()
+            .any(|p| p.ends_with("MTV Unplugged\\01 - Blind.flac")),
         "версия из другого альбома обязана остаться"
     );
 }

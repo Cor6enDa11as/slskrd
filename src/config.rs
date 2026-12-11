@@ -86,7 +86,10 @@ impl Config {
             }
         }
         if config.username.is_empty() || config.password.is_empty() {
-            return Err("нужны username и password (в файле или SLSKRD_USERNAME/SLSKRD_PASSWORD)".to_owned());
+            return Err(
+                "нужны username и password (в файле или SLSKRD_USERNAME/SLSKRD_PASSWORD)"
+                    .to_owned(),
+            );
         }
         // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
         // трафик, но и запись на диск. На 127.0.0.1 это допустимо (локальный
@@ -108,7 +111,10 @@ fn is_loopback_bind(bind: &str) -> bool {
         Some((host, _port)) => host,
         None => bind,
     };
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
 }
 

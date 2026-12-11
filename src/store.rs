@@ -34,7 +34,12 @@ pub struct Store {
     stages: Arc<Mutex<Vec<&'static str>>>,
 }
 
-fn contextual(path: &Path, action: &str, error: impl std::fmt::Display, kind: io::ErrorKind) -> io::Error {
+fn contextual(
+    path: &Path,
+    action: &str,
+    error: impl std::fmt::Display,
+    kind: io::ErrorKind,
+) -> io::Error {
     io::Error::new(kind, format!("{action} {}: {error}", path.display()))
 }
 
@@ -51,10 +56,17 @@ fn create_durable_directory(path: &Path) -> io::Result<()> {
     io_at(path, "create directory", std::fs::create_dir_all(path))?;
     // Sync ancestors even when they already exist: a previous attempt may
     // have created them but failed before their entries became durable.
-    let ancestors: Vec<_> = path.ancestors().filter(|p| !p.as_os_str().is_empty()).collect();
-    for ancestor in ancestors.into_iter().rev() { sync_directory(ancestor)?; }
+    let ancestors: Vec<_> = path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for ancestor in ancestors.into_iter().rev() {
+        sync_directory(ancestor)?;
+    }
     // Relative paths also depend on the directory entry in the current cwd.
-    if path.is_relative() { sync_directory(Path::new("."))?; }
+    if path.is_relative() {
+        sync_directory(Path::new("."))?;
+    }
     Ok(())
 }
 
@@ -67,8 +79,7 @@ fn read_optional(path: &Path) -> io::Result<Option<String>> {
 }
 
 fn parse<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> io::Result<T> {
-    serde_json::from_str(text)
-        .map_err(|e| contextual(path, "parse", e, io::ErrorKind::InvalidData))
+    serde_json::from_str(text).map_err(|e| contextual(path, "parse", e, io::ErrorKind::InvalidData))
 }
 
 impl Store {
@@ -89,7 +100,12 @@ impl Store {
         if let Some(text) = read_optional(&self.path)? {
             let envelope: Envelope = parse(&self.path, &text)?;
             if envelope.version != 1 {
-                return Err(contextual(&self.path, "load", format!("unsupported version {}", envelope.version), io::ErrorKind::InvalidData));
+                return Err(contextual(
+                    &self.path,
+                    "load",
+                    format!("unsupported version {}", envelope.version),
+                    io::ErrorKind::InvalidData,
+                ));
             }
             return Ok(envelope.snapshot);
         }
@@ -113,7 +129,14 @@ impl Store {
                     Legacy::Array(records) | Legacy::Wrapped { downloads: records } => records,
                 }
             }
-            None if !pending.is_empty() => return Err(contextual(&history_path, "load", "missing history with nonempty pending queue", io::ErrorKind::InvalidData)),
+            None if !pending.is_empty() => {
+                return Err(contextual(
+                    &history_path,
+                    "load",
+                    "missing history with nonempty pending queue",
+                    io::ErrorKind::InvalidData,
+                ))
+            }
             None => Vec::new(),
         };
         Ok(Snapshot { downloads, pending })
@@ -128,7 +151,10 @@ impl Store {
     }
 
     pub fn health_error(&self) -> Option<String> {
-        self.health.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.health
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn report_save(&self, result: io::Result<()>) -> io::Result<()> {
@@ -156,7 +182,10 @@ impl Store {
         let _guard = self.save_mutex.lock().unwrap_or_else(|p| p.into_inner());
         self.report_save((|| {
             let pending = self.load_snapshot()?.pending;
-            self.write_snapshot(Snapshot { downloads: records.to_vec(), pending })
+            self.write_snapshot(Snapshot {
+                downloads: records.to_vec(),
+                pending,
+            })
         })())
     }
 
@@ -169,7 +198,9 @@ impl Store {
             if std::env::var("SLSKRD_STORE_CRASH_STAGE").ok().as_deref() == Some(name) {
                 let marker = std::env::var_os("SLSKRD_STORE_CRASH_MARKER").expect("crash marker");
                 std::fs::write(marker, name).unwrap();
-                loop { std::thread::park_timeout(std::time::Duration::from_secs(60)); }
+                loop {
+                    std::thread::park_timeout(std::time::Duration::from_secs(60));
+                }
             }
             if *self.fault.lock().unwrap() == Some(name) {
                 return Err(io::Error::other(format!("injected failure at {name}")));
@@ -183,17 +214,32 @@ impl Store {
         let parent = self.path.parent().expect("state path has a parent");
         let tmp = parent.join("state.json.tmp");
         let result = (|| -> io::Result<()> {
-            let bytes = serde_json::to_vec(&Envelope { version: 1, snapshot })?;
+            let bytes = serde_json::to_vec(&Envelope {
+                version: 1,
+                snapshot,
+            })?;
             create_durable_directory(parent)?;
             self.stage("before_write")?;
-            let mut file = io_at(&tmp, "open temporary file", std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp))?;
+            let mut file = io_at(
+                &tmp,
+                "open temporary file",
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp),
+            )?;
             io_at(&tmp, "write temporary file", file.write_all(&bytes))?;
             self.stage("after_write")?;
             io_at(&tmp, "sync temporary file", file.sync_all())?;
             self.stage("after_file_sync")?;
             drop(file);
             self.stage("before_rename")?;
-            io_at(&self.path, "rename temporary file", std::fs::rename(&tmp, &self.path))?;
+            io_at(
+                &self.path,
+                "rename temporary file",
+                std::fs::rename(&tmp, &self.path),
+            )?;
             self.stage("after_rename")?;
             sync_directory(parent)?;
             self.stage("after_dir_sync")?;
@@ -214,7 +260,8 @@ mod tests {
     use std::time::Duration;
 
     fn store() -> Store {
-        let root = std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests");
+        let root =
+            std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests");
         Store::new(&PathBuf::from(root).join(format!("store-{}", uuid::Uuid::new_v4())))
     }
 
@@ -231,7 +278,10 @@ mod tests {
         let clone = store.clone();
         assert!(Arc::ptr_eq(&store.save_mutex, &clone.save_mutex));
         let _guard = store.save_mutex.lock().unwrap();
-        assert!(matches!(clone.save_mutex.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        assert!(matches!(
+            clone.save_mutex.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
     }
 
     #[test]
@@ -240,7 +290,10 @@ mod tests {
         let clone = store.clone();
         let guard = store.save_mutex.lock().unwrap();
         let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || { clone.save(&[]).unwrap(); tx.send(()).unwrap(); });
+        let worker = std::thread::spawn(move || {
+            clone.save(&[]).unwrap();
+            tx.send(()).unwrap();
+        });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         assert!(!store.path.exists());
         drop(guard);
@@ -258,10 +311,18 @@ mod tests {
         let worker_state = state.clone();
         let guard = store.save_mutex.lock().unwrap();
         let (tx, rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || { clone.save_state(&worker_state).unwrap(); tx.send(()).unwrap(); });
+        let worker = std::thread::spawn(move || {
+            clone.save_state(&worker_state).unwrap();
+            tx.send(()).unwrap();
+        });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
         state.begin_or_reuse("latest".to_owned(), "peer", "latest.flac", 42);
-        state.push_pending("latest".to_owned(), "peer".to_owned(), "latest.flac".to_owned(), 42);
+        state.push_pending(
+            "latest".to_owned(),
+            "peer".to_owned(),
+            "latest.flac".to_owned(),
+            42,
+        );
         drop(guard);
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
@@ -275,7 +336,12 @@ mod tests {
     fn save_recovers_a_poisoned_mutex() {
         let store = store();
         let clone = store.clone();
-        assert!(std::thread::spawn(move || { let _guard = clone.save_mutex.lock().unwrap(); panic!("poison"); }).join().is_err());
+        assert!(std::thread::spawn(move || {
+            let _guard = clone.save_mutex.lock().unwrap();
+            panic!("poison");
+        })
+        .join()
+        .is_err());
         store.save(&[]).unwrap();
         store.save_state(&State::default()).unwrap();
         assert!(store.load_snapshot().unwrap().pending.is_empty());
@@ -285,7 +351,14 @@ mod tests {
     #[test]
     fn injected_io_failures_leave_an_old_or_new_coherent_generation() {
         // Process-level injection verifies ordering/visibility, not physical power loss.
-        for stage in ["before_write", "after_write", "after_file_sync", "before_rename", "after_rename", "after_dir_sync"] {
+        for stage in [
+            "before_write",
+            "after_write",
+            "after_file_sync",
+            "before_rename",
+            "after_rename",
+            "after_dir_sync",
+        ] {
             let store = store();
             store.save_state(&state("old")).unwrap();
             *store.fault.lock().unwrap() = Some(stage);
@@ -293,12 +366,19 @@ mod tests {
             assert!(store.health_error().unwrap().contains(stage));
             let fresh = Store::new(store.path.parent().unwrap());
             let snapshot = fresh.load_snapshot().unwrap();
-            let expected = if ["after_rename", "after_dir_sync"].contains(&stage) { "new" } else { "old" };
+            let expected = if ["after_rename", "after_dir_sync"].contains(&stage) {
+                "new"
+            } else {
+                "old"
+            };
             assert_eq!(snapshot.downloads[0].id, expected);
             assert_eq!(snapshot.pending[0].0, expected);
             *store.fault.lock().unwrap() = None;
             store.load_snapshot().unwrap();
-            assert!(store.health_error().is_some(), "reads must not clear write errors");
+            assert!(
+                store.health_error().is_some(),
+                "reads must not clear write errors"
+            );
             store.save_state(&state("recovered")).unwrap();
             assert!(store.health_error().is_none());
             std::fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
@@ -320,25 +400,47 @@ mod tests {
     fn sigkill_during_save_preserves_whole_generation() {
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
-            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
         }
-        for boundary in ["after_write", "after_file_sync", "before_rename", "after_rename", "after_dir_sync"] {
+        for boundary in [
+            "after_write",
+            "after_file_sync",
+            "before_rename",
+            "after_rename",
+            "after_dir_sync",
+        ] {
             let store = store();
             store.save_state(&state("old")).unwrap();
             let dir = store.path.parent().unwrap();
             let marker = dir.join("crash.marker");
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "store::tests::crash_writer_child", "--ignored", "--nocapture"])
+                .args([
+                    "--exact",
+                    "store::tests::crash_writer_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
                 .env("SLSKRD_STORE_CRASH_DIR", dir)
                 .env("SLSKRD_STORE_CRASH_STAGE", boundary)
                 .env("SLSKRD_STORE_CRASH_MARKER", &marker)
-                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
-                .spawn().unwrap();
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
             let mut child = ChildGuard(child);
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while !marker.exists() {
-                assert!(child.0.try_wait().unwrap().is_none(), "writer exited before {boundary}");
-                assert!(std::time::Instant::now() < deadline, "writer did not reach {boundary}");
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "writer exited before {boundary}"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "writer did not reach {boundary}"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             child.0.kill().unwrap();
@@ -347,7 +449,11 @@ mod tests {
             assert_eq!(status.signal(), Some(9));
             let fresh = Store::new(dir);
             let snapshot = fresh.load_snapshot().unwrap();
-            let expected = if ["after_rename", "after_dir_sync"].contains(&boundary) { "new" } else { "old" };
+            let expected = if ["after_rename", "after_dir_sync"].contains(&boundary) {
+                "new"
+            } else {
+                "old"
+            };
             assert_eq!(snapshot.downloads[0].id, expected, "{boundary}");
             assert_eq!(snapshot.pending[0].0, expected, "{boundary}");
             fresh.save_state(&state("recovered")).unwrap();
@@ -361,7 +467,17 @@ mod tests {
     fn durable_write_order() {
         let store = store();
         store.save_state(&state("one")).unwrap();
-        assert_eq!(*store.stages.lock().unwrap(), ["before_write", "after_write", "after_file_sync", "before_rename", "after_rename", "after_dir_sync"]);
+        assert_eq!(
+            *store.stages.lock().unwrap(),
+            [
+                "before_write",
+                "after_write",
+                "after_file_sync",
+                "before_rename",
+                "after_rename",
+                "after_dir_sync"
+            ]
+        );
         std::fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
     }
 }

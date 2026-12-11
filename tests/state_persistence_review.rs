@@ -33,7 +33,10 @@ fn entry(record: &DownloadRecord) -> Pending {
 #[test]
 fn restore_rejects_missing_record() {
     let mut state = State::default();
-    assert_eq!(state.restore_pending(vec![entry(&record("missing", "queued", 0))]), 0);
+    assert_eq!(
+        state.restore_pending(vec![entry(&record("missing", "queued", 0))]),
+        0
+    );
     assert!(state.pending_snapshot().is_empty());
     assert!(state.download("missing").is_none());
 }
@@ -63,7 +66,11 @@ fn restore_rejects_each_mismatched_tuple_field_without_resetting_running() {
             "size" => corrupt.3 = saved.expected_size,
             _ => unreachable!(),
         }
-        assert_eq!(state.restore_pending(vec![corrupt]), 0, "mismatched {field}");
+        assert_eq!(
+            state.restore_pending(vec![corrupt]),
+            0,
+            "mismatched {field}"
+        );
         assert!(state.pending_snapshot().is_empty(), "mismatched {field}");
         assert_eq!(state.download(&saved.id).unwrap().status, "running");
     }
@@ -78,18 +85,29 @@ fn restore_preserves_valid_order_deduplicates_and_dispatches_record_values() {
     for saved in [&existing, &first, &second] {
         state.put_download(saved.clone());
     }
-    state.push_pending(existing.id.clone(), existing.user.clone(), existing.remote_path.clone(), existing.size);
+    state.push_pending(
+        existing.id.clone(),
+        existing.user.clone(),
+        existing.remote_path.clone(),
+        existing.size,
+    );
     let mut corrupt_first = entry(&first);
     corrupt_first.1 = "wrong-peer".to_owned();
-    assert_eq!(state.restore_pending(vec![
-        corrupt_first,
-        entry(&first),
-        entry(&existing),
-        entry(&first),
-        entry(&second),
-        entry(&second),
-    ]), 2);
-    assert_eq!(state.pending_snapshot(), vec![entry(&existing), entry(&first), entry(&second)]);
+    assert_eq!(
+        state.restore_pending(vec![
+            corrupt_first,
+            entry(&first),
+            entry(&existing),
+            entry(&first),
+            entry(&second),
+            entry(&second),
+        ]),
+        2
+    );
+    assert_eq!(
+        state.pending_snapshot(),
+        vec![entry(&existing), entry(&first), entry(&second)]
+    );
     assert_eq!(state.download(&first.id).unwrap().status, "queued");
     assert_eq!(state.fail_interrupted(), 0);
     for saved in [&existing, &first, &second] {
@@ -112,7 +130,11 @@ fn trim_uses_id_to_break_equal_timestamp_ties() {
             state.put_download(record(&id, status, 100));
         }
         state.trim_history(3);
-        let ids: Vec<_> = state.downloads().into_iter().map(|saved| saved.id).collect();
+        let ids: Vec<_> = state
+            .downloads()
+            .into_iter()
+            .map(|saved| saved.id)
+            .collect();
         assert_eq!(ids, ["finished-29", "finished-30", "finished-31"]);
     }
 }
@@ -132,5 +154,12 @@ fn trim_orders_by_timestamp_before_id_and_never_removes_active_records() {
     assert!(state.download("z-old").is_none());
     assert!(state.download("a-new").is_some());
     state.trim_history(0);
-    assert_eq!(state.downloads().into_iter().map(|saved| saved.id).collect::<Vec<_>>(), ["queued", "running"]);
+    assert_eq!(
+        state
+            .downloads()
+            .into_iter()
+            .map(|saved| saved.id)
+            .collect::<Vec<_>>(),
+        ["queued", "running"]
+    );
 }
