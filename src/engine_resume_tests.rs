@@ -720,3 +720,144 @@ fn salvage_leaves_terminal_records_alone() {
     );
     assert!(part.exists(), "no rename for terminal records");
 }
+
+// ---------- salvage review round 2: regressions ----------
+
+/// Review finding 1: a failed directory fsync must not orphan a promoted
+/// file. The rename already happened; the record adopts regardless, and the
+/// post-rename arm covers the state after any later crash.
+#[test]
+fn salvage_adopts_even_when_directory_fsync_fails() {
+    let root = Scratch::new("salvage-syncfail").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    SYNC_DIRECTORY_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut state = State::default();
+    state.put_download(salvage_record(
+        "salvage-sync",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    ));
+    let (final_path, part) = salvage_fixture(
+        &root,
+        "salvage-sync",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &FLAC_PAYLOAD_100,
+    );
+
+    let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert!(found.is_empty());
+    assert_eq!(
+        failed, 0,
+        "a promoted file must not fall back to interrupted"
+    );
+
+    let record = state.download("salvage-sync").unwrap();
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(
+        record.local_path.as_deref(),
+        Some(final_path.to_str().unwrap())
+    );
+    assert!(!part.exists());
+}
+
+/// Review finding 2: a crash can leave the id in the persisted pending queue
+/// while the record still says queued/bytes 0. Salvage commits must prune it,
+/// and the drain's own status guard makes the stale entry harmless either way.
+#[test]
+fn salvage_prunes_stale_pending_entry() {
+    let root = Scratch::new("salvage-pending").path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let mut state = State::default();
+    // queued with zero bytes: the pending filter keeps it, since it looks
+    // "not started" — yet the on-disk transfer is already complete.
+    state.put_download(salvage_record(
+        "salvage-q",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    ));
+    let mut queued = state.download("salvage-q").unwrap().clone();
+    queued.status = "queued".into();
+    queued.bytes_downloaded = 0;
+    state.put_download(queued);
+    let pending = vec![(
+        "salvage-q".to_owned(),
+        "salvage-peer".to_owned(),
+        "music\\song.flac".to_owned(),
+        100u64,
+    )];
+    salvage_fixture(
+        &root,
+        "salvage-q",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &FLAC_PAYLOAD_100,
+    );
+
+    let (found, _, failed) = restore_startup_queue(&mut state, pending, root.to_str().unwrap());
+    assert!(found.is_empty());
+    assert_eq!(failed, 0);
+
+    let record = state.download("salvage-q").unwrap();
+    assert_eq!(record.status, "succeeded");
+    assert_eq!(
+        state.pending_len(),
+        0,
+        "salvaged id must not linger in pending"
+    );
+}
+
+/// Review finding 3 (partial): a symlinked id entry is not a transfer
+/// directory — refuse it exactly like resume discovery does.
+#[cfg(unix)]
+#[test]
+fn salvage_skips_symlinked_id_directory() {
+    use std::os::unix::fs::symlink;
+    let scratch = Scratch::new("salvage-symlinkdir");
+    let root = scratch.path().join("dl");
+    fs::create_dir_all(&root).unwrap();
+    let real = scratch.path().join("elsewhere");
+    fs::create_dir_all(&real).unwrap();
+    symlink(&real, root.join("salvage-link")).unwrap();
+
+    let mut state = State::default();
+    state.put_download(salvage_record(
+        "salvage-link",
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        Some(100),
+    ));
+    let manifest = real.join(format!(
+        ".soulseek-{}.resume",
+        soulseek_rs::utils::md5("song.flac")
+    ));
+    fs::write(
+        &manifest,
+        manifest_bytes_for("salvage-peer", "music\\song.flac", 100),
+    )
+    .unwrap();
+    let part = soulseek_rs::part_path_for(
+        "salvage-peer",
+        "music\\song.flac",
+        100,
+        &real.to_string_lossy(),
+    )
+    .unwrap();
+    fs::write(&part, FLAC_PAYLOAD_100).unwrap();
+
+    let (_, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());
+    assert_eq!(failed, 1, "symlinked id entry falls back to interrupted");
+    let record = state.download("salvage-link").unwrap();
+    assert_eq!(record.status, "failed");
+    assert!(
+        PathBuf::from(&part).exists(),
+        "no rename through a symlinked dir"
+    );
+}
