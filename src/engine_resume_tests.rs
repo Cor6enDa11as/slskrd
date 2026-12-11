@@ -16,14 +16,21 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let base = std::env::var_os("BH_AGENT_WORKSPACE").expect("BH_AGENT_WORKSPACE required");
-        let path = PathBuf::from(base).join(format!("slskrd-engine-resume-{label}-{}", uuid::Uuid::new_v4()));
+        let path = PathBuf::from(base).join(format!(
+            "slskrd-engine-resume-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
         fs::create_dir_all(&path).unwrap();
         Self(path)
     }
-    fn path(&self) -> &Path { &self.0 }
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 impl Drop for Scratch {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 struct Subject {
@@ -66,11 +73,19 @@ impl ControlPeer {
         let mut stream = TcpStream::connect(&subject.peer_addr).unwrap();
         stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
-        stream.write_all(&peer_init_bytes(&username, "P", 0)).unwrap();
-        stream.write_all(&Message::new().write_int32(15).get_buffer()).unwrap();
+        stream
+            .write_all(&peer_init_bytes(&username, "P", 0))
+            .unwrap();
+        stream
+            .write_all(&Message::new().write_int32(15).get_buffer())
+            .unwrap();
         stream.flush().unwrap();
         expect_code(&mut stream, 16);
-        Self { username, subject_addr: subject.peer_addr.clone(), stream }
+        Self {
+            username,
+            subject_addr: subject.peer_addr.clone(),
+            stream,
+        }
     }
 
     fn offer(&mut self, filename: &str, size: u64) -> u32 {
@@ -131,8 +146,13 @@ fn expect_code(stream: &mut TcpStream, code: u32) -> Message {
     let deadline = Instant::now() + IO_TIMEOUT;
     loop {
         let message = read_framed(stream).unwrap();
-        if message.get_message_code() == code { return message; }
-        assert!(Instant::now() < deadline, "timed out waiting for peer code {code}");
+        if message.get_message_code() == code {
+            return message;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for peer code {code}"
+        );
     }
 }
 
@@ -144,7 +164,10 @@ fn wait_for_completed(state: &State, id: &str) -> DownloadRecord {
                 return record;
             }
         }
-        assert!(Instant::now() < deadline, "engine watcher did not finish {id}");
+        assert!(
+            Instant::now() < deadline,
+            "engine watcher did not finish {id}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -154,8 +177,13 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     let scratch = Scratch::new("first-transfer");
     let mut config: Config = toml::from_str(
         "username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1",
-    ).unwrap();
-    config.download_dir = scratch.path().join("downloads").to_string_lossy().into_owned();
+    )
+    .unwrap();
+    config.download_dir = scratch
+        .path()
+        .join("downloads")
+        .to_string_lossy()
+        .into_owned();
     config.state_dir = scratch.path().join("state").to_string_lossy().into_owned();
     let state = Arc::new(State::default());
     state.set_max_active(1);
@@ -163,9 +191,22 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     let subject = Subject::new();
     let mut peer = ControlPeer::register(&subject);
     let control = WorkerControl::default();
-    let operation = Operation { control: &control, request: None };
-    let id = start_download(&subject.client, &state, &store, &config,
-        &peer.username, "corrected.bin", 100, false, &operation).unwrap();
+    let operation = Operation {
+        control: &control,
+        request: None,
+    };
+    let id = start_download(
+        &subject.client,
+        &state,
+        &store,
+        &config,
+        &peer.username,
+        "corrected.bin",
+        100,
+        false,
+        &operation,
+    )
+    .unwrap();
     let before_offer = store.load_snapshot().unwrap();
     let token = peer.offer("corrected.bin", 200);
     let (mut socket, offset) = peer.open_file(token);
@@ -174,22 +215,35 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     socket.write_all(&prefix).unwrap();
     socket.flush().unwrap();
     let directory = Path::new(&config.download_dir).join(&id);
-    let partial = soulseek_rs::part_path_for(&peer.username, "corrected.bin", 200,
-        &directory.to_string_lossy()).unwrap();
+    let partial = soulseek_rs::part_path_for(
+        &peer.username,
+        "corrected.bin",
+        200,
+        &directory.to_string_lossy(),
+    )
+    .unwrap();
     let deadline = Instant::now() + IO_TIMEOUT;
     let snapshot = loop {
         let snapshot = store.load_snapshot().unwrap();
-        let corrected = snapshot.downloads.iter().any(|r|
-            r.id == id && r.size == 200 && r.transfer_size == Some(200));
+        let corrected = snapshot
+            .downloads
+            .iter()
+            .any(|r| r.id == id && r.size == 200 && r.transfer_size == Some(200));
         if corrected && fs::read(&partial).ok().as_deref() == Some(prefix.as_slice()) {
             break snapshot;
         }
-        assert!(Instant::now() < deadline, "watcher did not persist corrected identity");
+        assert!(
+            Instant::now() < deadline,
+            "watcher did not persist corrected identity"
+        );
         std::thread::sleep(Duration::from_millis(20));
     };
     let mut recovered = State::default();
-    for record in snapshot.downloads { recovered.put_download(record); }
-    let (found, _, failed) = restore_startup_queue(&mut recovered, snapshot.pending, &config.download_dir);
+    for record in snapshot.downloads {
+        recovered.put_download(record);
+    }
+    let (found, _, failed) =
+        restore_startup_queue(&mut recovered, snapshot.pending, &config.download_dir);
     assert_eq!(found, vec![(id.clone(), 200, 40)]);
     assert_eq!(failed, 0);
     assert_eq!(recovered.download(&id).unwrap().bytes_downloaded, 40);
@@ -198,8 +252,11 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     // The durable manifest identifies the real partial even when Store still
     // contains the pre-offer catalog size. No guessed size/glob is involved.
     let mut stale = State::default();
-    for record in before_offer.downloads { stale.put_download(record); }
-    let (found, _, failed) = restore_startup_queue(&mut stale, before_offer.pending, &config.download_dir);
+    for record in before_offer.downloads {
+        stale.put_download(record);
+    }
+    let (found, _, failed) =
+        restore_startup_queue(&mut stale, before_offer.pending, &config.download_dir);
     assert_eq!(found, vec![(id.clone(), 200, 40)]);
     assert_eq!(failed, 0);
     assert_eq!(stale.download(&id).unwrap().status, "queued");
@@ -212,7 +269,10 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     let mut wrong_path = verified.clone();
     wrong_path.remote_path = "other-album\\corrected.bin".into();
     assert!(discover_resumable_partials(&config.download_dir, &[wrong_path]).is_empty());
-    let manifest = directory.join(format!(".soulseek-{}.resume", soulseek_rs::utils::md5("corrected.bin")));
+    let manifest = directory.join(format!(
+        ".soulseek-{}.resume",
+        soulseek_rs::utils::md5("corrected.bin")
+    ));
     let identity_bytes = fs::read(&manifest).unwrap();
     fs::write(&manifest, b"corrupted manifest").unwrap();
     // Even a corrected snapshot must not silently fall back to its exact .part.
@@ -223,7 +283,8 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     fs::write(&manifest, damaged_size).unwrap();
     assert!(discover_resumable_partials(&config.download_dir, &[verified.clone()]).is_empty());
     fs::write(&manifest, &identity_bytes).unwrap();
-    #[cfg(unix)] {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::symlink;
         let saved_manifest = directory.join("manifest.saved");
         fs::rename(&manifest, &saved_manifest).unwrap();
@@ -238,7 +299,10 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
         fs::remove_file(&partial).unwrap();
         fs::rename(&saved_partial, &partial).unwrap();
     }
-    assert_eq!(discover_resumable_partials(&config.download_dir, &[verified]), vec![(id.clone(), 200, 40)]);
+    assert_eq!(
+        discover_resumable_partials(&config.download_dir, &[verified]),
+        vec![(id.clone(), 200, 40)]
+    );
     socket.write_all(&vec![37u8; 160]).unwrap();
     socket.flush().unwrap();
     socket.shutdown(Shutdown::Write).unwrap();
@@ -259,55 +323,92 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
     let transfer_dir = download_root.join(id);
     fs::create_dir_all(&transfer_dir).unwrap();
     let partial = soulseek_rs::part_path_for(
-        "engine_resume_peer", filename, total, &transfer_dir.to_string_lossy(),
-    ).unwrap();
+        "engine_resume_peer",
+        filename,
+        total,
+        &transfer_dir.to_string_lossy(),
+    )
+    .unwrap();
     fs::write(&partial, &prefix).unwrap();
 
     let mut config: Config = toml::from_str(
         "username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1",
-    ).unwrap();
+    )
+    .unwrap();
     config.download_dir = download_root.to_string_lossy().into_owned();
     config.state_dir = state_root.to_string_lossy().into_owned();
 
     let saved = State::default();
     saved.set_max_active(1);
     saved.put_download(DownloadRecord {
-        id: id.into(), user: "engine_resume_peer".into(), remote_path: filename.into(),
-        size: prefix_len as u64, expected_size: total, transfer_size: Some(total),
-        status: "running".into(), bytes_downloaded: 0, local_path: None, error: None,
-        query: None, retry_of: None, retry_family: None, created_at: 1,
+        id: id.into(),
+        user: "engine_resume_peer".into(),
+        remote_path: filename.into(),
+        size: prefix_len as u64,
+        expected_size: total,
+        transfer_size: Some(total),
+        status: "running".into(),
+        bytes_downloaded: 0,
+        local_path: None,
+        error: None,
+        query: None,
+        retry_of: None,
+        retry_family: None,
+        created_at: 1,
     });
-    saved.push_pending(id.into(), "engine_resume_peer".into(), filename.into(), prefix_len as u64);
+    saved.push_pending(
+        id.into(),
+        "engine_resume_peer".into(),
+        filename.into(),
+        prefix_len as u64,
+    );
     let store = Store::new(Path::new(&config.state_dir));
     store.save_state(&saved).unwrap();
 
     let snapshot = store.load_snapshot().unwrap();
     let mut startup = State::default();
     startup.set_max_active(1);
-    for record in snapshot.downloads { startup.put_download(record); }
+    for record in snapshot.downloads {
+        startup.put_download(record);
+    }
     let (candidates, queued, interrupted) =
         restore_startup_queue(&mut startup, snapshot.pending, &config.download_dir);
     assert_eq!(candidates, vec![(id.into(), total, prefix_len as u64)]);
     assert_eq!(queued, 1);
     assert_eq!(interrupted, 0);
-    assert_eq!(startup.download(id).unwrap().bytes_downloaded, prefix_len as u64);
+    assert_eq!(
+        startup.download(id).unwrap().bytes_downloaded,
+        prefix_len as u64
+    );
 
     let state = Arc::new(startup);
 
     let subject = Subject::new();
     let mut peer = ControlPeer::register(&subject);
     let control = WorkerControl::default();
-    let operation = Operation { control: &control, request: None };
+    let operation = Operation {
+        control: &control,
+        request: None,
+    };
     pump_queue(&subject.client, &state, &store, &config, &operation);
     let token = peer.offer(filename, total);
     let (mut socket, offset) = peer.open_file(token);
-    assert_eq!(offset, prefix_len as u64, "dispatch must resume at the retained prefix");
+    assert_eq!(
+        offset, prefix_len as u64,
+        "dispatch must resume at the retained prefix"
+    );
     socket.write_all(&tail).unwrap();
     socket.flush().unwrap();
     socket.shutdown(Shutdown::Write).unwrap();
     let record = wait_for_completed(&state, id);
     assert_eq!(record.status, "succeeded");
     assert_eq!(record.bytes_downloaded, total);
-    assert_eq!(fs::read(transfer_dir.join(filename)).unwrap(), [prefix, tail].concat());
-    assert!(!Path::new(&partial).exists(), "vendor must rename the completed part");
+    assert_eq!(
+        fs::read(transfer_dir.join(filename)).unwrap(),
+        [prefix, tail].concat()
+    );
+    assert!(
+        !Path::new(&partial).exists(),
+        "vendor must rename the completed part"
+    );
 }

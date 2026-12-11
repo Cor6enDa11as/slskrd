@@ -17,23 +17,40 @@ pub(super) fn fail_start(state: &State, store: &Store, id: &str, reason: &str) {
 }
 
 pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::time::Duration) {
-    let Some(record) = state.begin_finalization(id) else { return };
+    let Some(record) = state.begin_finalization(id) else {
+        return;
+    };
     struct FinalizationGuard<'a>(&'a State, &'a str);
     impl Drop for FinalizationGuard<'_> {
-        fn drop(&mut self) { self.0.end_finalization(self.1); }
+        fn drop(&mut self) {
+            self.0.end_finalization(self.1);
+        }
     }
     let _guard = FinalizationGuard(state, id);
-    let tail = record.remote_path.rsplit(['\\', '/']).next().unwrap_or_default();
+    let tail = record
+        .remote_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default();
     let deadline = std::time::Instant::now() + wait;
     let found = loop {
-        if !state.download(id).is_some_and(|r| matches!(r.status.as_str(), "queued" | "running")) {
+        if !state
+            .download(id)
+            .is_some_and(|r| matches!(r.status.as_str(), "queued" | "running"))
+        {
             return;
         }
         let exact = std::path::Path::new(dir).join(tail);
         // The library writes exactly the remote basename inside this transfer's
         // private directory. A suffix match can belong to an unrelated file.
-        let found = if !tail.is_empty() && exact.is_file() { Some(exact) } else { None };
-        if found.is_some() || std::time::Instant::now() >= deadline { break found; }
+        let found = if !tail.is_empty() && exact.is_file() {
+            Some(exact)
+        } else {
+            None
+        };
+        if found.is_some() || std::time::Instant::now() >= deadline {
+            break found;
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     let outcome = match found {
@@ -44,47 +61,71 @@ pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::ti
             }
             verify_download_sized(&file, record.expected_size)
                 .map_err(|reason| format!("повреждённый файл: {reason}"))
-                .and_then(|()| std::fs::metadata(&file)
-                    .map(|meta| (file, meta.len()))
-                    .map_err(|e| format!("нет файла: {e}")))
+                .and_then(|()| {
+                    std::fs::metadata(&file)
+                        .map(|meta| (file, meta.len()))
+                        .map_err(|e| format!("нет файла: {e}"))
+                })
         }
     };
     // Commit path, bytes and terminal status together. Cancellation before
     // the claim wins; once claimed, do not interrupt file validation.
     // Duplicate Completed cannot count twice.
-    let succeeded = state.update_download_with(id, |record| {
-        if !matches!(record.status.as_str(), "queued" | "running") { return false; }
-        match &outcome {
-            Ok((file, size)) => {
-                record.local_path = Some(file.to_string_lossy().into_owned());
-                record.size = *size;
-                record.bytes_downloaded = *size;
-                record.error = None;
-                record.status = "succeeded".to_owned();
-                true
+    let succeeded = state
+        .update_download_with(id, |record| {
+            if !matches!(record.status.as_str(), "queued" | "running") {
+                return false;
             }
-            Err(reason) => {
-                record.status = "failed".to_owned();
-                record.local_path = None;
-                record.error = Some(reason.clone());
-                warn!("[library] {id}: {reason}");
-                false
+            match &outcome {
+                Ok((file, size)) => {
+                    record.local_path = Some(file.to_string_lossy().into_owned());
+                    record.size = *size;
+                    record.bytes_downloaded = *size;
+                    record.error = None;
+                    record.status = "succeeded".to_owned();
+                    true
+                }
+                Err(reason) => {
+                    record.status = "failed".to_owned();
+                    record.local_path = None;
+                    record.error = Some(reason.clone());
+                    warn!("[library] {id}: {reason}");
+                    false
+                }
             }
-        }
-    }).unwrap_or(false);
-    if succeeded { state.bump_completed(); info!("[library] готово: {id}"); }
+        })
+        .unwrap_or(false);
+    if succeeded {
+        state.bump_completed();
+        info!("[library] готово: {id}");
+    }
 }
 
 fn extension(path: &str) -> String {
-    path.rsplit(['\\', '/']).next().unwrap_or(path)
-        .rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 pub(super) fn retry_query(record: &DownloadRecord) -> String {
-    record.query.as_deref().filter(|q| !q.trim().is_empty()).map(str::to_owned)
+    record
+        .query
+        .as_deref()
+        .filter(|q| !q.trim().is_empty())
+        .map(str::to_owned)
         .unwrap_or_else(|| {
-            let name = record.remote_path.rsplit(['\\', '/']).next().unwrap_or(&record.remote_path);
-            name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name).to_owned()
+            let name = record
+                .remote_path
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&record.remote_path);
+            name.rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(name)
+                .to_owned()
         })
 }
 
@@ -94,8 +135,11 @@ fn retry_track_key(path: &str) -> Vec<String> {
     // Conservative filename identity: never infer a track from a broad query.
     // Keep numbers, artists, versions and editions; a false negative is safer
     // than silently substituting another track or live/remastered version.
-    stem.to_lowercase().split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty()).map(str::to_owned).collect()
+    stem.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) -> Vec<SearchHit> {
@@ -103,12 +147,17 @@ pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) ->
     let ext = extension(&record.remote_path);
     let expected = record.expected_size;
     let identity = retry_track_key(&record.remote_path);
-    let mut candidates: Vec<_> = hits.into_iter().filter(|h| h.free_slot && h.user != record.user)
+    let mut candidates: Vec<_> = hits
+        .into_iter()
+        .filter(|h| h.free_slot && h.user != record.user)
         .filter(|h| !ext.is_empty() && extension(&h.path) == ext)
-        .filter(|h| !identity.is_empty() && retry_track_key(&h.path) == identity).collect();
+        .filter(|h| !identity.is_empty() && retry_track_key(&h.path) == identity)
+        .collect();
     candidates.sort_by(|a, b| {
         let exact = |h: &SearchHit| expected > 0 && h.size == expected;
-        exact(b).cmp(&exact(a)).then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+        exact(b)
+            .cmp(&exact(a))
+            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
     });
     candidates
 }
@@ -116,7 +165,10 @@ pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Fixture { state: State, dir: std::path::PathBuf }
+    struct Fixture {
+        state: State,
+        dir: std::path::PathBuf,
+    }
     impl Fixture {
         fn new() -> Self {
             let dir = std::path::PathBuf::from(std::env::var("TMPDIR").expect("TMPDIR required"))
@@ -127,90 +179,184 @@ mod tests {
             state.update_download("id", |r| r.status = "running".into());
             Self { state, dir }
         }
-        fn complete(&self) { finish_completed(&self.state, "id", self.dir.to_str().unwrap(), std::time::Duration::ZERO); }
-        fn record(&self) -> DownloadRecord { self.state.download("id").unwrap() }
+        fn complete(&self) {
+            finish_completed(
+                &self.state,
+                "id",
+                self.dir.to_str().unwrap(),
+                std::time::Duration::ZERO,
+            );
+        }
+        fn record(&self) -> DownloadRecord {
+            self.state.download("id").unwrap()
+        }
     }
-    impl Drop for Fixture { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
     fn hit(user: &str, path: &str, size: u64, speed: u64) -> SearchHit {
-        SearchHit { user: user.into(), path: path.into(), size, free_slot: true, speed: Some(speed) }
+        SearchHit {
+            user: user.into(),
+            path: path.into(),
+            size,
+            free_slot: true,
+            speed: Some(speed),
+        }
     }
-    #[test] fn each_transfer_has_an_isolated_output_directory() {
+    #[test]
+    fn each_transfer_has_an_isolated_output_directory() {
         let first = transfer_directory("/downloads", "id-a");
         let second = transfer_directory("/downloads", "id-b");
         assert_ne!(first, second);
         assert_eq!(first, std::path::PathBuf::from("/downloads/id-a"));
     }
-    #[test] fn unrelated_suffix_file_is_not_accepted() {
+    #[test]
+    fn unrelated_suffix_file_is_not_accepted() {
         let f = Fixture::new();
         std::fs::write(f.dir.join("someone-else-song.flac"), b"fLaC1234").unwrap();
         f.complete();
         assert_eq!(f.record().status, "failed");
         assert!(f.record().local_path.is_none());
     }
-    #[test] fn same_basename_in_other_transfer_is_not_accepted() {
+    #[test]
+    fn same_basename_in_other_transfer_is_not_accepted() {
         let f = Fixture::new();
         let mine = transfer_directory(f.dir.to_str().unwrap(), "id");
         let other = transfer_directory(f.dir.to_str().unwrap(), "other");
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("song.flac"), b"fLaC1234").unwrap();
-        finish_completed(&f.state, "id", mine.to_str().unwrap(), std::time::Duration::ZERO);
+        finish_completed(
+            &f.state,
+            "id",
+            mine.to_str().unwrap(),
+            std::time::Duration::ZERO,
+        );
         assert_eq!(f.record().status, "failed");
         assert!(f.record().local_path.is_none());
     }
-    #[test] fn missing_file_fails_instead_of_claiming_success() {
-        let f = Fixture::new(); f.complete();
-        assert_eq!(f.record().status, "failed"); assert!(f.record().local_path.is_none());
-        assert!(f.record().error.unwrap().contains("файла в стоке нет")); assert_eq!(f.state.completed_total(), 0);
+    #[test]
+    fn missing_file_fails_instead_of_claiming_success() {
+        let f = Fixture::new();
+        f.complete();
+        assert_eq!(f.record().status, "failed");
+        assert!(f.record().local_path.is_none());
+        assert!(f.record().error.unwrap().contains("файла в стоке нет"));
+        assert_eq!(f.state.completed_total(), 0);
     }
-    #[test] fn verified_file_commits_path_and_counts_only_once() {
-        let f = Fixture::new(); std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap();
-        f.complete(); f.complete(); assert_eq!(f.record().status, "succeeded");
-        assert!(f.record().local_path.is_some()); assert_eq!(f.record().bytes_downloaded, 8);
+    #[test]
+    fn verified_file_commits_path_and_counts_only_once() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap();
+        f.complete();
+        f.complete();
+        assert_eq!(f.record().status, "succeeded");
+        assert!(f.record().local_path.is_some());
+        assert_eq!(f.record().bytes_downloaded, 8);
         assert_eq!(f.state.completed_total(), 1);
     }
-    #[test] fn truncated_file_is_not_success() {
-        let f = Fixture::new(); std::fs::write(f.dir.join("song.flac"), b"fLaC").unwrap();
-        f.complete(); assert_eq!(f.record().status, "failed"); assert_eq!(f.state.completed_total(), 0);
+    #[test]
+    fn truncated_file_is_not_success() {
+        let f = Fixture::new();
+        std::fs::write(f.dir.join("song.flac"), b"fLaC").unwrap();
+        f.complete();
+        assert_eq!(f.record().status, "failed");
+        assert_eq!(f.state.completed_total(), 0);
     }
-    #[test] fn terminal_record_is_untouched() {
-        let f = Fixture::new(); f.state.cancel_result("id", "cancel".into());
-        std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap(); f.complete();
-        assert_eq!(f.record().status, "cancelled"); assert_eq!(f.state.completed_total(), 0);
+    #[test]
+    fn terminal_record_is_untouched() {
+        let f = Fixture::new();
+        f.state.cancel_result("id", "cancel".into());
+        std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap();
+        f.complete();
+        assert_eq!(f.record().status, "cancelled");
+        assert_eq!(f.state.completed_total(), 0);
     }
-    #[test] fn waiting_does_not_publish_success_and_protects_rename() {
+    #[test]
+    fn waiting_does_not_publish_success_and_protects_rename() {
         let f = Fixture::new();
         std::thread::scope(|scope| {
-            scope.spawn(|| finish_completed(&f.state, "id", f.dir.to_str().unwrap(), std::time::Duration::from_secs(2)));
+            scope.spawn(|| {
+                finish_completed(
+                    &f.state,
+                    "id",
+                    f.dir.to_str().unwrap(),
+                    std::time::Duration::from_secs(2),
+                )
+            });
             std::thread::sleep(std::time::Duration::from_millis(30));
-            assert_eq!(f.record().status, "running"); assert!(f.record().local_path.is_none());
-            assert_eq!(f.state.cancel_result("id", "cancel".into()), CancelOutcome::AlreadyFinished);
-            assert!(!f.state.finish_if_running("id", "failed", Some("stalled".into())));
+            assert_eq!(f.record().status, "running");
+            assert!(f.record().local_path.is_none());
+            assert_eq!(
+                f.state.cancel_result("id", "cancel".into()),
+                CancelOutcome::AlreadyFinished
+            );
+            assert!(!f
+                .state
+                .finish_if_running("id", "failed", Some("stalled".into())));
             std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap();
         });
         assert_eq!(f.record().status, "succeeded");
     }
-    #[test] fn rename_after_completed_is_awaited() {
+    #[test]
+    fn rename_after_completed_is_awaited() {
         let f = Fixture::new();
         std::thread::scope(|scope| {
-            scope.spawn(|| { std::thread::sleep(std::time::Duration::from_millis(30)); std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap(); });
-            finish_completed(&f.state, "id", f.dir.to_str().unwrap(), std::time::Duration::from_secs(2));
-        }); assert_eq!(f.record().status, "succeeded");
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                std::fs::write(f.dir.join("song.flac"), b"fLaC1234").unwrap();
+            });
+            finish_completed(
+                &f.state,
+                "id",
+                f.dir.to_str().unwrap(),
+                std::time::Duration::from_secs(2),
+            );
+        });
+        assert_eq!(f.record().status, "succeeded");
     }
-    #[test] fn retry_uses_original_query_or_portable_basename() {
-        let f = Fixture::new(); let mut r = f.record(); assert_eq!(retry_query(&r), "song");
-        r.query = Some("artist song".into()); assert_eq!(retry_query(&r), "artist song");
+    #[test]
+    fn retry_uses_original_query_or_portable_basename() {
+        let f = Fixture::new();
+        let mut r = f.record();
+        assert_eq!(retry_query(&r), "song");
+        r.query = Some("artist song".into());
+        assert_eq!(retry_query(&r), "artist song");
     }
-    #[test] fn retry_preserves_format_and_prefers_exact_size_then_speed() {
-        let f = Fixture::new(); let r = f.record();
-        let candidates = retry_candidates(&r, vec![hit("old", "song.flac", 8, 999), hit("mp3", "song.mp3", 8, 999), hit("fast", "song.flac", 9, 999), hit("slow", "song.FLAC", 8, 1), hit("best", "song.flac", 8, 10)]);
-        assert_eq!(candidates.iter().map(|h| h.user.as_str()).collect::<Vec<_>>(), vec!["best", "slow", "fast"]);
+    #[test]
+    fn retry_preserves_format_and_prefers_exact_size_then_speed() {
+        let f = Fixture::new();
+        let r = f.record();
+        let candidates = retry_candidates(
+            &r,
+            vec![
+                hit("old", "song.flac", 8, 999),
+                hit("mp3", "song.mp3", 8, 999),
+                hit("fast", "song.flac", 9, 999),
+                hit("slow", "song.FLAC", 8, 1),
+                hit("best", "song.flac", 8, 10),
+            ],
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|h| h.user.as_str())
+                .collect::<Vec<_>>(),
+            vec!["best", "slow", "fast"]
+        );
     }
-    #[test] fn failed_start_is_persisted_with_query_and_releases_slot() {
-        let f = Fixture::new(); let store = Store::new(&f.dir); f.state.set_query("id", "artist song");
+    #[test]
+    fn failed_start_is_persisted_with_query_and_releases_slot() {
+        let f = Fixture::new();
+        let store = Store::new(&f.dir);
+        f.state.set_query("id", "artist song");
         fail_start(&f.state, &store, "id", "spawn download watcher: EAGAIN");
         assert_eq!(f.state.active_count(), 0);
-        let r = store.load().unwrap().pop().unwrap(); assert_eq!(r.status, "failed");
-        assert_eq!(r.query.as_deref(), Some("artist song")); assert!(r.error.unwrap().contains("EAGAIN"));
+        let r = store.load().unwrap().pop().unwrap();
+        assert_eq!(r.status, "failed");
+        assert_eq!(r.query.as_deref(), Some("artist song"));
+        assert!(r.error.unwrap().contains("EAGAIN"));
     }
 }
