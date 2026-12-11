@@ -1642,6 +1642,7 @@ impl Engine {
             "max_active_downloads": self.state.max_active(),
             "last_error": self.state.last_error(),
             "session_drops": self.state.session_drops(),
+            "persistence_error": self.persistence_error(),
         })
     }
 
