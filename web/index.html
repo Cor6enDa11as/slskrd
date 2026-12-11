@@ -114,7 +114,7 @@
   .pill.running, .pill.queued { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
   .pill.succeeded { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
   .pill.failed { color: var(--bad); background: color-mix(in srgb, var(--bad) 13%, transparent); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
-  .pill.cancelled, .pill.finalizing, .pill.pending { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); border-color: color-mix(in srgb, var(--warn) 32%, transparent); }
+  .pill.cancelled { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); border-color: color-mix(in srgb, var(--warn) 32%, transparent); }
 
   .bar { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; min-width: 110px; }
   .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), #7fb6ff);
@@ -226,7 +226,7 @@ const fmtUptime = (s) => {
 };
 const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " назад";
 const basename = (p) => String(p || "").split(/[\\/]/).pop() || p || "—";
-const STATUS_RU = { running: "активна", queued: "в очереди", succeeded: "успешно", failed: "провал", cancelled: "отменена", finalizing: "завершение" };
+const STATUS_RU = { running: "активна", queued: "в очереди", succeeded: "успешно", failed: "провал", cancelled: "отменена" };
 
 // Единая точка запроса: токен из localStorage, проверка HTTP-статуса,
 // человекочитаемая ошибка из JSON-тела, отдельное сообщение для 401.
@@ -237,6 +237,11 @@ async function api(path, opts = {}) {
   if (opts.body) headers["Content-Type"] = "application/json";
   const r = await fetch(path, Object.assign({}, opts, { headers }));
   if (!r.ok) {
+    // Деградация: /api/status на ошибку персистенции отвечает 503, но телом
+    // остаётся валидный статус. Такой ответ — данные, а не потеря связи.
+    if (r.status === 503 && opts.degradedOk) {
+      try { return await r.json(); } catch (_) {}
+    }
     const err = new Error("HTTP " + r.status);
     err.status = r.status;
     try { err.detail = (await r.json()).error || null; } catch (_) {}
@@ -256,9 +261,10 @@ document.getElementById("theme-btn").addEventListener("click", () => {
 });
 
 // ---------- вкладки ----------
-let activeTab = "downloads";
+let activeTab = null;
 function showTab(name) {
   if (!["downloads", "search", "status"].includes(name)) name = "downloads";
+  if (activeTab === name) return; // повторный вызов (эхо от установки hash) — без новых запросов
   activeTab = name;
   document.querySelectorAll(".tab-page").forEach((s) => s.hidden = s.id !== "tab-" + name);
   document.querySelectorAll("nav.tabs button").forEach((b) =>
@@ -274,6 +280,11 @@ function showTab(name) {
   }
 }
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
+// Навигация мышью: у кнопок нет встроенных действий, hashchange от клика не срабатывает.
+document.querySelector("nav.tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-tab]");
+  if (b) showTab(b.dataset.tab);
+});
 
 // ---------- тосты ----------
 function toast(msg, kind) {
@@ -300,30 +311,64 @@ function renderDownloads(items) {
     (fl === "all" || d.status === fl) &&
     (!text || (String(d.remote_path) + " " + String(d.user)).toLowerCase().includes(text)));
   if (dlActiveFirst.checked) {
-    const rank = (d) => (d.status === "running" ? 0 : d.status === "queued" ? 1 : d.status === "finalizing" ? 2 : 3);
+    const rank = (d) => (d.status === "running" ? 0 : d.status === "queued" ? 1 : 3);
     rows = rows.slice().sort((a, b) => rank(a) - rank(b));
   }
   document.getElementById("dl-empty").hidden = rows.length > 0;
-  dlRows.innerHTML = rows.map((d) => {
-    const total = d.size || 0, done = d.bytes_downloaded || 0;
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    const active = d.status === "running" || d.status === "queued" || d.status === "finalizing";
-    const barClass = d.status === "succeeded" ? "bar done" : d.status === "failed" ? "bar err" : "bar";
-    const err = d.error ? `<div class="errline">${esc(d.error)}</div>` : "";
-    const actions = active
-      ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
-      : d.status === "failed"
-        ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}">повторить</button>`
-        : "";
-    return `<tr>
-      <td class="mono">${esc(d.user)}</td>
-      <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
-      <td><span class="pill ${esc(d.status)}">${esc(STATUS_RU[d.status] || d.status)}</span></td>
-      <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
-          <div class="pct">${pct}% · ${fmtBytes(done)} / ${fmtBytes(total)}</div></td>
-      <td>${actions}</td>
-    </tr>`;
-  }).join("");
+  // Ключевание по id: неизменённые строки не пересобираются (выделение и
+  // клики живут), прогресс обновляется точечно — без замены кнопок.
+  const present = new Set(rows.map((d) => String(d.id)));
+  for (const tr of Array.from(dlRows.querySelectorAll("tr[data-id]"))) {
+    if (!present.has(tr.dataset.id)) tr.remove();
+  }
+  let prev = null;
+  for (const d of rows) {
+    const id = String(d.id);
+    const contentSig = [d.status, d.error || "", d.user || "", d.remote_path || "", d.created_at || 0].join("\u0001");
+    const progSig = [d.bytes_downloaded || 0, d.size || 0].join("\u0001");
+    let tr = dlRows.querySelector('tr[data-id="' + CSS.escape(id) + '"]');
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.dataset.id = id;
+      tr.innerHTML = rowCells(d);
+    } else if (tr.dataset.sig !== contentSig) {
+      tr.innerHTML = rowCells(d);
+    } else if (tr.dataset.prog !== progSig) {
+      const total = d.size || 0, done = d.bytes_downloaded || 0;
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const fill = tr.querySelector(".bar > i");
+      if (fill) fill.style.width = pct + "%";
+      const line = tr.querySelector(".pct-line");
+      if (line) line.textContent = pct + "% · " + fmtBytes(done) + " / " + fmtBytes(total);
+    }
+    tr.dataset.sig = contentSig;
+    tr.dataset.prog = progSig;
+    if (prev === null) {
+      if (dlRows.firstElementChild !== tr) dlRows.insertBefore(tr, dlRows.firstChild);
+    } else if (prev.nextElementSibling !== tr) {
+      prev.after(tr);
+    }
+    prev = tr;
+  }
+}
+
+function rowCells(d) {
+  const total = d.size || 0, done = d.bytes_downloaded || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const active = d.status === "running" || d.status === "queued";
+  const barClass = d.status === "succeeded" ? "bar done" : d.status === "failed" ? "bar err" : "bar";
+  const err = d.error ? `<div class="errline">${esc(d.error)}</div>` : "";
+  const actions = active
+    ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
+    : d.status === "failed"
+      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}">повторить</button>`
+      : "";
+  return `<td class="mono">${esc(d.user)}</td>
+    <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
+    <td><span class="pill ${esc(d.status)}">${esc(STATUS_RU[d.status] || d.status)}</span>${err}</td>
+    <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
+        <div class="pct pct-line">${pct}% · ${fmtBytes(done)} / ${fmtBytes(total)}</div></td>
+    <td>${actions}</td>`;
 }
 
 // Действия — делегирование: слушатель один, переживает перерисовки.
@@ -333,8 +378,12 @@ dlRows.addEventListener("click", async (e) => {
   const id = btn.dataset.id;
   if (btn.dataset.act === "cancel") {
     if (!confirm("Отменить загрузку «" + basename(btn.dataset.path) + "»?")) return;
-    try { await api("/api/downloads/" + encodeURIComponent(id), { method: "DELETE" });
-      toast("загрузка отменена", "ok"); }
+    try {
+      const r = await api("/api/downloads/" + encodeURIComponent(id), { method: "DELETE" });
+      if (r && r.outcome === "already_finished")
+        toast("загрузка уже завершилась («" + (STATUS_RU[r.state] || r.state) + "») — отменять нечего");
+      else toast("загрузка отменена", "ok");
+    }
     catch (err) { toast("не удалось отменить: " + failText(err), "bad"); }
   } else if (btn.dataset.act === "retry") {
     try { await api("/api/downloads/" + encodeURIComponent(id) + "/retry", { method: "POST" });
@@ -416,7 +465,7 @@ searchBest.addEventListener("click", async () => {
 function renderStatus(status, stats) {
   if (!stats) return;
   const cards = [
-    ["версия", esc(status.version || "—")],
+    ["версия", status.version || "—"],
     ["аптайм", fmtUptime(stats.uptime_seconds)],
     ["активных", String(stats.active_downloads ?? "—")],
     ["в очереди", String(stats.pending ?? "—")],
@@ -443,22 +492,43 @@ async function tick() {
   try {
     const seq = ++latest;
     const jobs = [
-      api("/api/status"),
+      // 503 от /api/status — валидный статус в деградации (см. degradedOk),
+      // поэтому даже при ошибке персистенции снимок собирается дальше.
+      api("/api/status", { degradedOk: true }),
       // Сервер clamp'ит limit до 10000: запрос без limit отдаёт только
       // последние 100 записей с truncated: true, который легко пропустить.
       api("/api/downloads?limit=10000"),
+      activeTab === "status" ? api("/api/stats") : Promise.resolve(null),
     ];
-    if (activeTab === "status") jobs.push(api("/api/stats"));
-    const [status, list, stats] = await Promise.all(jobs);
+    const results = await Promise.allSettled(jobs);
     if (seq !== latest) return; // ответ раннего тика пришёл после позднего
 
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed) {
+      const e = failed.reason;
+      const meta = document.getElementById("meta");
+      meta.classList.add("bad");
+      if (e && e.status === 401) {
+        meta.textContent =
+          "доступ запрещён: требуется токен API (slskrd-token в localStorage)";
+      } else {
+        meta.textContent = "нет связи с демоном: " + failText(e) +
+          (lastData ? " · данные устарели" : "");
+      }
+      return;
+    }
+
+    const [status, list, stats] = results.map((r) => r.value);
     lastStatus = status;
     document.getElementById("version").textContent = status.version || "—";
-    document.getElementById("meta").classList.remove("bad");
     const meta = document.getElementById("meta");
+    meta.classList.remove("bad");
     meta.innerHTML =
       `активных: <b>${status.active_downloads ?? 0}</b>` +
       (status.last_error ? ` · <span style="color:var(--bad)">${esc(status.last_error)}</span>` : "") +
+      (status.degraded
+        ? ` · <span style="color:var(--bad)">СОСТОЯНИЕ НЕ СОХРАНЯЕТСЯ${status.persistence_error ? ": " + esc(status.persistence_error) : ""}</span>`
+        : "") +
       ` · обновлено: ${new Date().toTimeString().slice(0, 8)}` +
       (list.truncated ? ` · показаны ${list.returned} из ${list.total}` : "");
 
@@ -475,15 +545,11 @@ async function tick() {
       }
     }
   } catch (e) {
-    if (e && e.status === 401) {
-      document.getElementById("meta").textContent =
-        "доступ запрещён: требуется токен API (slskrd-token в localStorage)";
-    } else {
-      const meta = document.getElementById("meta");
-      meta.classList.add("bad");
-      meta.textContent = "нет связи с демоном: " + e +
-        (lastData ? " · данные устарели" : "");
-    }
+    // Сюда дожимаются только исключения вне запросов (защита рендера).
+    const meta = document.getElementById("meta");
+    meta.classList.add("bad");
+    meta.textContent = "нет связи с демоном: " + failText(e) +
+      (lastData ? " · данные устарели" : "");
   } finally {
     // Цепочка вместо setInterval: следующий тик только после завершения
     // предыдущего, параллельные опросы невозможны.
