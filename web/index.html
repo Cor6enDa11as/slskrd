@@ -1,0 +1,498 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>slskrd</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115; --panel: #161a21; --panel-2: #1b2029; --line: #232936;
+    --text: #e8eaf0; --muted: #9aa3b2; --faint: #6b7382;
+    --accent: #4f9cf9; --accent-2: #2f7fe0; --ok: #34d399; --bad: #f87171;
+    --warn: #fbbf24; --ring: rgba(79,156,249,.45);
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fa; --panel: #ffffff; --panel-2: #eef1f6; --line: #dde2ea;
+    --text: #1c2129; --muted: #5b6572; --faint: #8b95a3;
+    --accent: #2f7fe0; --accent-2: #1f66bd; --ok: #0e9f6e; --bad: #dc2626;
+    --warn: #b45309; --ring: rgba(47,127,224,.35);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  code, .mono { font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
+
+  header {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 12px 20px; background: color-mix(in srgb, var(--panel) 82%, transparent);
+    backdrop-filter: blur(10px); border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+  h1 .dot { color: var(--accent); }
+  .version { font-size: 11.5px; color: var(--muted); border: 1px solid var(--line);
+    border-radius: 999px; padding: 2px 9px; background: var(--panel-2); }
+  nav.tabs { display: flex; gap: 4px; background: var(--panel-2); border: 1px solid var(--line);
+    padding: 3px; border-radius: 10px; margin-left: auto; }
+  nav.tabs button {
+    border: 0; background: transparent; color: var(--muted); font: inherit;
+    padding: 6px 14px; border-radius: 8px; cursor: pointer; transition: .15s ease;
+  }
+  nav.tabs button:hover { color: var(--text); }
+  nav.tabs button.active { background: var(--accent); color: #fff; font-weight: 600; }
+  .theme-btn { border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
+    border-radius: 10px; padding: 7px 10px; cursor: pointer; transition: .15s ease; }
+  .theme-btn:hover { color: var(--text); }
+
+  main { max-width: 1080px; margin: 0 auto; padding: 20px; }
+  section[hidden] { display: none; }
+
+  .meta { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; min-height: 18px; }
+  .meta.bad { color: var(--bad); font-weight: 600; }
+  .meta b { color: var(--text); font-weight: 600; }
+
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
+  .toolbar input[type="text"] {
+    flex: 1 1 220px; min-width: 160px;
+  }
+  input[type="text"], input[type="search"] {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 8px 12px; font: inherit; transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  input[type="text"]:focus, input[type="search"]:focus, button:focus-visible, select:focus-visible {
+    outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring);
+  }
+  select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 8px 10px; font: inherit;
+  }
+  label.check { display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
+    font-size: 13px; cursor: pointer; user-select: none; }
+  label.check input { accent-color: var(--accent); width: 15px; height: 15px; }
+
+  button {
+    font: inherit; cursor: pointer; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+    padding: 8px 14px; transition: .15s ease;
+  }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent-2); color: #fff; font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent-2); }
+  button.ghost { padding: 4px 10px; font-size: 12.5px; color: var(--muted); background: transparent; }
+  button.ghost:hover { color: var(--text); border-color: var(--line); }
+  button.danger:hover { color: var(--bad); border-color: var(--bad); }
+  button.ok:hover { color: var(--ok); border-color: var(--ok); }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 16px 18px; margin-bottom: 16px;
+  }
+  .panel h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .06em; }
+
+  .card-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .card .k { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; }
+  .card .v { font-size: 17px; font-weight: 650; margin-top: 3px; word-break: break-word; }
+  .card .v.bad { color: var(--bad); font-size: 13px; font-weight: 500; }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }
+  tr:hover td { background: color-mix(in srgb, var(--panel-2) 55%, transparent); }
+  .path { overflow-wrap: anywhere; word-break: normal; }
+  .num { white-space: nowrap; text-align: right; }
+
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px;
+    font-weight: 600; letter-spacing: .02em; border: 1px solid transparent; }
+  .pill.running, .pill.queued { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
+  .pill.succeeded { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
+  .pill.failed { color: var(--bad); background: color-mix(in srgb, var(--bad) 13%, transparent); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+  .pill.cancelled, .pill.finalizing, .pill.pending { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); border-color: color-mix(in srgb, var(--warn) 32%, transparent); }
+
+  .bar { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; min-width: 110px; }
+  .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), #7fb6ff);
+    border-radius: 3px; transition: width .4s ease; }
+  .bar.done > i { background: var(--ok); }
+  .bar.err > i { background: var(--bad); }
+  .pct { color: var(--muted); font-size: 11.5px; margin-top: 3px; white-space: nowrap; }
+
+  .empty { color: var(--faint); padding: 28px 0; text-align: center; }
+  .errline { color: var(--bad); font-size: 12px; margin-top: 2px; }
+
+  #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column;
+    gap: 8px; z-index: 50; }
+  .toast {
+    background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    color: var(--text); border-radius: 10px; padding: 10px 14px; font-size: 13px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.35); max-width: 380px;
+    animation: toast-in .18s ease; }
+  .toast.bad { border-left-color: var(--bad); }
+  .toast.ok { border-left-color: var(--ok); }
+  @keyframes toast-in { from { transform: translateY(6px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+  @media (max-width: 640px) {
+    header { padding: 10px 12px; gap: 10px; }
+    main { padding: 12px; }
+    nav.tabs { margin-left: 0; order: 3; width: 100%; }
+    nav.tabs button { flex: 1; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>slskrd<span class="dot">·</span></h1>
+  <span class="version" id="version">—</span>
+  <nav class="tabs" aria-label="разделы">
+    <button data-tab="downloads" class="active">Загрузки</button>
+    <button data-tab="search">Поиск</button>
+    <button data-tab="status">Статус</button>
+  </nav>
+  <button class="theme-btn" id="theme-btn" title="тема">◐</button>
+</header>
+
+<main>
+  <div class="meta" id="meta">загрузка…</div>
+
+  <!-- ЗАГРУЗКИ -->
+  <section id="tab-downloads" class="tab-page">
+    <div class="toolbar">
+      <select id="dl-filter">
+        <option value="all">все статусы</option>
+        <option value="running">активные</option>
+        <option value="queued">очередь</option>
+        <option value="succeeded">успешные</option>
+        <option value="failed">проваленные</option>
+        <option value="cancelled">отменённые</option>
+      </select>
+      <input type="text" id="dl-text" placeholder="фильтр: путь или пир">
+      <label class="check"><input type="checkbox" id="dl-active-first" checked> активные сверху</label>
+    </div>
+    <div class="panel" style="padding:0 16px;">
+      <table>
+        <thead><tr><th>пир</th><th>файл</th><th>статус</th><th>прогресс</th><th></th></tr></thead>
+        <tbody id="dl-rows"></tbody>
+      </table>
+      <div class="empty" id="dl-empty" hidden>загрузок пока нет</div>
+    </div>
+  </section>
+
+  <!-- ПОИСК -->
+  <section id="tab-search" class="tab-page" hidden>
+    <form id="search-form" class="toolbar">
+      <input type="text" id="search-query" placeholder="что ищем — артист, трек, альбом" autofocus>
+      <label class="check"><input type="checkbox" id="search-lossless" checked> lossless</label>
+      <label class="check"><input type="checkbox" id="search-dedupe" checked> отсев дублей</label>
+      <button type="submit" class="primary" id="search-go">искать</button>
+    </form>
+    <div class="meta" id="search-note">введите запрос — поиск занимает до 15 секунд</div>
+    <button id="search-best" class="primary" disabled>скачать лучший вариант (автоподбор)</button>
+    <div class="panel" style="padding:0 16px; margin-top:14px;">
+      <table>
+        <thead><tr><th>файл</th><th>пир</th><th class="num">размер</th><th class="num">скорость</th><th>слот</th><th></th></tr></thead>
+        <tbody id="search-rows"></tbody>
+      </table>
+      <div class="empty" id="search-empty" hidden>результатов нет</div>
+    </div>
+  </section>
+
+  <!-- СТАТУС -->
+  <section id="tab-status" class="tab-page" hidden>
+    <div class="card-grid" id="status-cards"></div>
+  </section>
+</main>
+
+<div id="toasts"></div>
+
+<script>
+"use strict";
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtBytes = (n) => !Number.isFinite(n) || n <= 0 ? "—" :
+  n >= 1073741824 ? (n / 1073741824).toFixed(2) + " ГБ" :
+  n >= 1048576 ? (n / 1048576).toFixed(1) + " МБ" :
+  n >= 1024 ? (n / 1024).toFixed(0) + " КБ" : n + " Б";
+const fmtSpeed = (n) => n ? fmtBytes(n) + "/с" : "—";
+const fmtUptime = (s) => {
+  if (!Number.isFinite(s) || s <= 0) return "—";
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  return (d ? d + " д " : "") + (h ? h + " ч " : "") + m + " мин";
+};
+const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " назад";
+const basename = (p) => String(p || "").split(/[\\/]/).pop() || p || "—";
+const STATUS_RU = { running: "активна", queued: "в очереди", succeeded: "успешно", failed: "провал", cancelled: "отменена", finalizing: "завершение" };
+
+// Единая точка запроса: токен из localStorage, проверка HTTP-статуса,
+// человекочитаемая ошибка из JSON-тела, отдельное сообщение для 401.
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  const token = localStorage.getItem("slskrd-token");
+  if (token) headers["Authorization"] = "Bearer " + token;
+  if (opts.body) headers["Content-Type"] = "application/json";
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  if (!r.ok) {
+    const err = new Error("HTTP " + r.status);
+    err.status = r.status;
+    try { err.detail = (await r.json()).error || null; } catch (_) {}
+    throw err;
+  }
+  return r.json();
+}
+const failText = (e) => e && e.status === 401 ? "нужен токен API (slskrd-token в localStorage)" :
+  (e && e.detail) || (e && e.message) || "неизвестная ошибка";
+
+// ---------- темы ----------
+document.documentElement.dataset.theme = localStorage.getItem("slskrd-theme") || "dark";
+document.getElementById("theme-btn").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem("slskrd-theme", next);
+});
+
+// ---------- вкладки ----------
+let activeTab = "downloads";
+function showTab(name) {
+  if (!["downloads", "search", "status"].includes(name)) name = "downloads";
+  activeTab = name;
+  document.querySelectorAll(".tab-page").forEach((s) => s.hidden = s.id !== "tab-" + name);
+  document.querySelectorAll("nav.tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === name));
+  if (location.hash !== "#" + name) location.hash = name;
+  lastData = ""; // свежая перерисовка после смены вкладки
+  if (name === "search") document.getElementById("search-query").focus();
+  if (name === "status" && lastStatus) {
+    // Мгновенный добор статистики: не ждать следующего тика.
+    api("/api/stats").then((s) => {
+      if (activeTab === "status") renderStatus(lastStatus, s);
+    }).catch(() => {});
+  }
+}
+window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
+
+// ---------- тосты ----------
+function toast(msg, kind) {
+  const box = document.createElement("div");
+  box.className = "toast" + (kind ? " " + kind : "");
+  box.textContent = msg;
+  document.getElementById("toasts").appendChild(box);
+  setTimeout(() => box.remove(), 4200);
+}
+
+// ---------- загрузки ----------
+const dlFilter = document.getElementById("dl-filter");
+const dlText = document.getElementById("dl-text");
+const dlActiveFirst = document.getElementById("dl-active-first");
+const dlRows = document.getElementById("dl-rows");
+
+dlFilter.addEventListener("change", () => { lastData = ""; });
+dlText.addEventListener("input", () => { lastData = ""; });
+dlActiveFirst.addEventListener("change", () => { lastData = ""; });
+
+function renderDownloads(items) {
+  const fl = dlFilter.value, text = dlText.value.trim().toLowerCase();
+  let rows = items.filter((d) =>
+    (fl === "all" || d.status === fl) &&
+    (!text || (String(d.remote_path) + " " + String(d.user)).toLowerCase().includes(text)));
+  if (dlActiveFirst.checked) {
+    const rank = (d) => (d.status === "running" ? 0 : d.status === "queued" ? 1 : d.status === "finalizing" ? 2 : 3);
+    rows = rows.slice().sort((a, b) => rank(a) - rank(b));
+  }
+  document.getElementById("dl-empty").hidden = rows.length > 0;
+  dlRows.innerHTML = rows.map((d) => {
+    const total = d.size || 0, done = d.bytes_downloaded || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    const active = d.status === "running" || d.status === "queued" || d.status === "finalizing";
+    const barClass = d.status === "succeeded" ? "bar done" : d.status === "failed" ? "bar err" : "bar";
+    const err = d.error ? `<div class="errline">${esc(d.error)}</div>` : "";
+    const actions = active
+      ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
+      : d.status === "failed"
+        ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}">повторить</button>`
+        : "";
+    return `<tr>
+      <td class="mono">${esc(d.user)}</td>
+      <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
+      <td><span class="pill ${esc(d.status)}">${esc(STATUS_RU[d.status] || d.status)}</span></td>
+      <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
+          <div class="pct">${pct}% · ${fmtBytes(done)} / ${fmtBytes(total)}</div></td>
+      <td>${actions}</td>
+    </tr>`;
+  }).join("");
+}
+
+// Действия — делегирование: слушатель один, переживает перерисовки.
+dlRows.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (btn.dataset.act === "cancel") {
+    if (!confirm("Отменить загрузку «" + basename(btn.dataset.path) + "»?")) return;
+    try { await api("/api/downloads/" + encodeURIComponent(id), { method: "DELETE" });
+      toast("загрузка отменена", "ok"); }
+    catch (err) { toast("не удалось отменить: " + failText(err), "bad"); }
+  } else if (btn.dataset.act === "retry") {
+    try { await api("/api/downloads/" + encodeURIComponent(id) + "/retry", { method: "POST" });
+      toast("повтор запущен", "ok"); }
+    catch (err) { toast("не удалось повторить: " + failText(err), "bad"); }
+  }
+  lastData = "";
+});
+
+// ---------- поиск ----------
+const searchForm = document.getElementById("search-form");
+const searchQuery = document.getElementById("search-query");
+const searchLoss = document.getElementById("search-lossless");
+const searchDedupe = document.getElementById("search-dedupe");
+const searchGo = document.getElementById("search-go");
+const searchNote = document.getElementById("search-note");
+const searchBest = document.getElementById("search-best");
+const searchRows = document.getElementById("search-rows");
+let lastQuery = "";
+
+searchForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const query = searchQuery.value.trim();
+  if (!query) return;
+  searchGo.disabled = true;
+  searchNote.textContent = "поиск…";
+  try {
+    const r = await api("/api/searches", { method: "POST", body: JSON.stringify({
+      query, limit: 50, dedupe: searchDedupe.checked,
+      lossless_only: searchLoss.checked, free_slot_only: false,
+    })});
+    lastQuery = query;
+    searchNote.textContent =
+      `найдено ${r.returned ?? 0} из ${r.total_found ?? 0}` +
+      (r.truncated ? " · показаны лучшие" : "");
+    searchBest.disabled = !(r.returned > 0);
+    searchRows.innerHTML = (r.results || []).map((h) => `<tr>
+      <td class="path mono">${esc(h.path)}</td>
+      <td class="mono">${esc(h.user)}</td>
+      <td class="num mono">${fmtBytes(h.size)}</td>
+      <td class="num mono">${fmtSpeed(h.speed)}</td>
+      <td>${h.free_slot ? '<span class="pill succeeded">свободен</span>' : '<span class="pill cancelled">занят</span>'}</td>
+      <td><button class="ghost ok" data-act="dl" data-user="${esc(h.user)}" data-path="${esc(h.path)}" data-size="${h.size ?? 0}">скачать</button></td>
+    </tr>`).join("") || "";
+    document.getElementById("search-empty").hidden = (r.returned ?? 0) > 0;
+  } catch (err) {
+    searchNote.textContent = "поиск не удался: " + failText(err);
+  } finally {
+    searchGo.disabled = false;
+  }
+});
+
+searchRows.addEventListener("click", async (e) => {
+  const btn = e.target.closest('button[data-act="dl"]');
+  if (!btn) return;
+  try {
+    const r = await api("/api/downloads", { method: "POST", body: JSON.stringify({
+      user: btn.dataset.user, remotePath: btn.dataset.path, size: Number(btn.dataset.size) || 0,
+    })});
+    toast("заказано у " + btn.dataset.user + ": " + basename(btn.dataset.path), "ok");
+    if (r && r.downloadId) showTab("downloads");
+  } catch (err) { toast("не удалось заказать: " + failText(err), "bad"); }
+});
+
+searchBest.addEventListener("click", async () => {
+  if (!lastQuery) return;
+  searchBest.disabled = true;
+  try {
+    const r = await api("/api/fetch", { method: "POST", body: JSON.stringify({
+      query: lastQuery, lossless: searchLoss.checked, wait_seconds: 0,
+    })});
+    toast("автоподбор: заказ " + (r.id || r.downloadId || ""), "ok");
+    showTab("downloads");
+  } catch (err) { toast("автоподбор не удался: " + failText(err), "bad"); }
+  finally { searchBest.disabled = false; }
+});
+
+// ---------- статус ----------
+function renderStatus(status, stats) {
+  if (!stats) return;
+  const cards = [
+    ["версия", esc(status.version || "—")],
+    ["аптайм", fmtUptime(stats.uptime_seconds)],
+    ["активных", String(stats.active_downloads ?? "—")],
+    ["в очереди", String(stats.pending ?? "—")],
+    ["всего записей", String(stats.total_downloads ?? "—")],
+    ["завершено здесь", String(stats.completed_total ?? "—")],
+    ["слотов", String(stats.max_active_downloads ?? "—")],
+    ["разрывов сессии", String(stats.session_drops ?? 0)],
+    ["потоков", String(stats.threads ?? "—")],
+    ["память", fmtBytes(stats.rss_bytes)],
+    ["последняя ошибка", stats.last_error || "—", stats.last_error ? "bad" : ""],
+    ["персистенция", stats.persistence_error || "ок", stats.persistence_error ? "bad" : ""],
+  ];
+  document.getElementById("status-cards").innerHTML = cards.map(([k, v, cls]) =>
+    `<div class="card"><div class="k">${esc(k)}</div><div class="v ${cls || ""}">${esc(v)}</div></div>`).join("");
+}
+
+// ---------- общий тик ----------
+let latest = 0;              // монотонный номер тика: устаревший ответ не перезаписывает свежий
+let lastData = "";
+let lastStats = "";
+let lastStatus = null; // последний снимок /api/status для мгновенного рендера статуса  // сериализованные снимки: перерисовка только при изменении
+
+async function tick() {
+  try {
+    const seq = ++latest;
+    const jobs = [
+      api("/api/status"),
+      // Сервер clamp'ит limit до 10000: запрос без limit отдаёт только
+      // последние 100 записей с truncated: true, который легко пропустить.
+      api("/api/downloads?limit=10000"),
+    ];
+    if (activeTab === "status") jobs.push(api("/api/stats"));
+    const [status, list, stats] = await Promise.all(jobs);
+    if (seq !== latest) return; // ответ раннего тика пришёл после позднего
+
+    lastStatus = status;
+    document.getElementById("version").textContent = status.version || "—";
+    document.getElementById("meta").classList.remove("bad");
+    const meta = document.getElementById("meta");
+    meta.innerHTML =
+      `активных: <b>${status.active_downloads ?? 0}</b>` +
+      (status.last_error ? ` · <span style="color:var(--bad)">${esc(status.last_error)}</span>` : "") +
+      ` · обновлено: ${new Date().toTimeString().slice(0, 8)}` +
+      (list.truncated ? ` · показаны ${list.returned} из ${list.total}` : "");
+
+    const data = JSON.stringify([list, dlFilter.value, dlText.value, dlActiveFirst.checked]);
+    if (data !== lastData) {
+      lastData = data;
+      renderDownloads(list.downloads || []);
+    }
+    if (activeTab === "status") {
+      const statsData = JSON.stringify([status, stats]);
+      if (statsData !== lastStats) {
+        lastStats = statsData;
+        renderStatus(status, stats);
+      }
+    }
+  } catch (e) {
+    if (e && e.status === 401) {
+      document.getElementById("meta").textContent =
+        "доступ запрещён: требуется токен API (slskrd-token в localStorage)";
+    } else {
+      const meta = document.getElementById("meta");
+      meta.classList.add("bad");
+      meta.textContent = "нет связи с демоном: " + e +
+        (lastData ? " · данные устарели" : "");
+    }
+  } finally {
+    // Цепочка вместо setInterval: следующий тик только после завершения
+    // предыдущего, параллельные опросы невозможны.
+    setTimeout(tick, 2000);
+  }
+}
+
+showTab((location.hash || "#downloads").slice(1));
+tick();
+</script>
+</body>
+</html>
