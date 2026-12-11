@@ -26,7 +26,10 @@ fn record(id: &str, status: &str) -> DownloadRecord {
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests")).join(format!(
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests"),
+    )
+    .join(format!(
         "slskrd-store-{}-{name}-{:?}",
         std::process::id(),
         uuid::Uuid::new_v4()
@@ -40,7 +43,9 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 fn save_and_load_round_trip() {
     let dir = temp_dir("roundtrip");
     let store = Store::new(&dir);
-    store.save(&[record("a", "succeeded"), record("b", "failed")]).unwrap();
+    store
+        .save(&[record("a", "succeeded"), record("b", "failed")])
+        .unwrap();
 
     let loaded = Store::new(&dir).load().unwrap();
     assert_eq!(loaded.len(), 2);
@@ -59,7 +64,10 @@ fn corrupt_file_is_an_error_and_untouched() {
     let dir = temp_dir("corrupt");
     std::fs::write(dir.join("downloads.json"), "{не json").unwrap();
     assert!(Store::new(&dir).load().is_err());
-    assert_eq!(std::fs::read_to_string(dir.join("downloads.json")).unwrap(), "{не json");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("downloads.json")).unwrap(),
+        "{не json"
+    );
 }
 
 #[test]
@@ -96,7 +104,9 @@ fn no_temporary_file_is_left_behind() {
 fn saving_twice_replaces_history() {
     let dir = temp_dir("twice");
     let store = Store::new(&dir);
-    store.save(&[record("a", "succeeded"), record("b", "succeeded")]).unwrap();
+    store
+        .save(&[record("a", "succeeded"), record("b", "succeeded")])
+        .unwrap();
     store.save(&[record("c", "succeeded")]).unwrap();
 
     let loaded = Store::new(&dir).load().unwrap();
@@ -115,7 +125,11 @@ fn save_state_takes_a_snapshot() {
     store.save_state(&state).unwrap();
 
     let loaded = Store::new(&dir).load().unwrap();
-    assert_eq!(loaded.len(), 2, "в снимок попадают все записи, включая активные");
+    assert_eq!(
+        loaded.len(),
+        2,
+        "в снимок попадают все записи, включая активные"
+    );
 }
 
 #[test]
@@ -148,7 +162,8 @@ fn save_state_preserves_both_collections_and_clears_them_when_empty() {
             42,
         )]
     );
-    let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
     assert_eq!(json["version"], 1);
     assert!(json["downloads"].is_array());
     assert!(json["pending"].is_array());
@@ -234,7 +249,11 @@ fn cloned_state_saves_never_mix_history_and_queue_generations() {
         mismatched_rounds.is_empty(),
         "mixed snapshots in rounds {mismatched_rounds:?}"
     );
-    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    assert!(std::fs::read_dir(&dir).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
 }
 
 #[test]
@@ -270,14 +289,21 @@ fn cloned_public_saves_do_not_collide_on_the_temporary_file() {
 
 #[test]
 fn canonical_errors_never_fall_back_or_get_overwritten_by_save() {
-    for contents in ["{bad", r#"{"version":2,"downloads":[],"pending":[]}"#, r#"{"version":1,"downloads":[]}"#] {
+    for contents in [
+        "{bad",
+        r#"{"version":2,"downloads":[],"pending":[]}"#,
+        r#"{"version":1,"downloads":[]}"#,
+    ] {
         let dir = temp_dir("canonical-error");
         std::fs::write(dir.join("downloads.json"), "[]").unwrap();
         std::fs::write(dir.join("state.json"), contents).unwrap();
         let store = Store::new(&dir);
         assert!(store.load_snapshot().is_err());
         assert!(store.save(&[]).is_err());
-        assert_eq!(std::fs::read_to_string(dir.join("state.json")).unwrap(), contents);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("state.json")).unwrap(),
+            contents
+        );
         assert!(store.health_error().is_some());
     }
 }
@@ -317,9 +343,18 @@ fn migration_preserves_queue_and_leaves_legacy_files_untouched() {
     assert_eq!(store.load_snapshot().unwrap().pending[0].0, "queued");
     assert!(!dir.join("state.json").exists(), "load must be read-only");
     store.save(&[record("queued", "queued")]).unwrap();
-    assert_eq!(Store::new(&dir).load_snapshot().unwrap().pending[0].0, "queued");
-    assert_eq!(std::fs::read_to_string(dir.join("downloads.json")).unwrap(), history);
-    assert_eq!(std::fs::read_to_string(dir.join("pending.json")).unwrap(), pending);
+    assert_eq!(
+        Store::new(&dir).load_snapshot().unwrap().pending[0].0,
+        "queued"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("downloads.json")).unwrap(),
+        history
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("pending.json")).unwrap(),
+        pending
+    );
     // Once canonical exists, invalid legacy data is irrelevant.
     std::fs::write(dir.join("pending.json"), "bad").unwrap();
     assert!(store.load_snapshot().is_ok());

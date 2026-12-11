@@ -69,8 +69,10 @@ fn non_loopback_without_token_is_refused() {
 
 #[test]
 fn non_loopback_with_token_is_ok() {
-    let config = load_from(&format!("http_bind = \"0.0.0.0:5030\"\napi_token = \"abc\"\n{BASE}"))
-        .unwrap();
+    let config = load_from(&format!(
+        "http_bind = \"0.0.0.0:5030\"\napi_token = \"abc\"\n{BASE}"
+    ))
+    .unwrap();
     assert_eq!(config.api_token, "abc");
 }
 

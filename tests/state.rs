@@ -62,7 +62,10 @@ fn trim_keeps_unfinished_and_drops_oldest_finished() {
     state.trim_history(2);
 
     // Всего было 4, держим 2: ушли самые старые ЗАВЕРШЁННЫЕ (old, mid).
-    assert!(state.download("live").is_some(), "незавершённую трогать нельзя");
+    assert!(
+        state.download("live").is_some(),
+        "незавершённую трогать нельзя"
+    );
     assert!(state.download("new").is_some());
     assert!(state.download("old").is_none());
     assert!(state.download("mid").is_none());
@@ -110,7 +113,10 @@ fn pending_respects_the_slot_limit() {
     state.update_download("r1", |r| r.status = "succeeded".into());
     let first = state.take_pending_for_slot().expect("должен выдать");
     assert_eq!(first.0, "p1");
-    assert!(state.take_pending_for_slot().is_none(), "второй слот ещё занят");
+    assert!(
+        state.take_pending_for_slot().is_none(),
+        "второй слот ещё занят"
+    );
 
     state.update_download("r2", |r| r.status = "failed".into());
     let second = state.take_pending_for_slot().expect("должен выдать");
@@ -127,7 +133,10 @@ fn taking_from_the_queue_consumes_the_slot_immediately() {
     state.push_pending("p1".into(), "peer".into(), "a.flac".into(), 10);
     state.put_download(record("p1", "queued", 1));
 
-    assert!(state.take_pending_for_slot().is_some(), "первый слот свободен");
+    assert!(
+        state.take_pending_for_slot().is_some(),
+        "первый слот свободен"
+    );
     assert!(
         state.take_pending_for_slot().is_none(),
         "второй вызов не должен пробить лимит"
@@ -154,7 +163,11 @@ fn a_new_pending_entry_is_not_blocked_by_finished_history() {
 fn max_active_is_at_least_one() {
     let state = State::default();
     state.set_max_active(0);
-    assert_eq!(state.max_active(), 1, "ноль загрузок — это остановка сервиса");
+    assert_eq!(
+        state.max_active(),
+        1,
+        "ноль загрузок — это остановка сервиса"
+    );
 }
 
 #[test]

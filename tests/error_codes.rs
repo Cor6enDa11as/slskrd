@@ -16,7 +16,10 @@ fn classify(error: &str) -> (&'static str, bool) {
 fn no_candidate_is_not_retryable() {
     let (code, retryable) = classify("не найдено ни одного пира со свободным слотом");
     assert_eq!(code, "no_candidates");
-    assert!(!retryable, "повтор ничего не изменит — агент должен сменить запрос");
+    assert!(
+        !retryable,
+        "повтор ничего не изменит — агент должен сменить запрос"
+    );
 }
 
 #[test]

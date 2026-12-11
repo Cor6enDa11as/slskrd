@@ -48,7 +48,10 @@ fn slot_holder_message_names_a_real_holder() {
         state.put_download(record(&format!("x{}", uuidish()), "u", "/p", "running"));
     }
     let holder = state.claim_slot("новый").expect("слотов нет");
-    assert_ne!(holder, "новый", "сообщение не должно ссылаться на саму запись");
+    assert_ne!(
+        holder, "новый",
+        "сообщение не должно ссылаться на саму запись"
+    );
 }
 
 fn uuidish() -> u32 {
@@ -161,7 +164,10 @@ fn begin_or_reuse_is_atomic_against_duplicates() {
         BeginOutcome::Existing("id1".to_owned()),
         "второй запрос получает признак «уже есть» и id первой загрузки"
     );
-    assert!(state.download("id2").is_none(), "вторая запись не создаётся");
+    assert!(
+        state.download("id2").is_none(),
+        "вторая запись не создаётся"
+    );
 }
 
 #[test]
@@ -335,7 +341,10 @@ fn cancelling_a_queued_download_frees_its_queue_slot() {
         state.cancel_result("ждёт", "отменено".to_owned()),
         CancelOutcome::Cancelled
     );
-    assert!(!state.drop_pending("ждёт"), "отмена уже атомарно убрала pending");
+    assert!(
+        !state.drop_pending("ждёт"),
+        "отмена уже атомарно убрала pending"
+    );
     assert_eq!(state.pending_len(), 0, "очередь освобождена");
 }
 

@@ -16,7 +16,8 @@ fn command(name: &'static str) -> Command {
 }
 
 fn queued(name: &'static str, age: Duration) -> Queued {
-    Queued::new(command(name),
+    Queued::new(
+        command(name),
         // Instant нельзя сдвинуть назад, поэтому возраст задаём через `now - age`
         // только для уже прошедшего времени.
         Instant::now() - age.min(Duration::from_secs(3600)),
@@ -71,7 +72,10 @@ fn closed_queues_signal_shutdown() {
     drop(tx_normal);
 
     let result = next_command(&rx_urgent, &rx_normal, Duration::from_millis(50));
-    assert!(matches!(result, Some(None)), "обе очереди закрыты — пора выходить");
+    assert!(
+        matches!(result, Some(None)),
+        "обе очереди закрыты — пора выходить"
+    );
 }
 
 #[test]

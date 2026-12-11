@@ -48,7 +48,11 @@ fn the_window_keeps_the_newest_and_reports_what_it_hid() {
         .skip(records.len().saturating_sub(limit))
         .collect();
     assert_eq!(kept.len(), 3);
-    assert_eq!(kept.last().unwrap().created_at, 9, "последний в окне — самый новый");
+    assert_eq!(
+        kept.last().unwrap().created_at,
+        9,
+        "последний в окне — самый новый"
+    );
     assert_eq!(kept.first().unwrap().created_at, 7);
     assert!(
         kept.len() < records.len(),
