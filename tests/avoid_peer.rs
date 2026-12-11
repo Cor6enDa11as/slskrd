@@ -56,7 +56,11 @@ fn avoid_for(state: &State, query: &str) -> Vec<String> {
 #[test]
 fn a_failed_peer_classified_by_its_query_is_avoided() {
     let state = State::default();
-    state.put_download(record("a", "radical-yogi-982547", "music\\Korn\\1994 - Korn\\01 Blind.flac"));
+    state.put_download(record(
+        "a",
+        "radical-yogi-982547",
+        "music\\Korn\\1994 - Korn\\01 Blind.flac",
+    ));
     state.set_query("a", "korn blind");
 
     assert_eq!(

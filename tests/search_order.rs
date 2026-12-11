@@ -32,8 +32,20 @@ fn order(hits: &mut Vec<SearchHit>) {
 fn best_first_means_free_slot_then_speed() {
     let mut hits = vec![
         hit("slow", "01 - Blind.flac", 30_000_000, true, Some(1_000_000)),
-        hit("offline", "01 - Blind.flac", 30_000_000, false, Some(9_000_000_000)),
-        hit("fast", "01 - Blind.flac", 30_000_000, true, Some(50_000_000)),
+        hit(
+            "offline",
+            "01 - Blind.flac",
+            30_000_000,
+            false,
+            Some(9_000_000_000),
+        ),
+        hit(
+            "fast",
+            "01 - Blind.flac",
+            30_000_000,
+            true,
+            Some(50_000_000),
+        ),
     ];
     order(&mut hits);
     let users: Vec<_> = hits.iter().map(|h| h.user.as_str()).collect();
@@ -47,19 +59,46 @@ fn best_first_means_free_slot_then_speed() {
 #[test]
 fn truncating_after_sort_keeps_the_best_not_the_first() {
     let mut hits = vec![
-        hit("first-seen", "01 - Blind.flac", 30_000_000, true, Some(1_000_000)),
-        hit("fastest", "02 - Blind.flac", 30_000_000, true, Some(90_000_000)),
+        hit(
+            "first-seen",
+            "01 - Blind.flac",
+            30_000_000,
+            true,
+            Some(1_000_000),
+        ),
+        hit(
+            "fastest",
+            "02 - Blind.flac",
+            30_000_000,
+            true,
+            Some(90_000_000),
+        ),
     ];
     order(&mut hits);
     hits.truncate(1);
-    assert_eq!(hits[0].user, "fastest", "limit отдаёт лучшего, а не первого пришедшего");
+    assert_eq!(
+        hits[0].user, "fastest",
+        "limit отдаёт лучшего, а не первого пришедшего"
+    );
 }
 
 #[test]
 fn the_measured_live_case_would_now_pick_the_faster_peer() {
     // Дословные значения живого замера (полный выхлоп и limit=10).
-    let full = hit("motorheaded", "x.flac", 36_123_568, true, Some(1_220_013_000));
-    let small = hit("Parizer Deluxe", "y.flac", 54_018_433, true, Some(473_695_500));
+    let full = hit(
+        "motorheaded",
+        "x.flac",
+        36_123_568,
+        true,
+        Some(1_220_013_000),
+    );
+    let small = hit(
+        "Parizer Deluxe",
+        "y.flac",
+        54_018_433,
+        true,
+        Some(473_695_500),
+    );
     let mut hits = vec![small.clone(), full.clone()];
     order(&mut hits);
     assert_eq!(hits[0].user, "motorheaded");

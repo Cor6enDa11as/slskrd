@@ -82,7 +82,10 @@ impl std::fmt::Display for RetryError {
             Self::ParentNotFailed => write!(f, "retry parent is no longer failed"),
             Self::PeerAlreadyTried(peer) => write!(f, "retry peer already tried: {peer}"),
             Self::FamilySaturated => write!(f, "retry family peer history saturated"),
-            Self::FamilySucceeded(id) => write!(f, "retry family already succeeded as {id} (history trimmed)"),
+            Self::FamilySucceeded(id) => write!(
+                f,
+                "retry family already succeeded as {id} (history trimmed)"
+            ),
             Self::IdExists => write!(f, "retry download ID already exists"),
         }
     }
@@ -91,9 +94,13 @@ impl std::fmt::Display for RetryError {
 impl std::error::Error for RetryError {}
 
 impl DownloadRecord {
-    pub fn started(&self) -> bool { self.bytes_downloaded > 0 }
+    pub fn started(&self) -> bool {
+        self.bytes_downloaded > 0
+    }
 
-    pub fn slot_reserved(&self) -> bool { self.status == "running" }
+    pub fn slot_reserved(&self) -> bool {
+        self.status == "running"
+    }
 
     pub fn phase(&self) -> &'static str {
         match self.status.as_str() {
@@ -171,15 +178,24 @@ fn retry_family_members(inner: &Inner, id: &str) -> Vec<String> {
                 || root.is_some_and(|r| linked.contains(r))
             {
                 linked.insert(record.id.clone());
-                if let Some(parent) = parent { linked.insert(parent.clone()); }
-                if let Some(root) = root { linked.insert(root.clone()); }
+                if let Some(parent) = parent {
+                    linked.insert(parent.clone());
+                }
+                if let Some(root) = root {
+                    linked.insert(root.clone());
+                }
             }
         }
-        if linked.len() == before { break; }
+        if linked.len() == before {
+            break;
+        }
     }
-    let mut members: Vec<_> = inner.downloads.values()
+    let mut members: Vec<_> = inner
+        .downloads
+        .values()
         .filter(|record| linked.contains(&record.id))
-        .map(|record| record.id.clone()).collect();
+        .map(|record| record.id.clone())
+        .collect();
     members.sort_by(|a, b| {
         let a = &inner.downloads[a];
         let b = &inner.downloads[b];
@@ -189,7 +205,9 @@ fn retry_family_members(inner: &Inner, id: &str) -> Vec<String> {
 }
 
 fn remember_retry_peer(family: &mut RetryFamily, peer: &str) {
-    if family.attempted_peers.iter().any(|p| p == peer) { return; }
+    if family.attempted_peers.iter().any(|p| p == peer) {
+        return;
+    }
     if family.attempted_peers.len() < MAX_RETRY_FAMILY_PEERS {
         family.attempted_peers.push(peer.to_owned());
     }
@@ -202,23 +220,33 @@ fn remember_retry_peer(family: &mut RetryFamily, peer: &str) {
 /// siblings usable after arbitrary ancestors disappear. An incomplete legacy
 /// chain cannot reveal peers that were already deleted before this migration.
 fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, Vec<String>)> {
-    if !inner.downloads.contains_key(id) { return None; }
+    if !inner.downloads.contains_key(id) {
+        return None;
+    }
     let members = retry_family_members(inner, id);
     let mut roots = std::collections::BTreeSet::new();
     let mut family = RetryFamily {
-        root_id: String::new(), attempted_peers: Vec::new(),
-        saturated: false, succeeded_id: None,
+        root_id: String::new(),
+        attempted_peers: Vec::new(),
+        saturated: false,
+        succeeded_id: None,
     };
     // Merge the fullest persisted histories first. In particular, loading a
     // previously missing older ancestor must not evict any remembered peer
     // from an already full survivor's history just because it sorts earlier.
-    let mut persisted: Vec<_> = members.iter()
-        .filter_map(|key| inner.downloads[key].retry_family.as_ref()).collect();
+    let mut persisted: Vec<_> = members
+        .iter()
+        .filter_map(|key| inner.downloads[key].retry_family.as_ref())
+        .collect();
     persisted.sort_by_key(|old| std::cmp::Reverse(old.attempted_peers.len()));
     for old in persisted {
         family.saturated |= old.saturated;
-        if family.succeeded_id.is_none() { family.succeeded_id = old.succeeded_id.clone(); }
-        for peer in &old.attempted_peers { remember_retry_peer(&mut family, peer); }
+        if family.succeeded_id.is_none() {
+            family.succeeded_id = old.succeeded_id.clone();
+        }
+        for peer in &old.attempted_peers {
+            remember_retry_peer(&mut family, peer);
+        }
     }
     for key in &members {
         let record = &inner.downloads[key];
@@ -227,9 +255,13 @@ fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, V
         } else {
             roots.insert(record.retry_of.clone().unwrap_or_else(|| record.id.clone()));
         }
-        if record.retry_of.is_none() { roots.insert(record.id.clone()); }
+        if record.retry_of.is_none() {
+            roots.insert(record.id.clone());
+        }
         remember_retry_peer(&mut family, &record.user);
-        if record.status == "succeeded" { family.succeeded_id = Some(record.id.clone()); }
+        if record.status == "succeeded" {
+            family.succeeded_id = Some(record.id.clone());
+        }
     }
     // Resolve formerly standalone roots through newly attached ancestry.
     // Dropping such a candidate would leave no root while its parent is still
@@ -243,7 +275,11 @@ fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, V
                 family.saturated = true; // actual ancestry cycle: fail closed
                 break;
             }
-            match inner.downloads.get(&root).and_then(|record| record.retry_of.as_ref()) {
+            match inner
+                .downloads
+                .get(&root)
+                .and_then(|record| record.retry_of.as_ref())
+            {
                 Some(parent) => root = parent.clone(),
                 None => {
                     roots.insert(root);
@@ -252,8 +288,13 @@ fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, V
             }
         }
     }
-    if roots.len() != 1 { family.saturated = true; } // corrupt/cyclic ancestry: fail closed
-    family.root_id = roots.into_iter().next().unwrap_or_else(|| members[0].clone());
+    if roots.len() != 1 {
+        family.saturated = true;
+    } // corrupt/cyclic ancestry: fail closed
+    family.root_id = roots
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| members[0].clone());
     for key in &members {
         inner.downloads.get_mut(key).unwrap().retry_family = Some(family.clone());
     }
@@ -264,21 +305,35 @@ fn normalize_retry_families(inner: &mut Inner) {
     let mut todo: std::collections::HashSet<_> = inner.downloads.keys().cloned().collect();
     while let Some(id) = todo.iter().next().cloned() {
         if let Some((_, members)) = normalize_retry_family(inner, &id) {
-            for member in members { todo.remove(&member); }
-        } else { todo.remove(&id); }
+            for member in members {
+                todo.remove(&member);
+            }
+        } else {
+            todo.remove(&id);
+        }
     }
 }
 
-fn existing_retry_member(inner: &Inner, family: &RetryFamily, members: &[String]) -> Result<Option<String>, RetryError> {
+fn existing_retry_member(
+    inner: &Inner,
+    family: &RetryFamily,
+    members: &[String],
+) -> Result<Option<String>, RetryError> {
     if let Some(done) = &family.succeeded_id {
         return if inner.downloads.contains_key(done) {
             Ok(Some(done.clone()))
-        } else { Err(RetryError::FamilySucceeded(done.clone())) };
+        } else {
+            Err(RetryError::FamilySucceeded(done.clone()))
+        };
     }
-    Ok(members.iter().find(|key| {
-        let record = &inner.downloads[*key];
-        matches!(record.status.as_str(), "queued" | "running") || inner.finalizing.contains(*key)
-    }).cloned())
+    Ok(members
+        .iter()
+        .find(|key| {
+            let record = &inner.downloads[*key];
+            matches!(record.status.as_str(), "queued" | "running")
+                || inner.finalizing.contains(*key)
+        })
+        .cloned())
 }
 
 impl State {
@@ -286,13 +341,19 @@ impl State {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         // A stale snapshot must not erase already remembered ancestry/peers.
         if let Some(old) = inner.downloads.get(&record.id) {
-            if old.retry_of.is_some() { record.retry_of = old.retry_of.clone(); }
+            if old.retry_of.is_some() {
+                record.retry_of = old.retry_of.clone();
+            }
             if let Some(previous) = &old.retry_family {
                 let mut merged = previous.clone();
                 if let Some(incoming) = &record.retry_family {
                     merged.saturated |= incoming.saturated;
-                    for peer in &incoming.attempted_peers { remember_retry_peer(&mut merged, peer); }
-                    if merged.succeeded_id.is_none() { merged.succeeded_id = incoming.succeeded_id.clone(); }
+                    for peer in &incoming.attempted_peers {
+                        remember_retry_peer(&mut merged, peer);
+                    }
+                    if merged.succeeded_id.is_none() {
+                        merged.succeeded_id = incoming.succeeded_id.clone();
+                    }
                 }
                 record.retry_family = Some(merged);
             }
@@ -337,10 +398,7 @@ impl State {
             .filter(|(_, record)| {
                 // ⛔ `cancelled` — тоже терминальный. Без него отменённые
                 // записи не подрезались никогда и история росла без предела.
-                matches!(
-                    record.status.as_str(),
-                    "succeeded" | "failed" | "cancelled"
-                )
+                matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
             })
             .map(|(id, record)| (id.clone(), record.created_at))
             .collect();
@@ -583,8 +641,12 @@ impl State {
     /// never attach a parent to an ID returned as Existing by begin_or_reuse.
     pub fn set_retry_parent(&self, id: &str, parent: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(record) = inner.downloads.get_mut(id) else { return };
-        if record.retry_of.is_some() || id == parent { return; }
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return;
+        };
+        if record.retry_of.is_some() || id == parent {
+            return;
+        }
         record.retry_of = Some(parent.to_owned());
         normalize_retry_family(&mut inner, id);
     }
@@ -593,7 +655,8 @@ impl State {
     pub fn retry_family_peers(&self, id: &str) -> Vec<String> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut peers = normalize_retry_family(&mut inner, id)
-            .map(|(family, _)| family.attempted_peers).unwrap_or_default();
+            .map(|(family, _)| family.attempted_peers)
+            .unwrap_or_default();
         peers.sort();
         peers
     }
@@ -602,7 +665,10 @@ impl State {
     /// already accepted or successful child of an old failed parent.
     pub fn retry_family_existing(&self, parent_id: &str) -> Result<Option<String>, RetryError> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let parent = inner.downloads.get(parent_id).ok_or(RetryError::ParentNotFound)?;
+        let parent = inner
+            .downloads
+            .get(parent_id)
+            .ok_or(RetryError::ParentNotFound)?;
         if parent.status != "failed" || inner.finalizing.contains(parent_id) {
             return Err(RetryError::ParentNotFailed);
         }
@@ -626,7 +692,10 @@ impl State {
         query: Option<&str>,
     ) -> Result<BeginOutcome, RetryError> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let parent = inner.downloads.get(parent_id).ok_or(RetryError::ParentNotFound)?;
+        let parent = inner
+            .downloads
+            .get(parent_id)
+            .ok_or(RetryError::ParentNotFound)?;
         if parent.status != "failed" || inner.finalizing.contains(parent_id) {
             return Err(RetryError::ParentNotFailed);
         }
@@ -641,26 +710,47 @@ impl State {
         if family.saturated || family.attempted_peers.len() >= MAX_RETRY_FAMILY_PEERS {
             return Err(RetryError::FamilySaturated);
         }
-        if let Some(existing) = inner.downloads.values()
-            .filter(|record| record.user == user && record.remote_path == remote_path
-                && matches!(record.status.as_str(), "queued" | "running"))
+        if let Some(existing) = inner
+            .downloads
+            .values()
+            .filter(|record| {
+                record.user == user
+                    && record.remote_path == remote_path
+                    && matches!(record.status.as_str(), "queued" | "running")
+            })
             .min_by_key(|record| (record.created_at, record.id.as_str()))
         {
             return Ok(BeginOutcome::Existing(existing.id.clone()));
         }
-        if inner.downloads.contains_key(&id) { return Err(RetryError::IdExists); }
+        if inner.downloads.contains_key(&id) {
+            return Err(RetryError::IdExists);
+        }
         remember_retry_peer(&mut family, user);
         for member in members {
             inner.downloads.get_mut(&member).unwrap().retry_family = Some(family.clone());
         }
-        inner.downloads.insert(id.clone(), DownloadRecord {
-            id: id.clone(), user: user.to_owned(), remote_path: remote_path.to_owned(),
-            size, expected_size: size, transfer_size: Some(size), status: "queued".to_owned(), bytes_downloaded: 0,
-            local_path: None, error: None, query,
-            retry_of: Some(parent_id.to_owned()), retry_family: Some(family),
-            created_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_secs()).unwrap_or(0),
-        });
+        inner.downloads.insert(
+            id.clone(),
+            DownloadRecord {
+                id: id.clone(),
+                user: user.to_owned(),
+                remote_path: remote_path.to_owned(),
+                size,
+                expected_size: size,
+                transfer_size: Some(size),
+                status: "queued".to_owned(),
+                bytes_downloaded: 0,
+                local_path: None,
+                error: None,
+                query,
+                retry_of: Some(parent_id.to_owned()),
+                retry_family: Some(family),
+                created_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|duration| duration.as_secs())
+                    .unwrap_or(0),
+            },
+        );
         Ok(BeginOutcome::Created(id))
     }
 
@@ -721,14 +811,25 @@ impl State {
     /// FIFO position and never resurrect an unrelated terminal outcome.
     pub fn requeue_unstarted_front(&self, id: &str, reason: &str) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) { return false; }
-        let Some(record) = inner.downloads.get_mut(id) else { return false };
+        if inner.finalizing.contains(id) {
+            return false;
+        }
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return false;
+        };
         if !matches!(record.status.as_str(), "queued" | "running")
             && !(record.status == "failed" && record.error.as_deref() == Some(reason))
-        { return false; }
+        {
+            return false;
+        }
         record.status = "queued".to_owned();
         record.error = None;
-        let entry = (record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size);
+        let entry = (
+            record.id.clone(),
+            record.user.clone(),
+            record.remote_path.clone(),
+            record.size,
+        );
         inner.pending.retain(|entry| entry.0 != id);
         inner.pending.insert(0, entry);
         true
@@ -736,18 +837,29 @@ impl State {
 
     /// Снимок очереди — для сохранения на диск.
     /// One lock gives persistence a consistent history/queue pair.
-    pub fn persistence_snapshot(&self) -> (Vec<DownloadRecord>, Vec<(String, String, String, u64)>) {
+    pub fn persistence_snapshot(
+        &self,
+    ) -> (Vec<DownloadRecord>, Vec<(String, String, String, u64)>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         normalize_retry_families(&mut inner);
-        (inner.downloads.values().cloned().collect(), inner.pending.clone())
+        (
+            inner.downloads.values().cloned().collect(),
+            inner.pending.clone(),
+        )
     }
 
     /// Apply watcher updates only while the transfer is still active.
     pub fn update_active(&self, id: &str, f: impl FnOnce(&mut DownloadRecord)) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) { return false; }
-        let Some(record) = inner.downloads.get_mut(id) else { return false };
-        if !matches!(record.status.as_str(), "queued" | "running") { return false; }
+        if inner.finalizing.contains(id) {
+            return false;
+        }
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return false;
+        };
+        if !matches!(record.status.as_str(), "queued" | "running") {
+            return false;
+        }
         f(record);
         true
     }
@@ -775,12 +887,19 @@ impl State {
             // History is authoritative: never revive a terminal record or let
             // stale/corrupt queue metadata redirect an otherwise valid ID.
             if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
-                || record.user != user || record.remote_path != remote_path || record.size != size
+                || record.user != user
+                || record.remote_path != remote_path
+                || record.size != size
             {
                 continue;
             }
             record.status = "queued".to_owned();
-            let entry = (record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size);
+            let entry = (
+                record.id.clone(),
+                record.user.clone(),
+                record.remote_path.clone(),
+                record.size,
+            );
             inner.pending.push(entry);
             restored += 1;
         }
@@ -795,7 +914,9 @@ impl State {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut restored = 0usize;
         for (id, transfer_size, partial_len) in matches {
-            if *transfer_size == 0 || *partial_len == 0 || *partial_len >= *transfer_size
+            if *transfer_size == 0
+                || *partial_len == 0
+                || *partial_len >= *transfer_size
                 || inner.finalizing.contains(id)
             {
                 continue;
@@ -811,16 +932,30 @@ impl State {
                 record.error = None;
                 record.bytes_downloaded = *partial_len;
                 record.local_path = None;
-                Some((record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size))
-            }) else { continue };
+                Some((
+                    record.id.clone(),
+                    record.user.clone(),
+                    record.remote_path.clone(),
+                    record.size,
+                ))
+            }) else {
+                continue;
+            };
             if let Some(index) = inner.pending.iter().position(|pending| pending.0 == *id) {
                 inner.pending[index] = entry;
                 // Retain the first position even if a malformed caller had
                 // inserted duplicate entries before startup recovery.
                 let mut seen = false;
                 inner.pending.retain(|pending| {
-                    if pending.0 != *id { return true; }
-                    if seen { false } else { seen = true; true }
+                    if pending.0 != *id {
+                        return true;
+                    }
+                    if seen {
+                        false
+                    } else {
+                        seen = true;
+                        true
+                    }
                 });
             } else {
                 inner.pending.push(entry);
@@ -837,11 +972,8 @@ impl State {
     /// умерла вместе с процессом.
     pub fn fail_interrupted(&mut self) -> usize {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let in_queue: std::collections::HashSet<String> = inner
-            .pending
-            .iter()
-            .map(|entry| entry.0.clone())
-            .collect();
+        let in_queue: std::collections::HashSet<String> =
+            inner.pending.iter().map(|entry| entry.0.clone()).collect();
         let mut failed = 0usize;
         for (id, record) in inner.downloads.iter_mut() {
             // ⛔ `queued` НЕ восстанавливается на старте: стартовая запись та,
@@ -930,16 +1062,35 @@ impl State {
     /// Отметить прогресс загрузки. Вызывается на каждом событии передачи.
     pub fn note_remote_queued(&self, id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) || !inner.downloads.get(id).is_some_and(|r| r.status == "running") { return; }
-        inner.remote_queued.entry(id.to_owned()).or_insert_with(std::time::Instant::now);
+        if inner.finalizing.contains(id)
+            || !inner
+                .downloads
+                .get(id)
+                .is_some_and(|r| r.status == "running")
+        {
+            return;
+        }
+        inner
+            .remote_queued
+            .entry(id.to_owned())
+            .or_insert_with(std::time::Instant::now);
     }
 
     pub fn note_progress(&self, id: &str, bytes: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) || !inner.downloads.get(id).is_some_and(|r| r.status == "running") { return; }
+        if inner.finalizing.contains(id)
+            || !inner
+                .downloads
+                .get(id)
+                .is_some_and(|r| r.status == "running")
+        {
+            return;
+        }
         // A zero-byte handshake is not proof that the remote queue was left.
         if bytes > 0 && inner.remote_queued.remove(id).is_some() {
-            inner.progress.insert(id.to_owned(), (bytes, std::time::Instant::now()));
+            inner
+                .progress
+                .insert(id.to_owned(), (bytes, std::time::Instant::now()));
             return;
         }
         match inner.progress.get(id) {
@@ -966,7 +1117,9 @@ impl State {
             .downloads
             .iter()
             .filter(|(_, record)| record.status == "running")
-            .filter(|(id, _)| !inner.finalizing.contains(*id) && !inner.remote_queued.contains_key(*id))
+            .filter(|(id, _)| {
+                !inner.finalizing.contains(*id) && !inner.remote_queued.contains_key(*id)
+            })
             .filter(|(id, _)| {
                 inner
                     .progress
@@ -980,27 +1133,44 @@ impl State {
 
     /// Remote queue wait has its own budget, independent of byte-progress stalls.
     pub fn expired_remote_queues(&self, timeout_secs: u64) -> Vec<String> {
-        if timeout_secs == 0 { return Vec::new(); }
+        if timeout_secs == 0 {
+            return Vec::new();
+        }
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let limit = std::time::Duration::from_secs(timeout_secs);
-        inner.remote_queued.iter()
-            .filter(|(id, at)| at.elapsed() > limit && !inner.finalizing.contains(*id)
-                && inner.downloads.get(*id).is_some_and(|r| r.status == "running"))
-            .map(|(id, _)| id.clone()).collect()
+        inner
+            .remote_queued
+            .iter()
+            .filter(|(id, at)| {
+                at.elapsed() > limit
+                    && !inner.finalizing.contains(*id)
+                    && inner
+                        .downloads
+                        .get(*id)
+                        .is_some_and(|r| r.status == "running")
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// Atomically claim post-transfer validation, without publishing success.
     pub fn begin_finalization(&self, id: &str) -> Option<DownloadRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let record = inner.downloads.get(id)?.clone();
-        if !matches!(record.status.as_str(), "queued" | "running") || !inner.finalizing.insert(id.to_owned()) {
+        if !matches!(record.status.as_str(), "queued" | "running")
+            || !inner.finalizing.insert(id.to_owned())
+        {
             return None;
         }
         Some(record)
     }
 
     pub fn end_finalization(&self, id: &str) {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).finalizing.remove(id);
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finalizing
+            .remove(id);
     }
 
     pub fn bump_completed(&self) {
@@ -1057,7 +1227,9 @@ impl State {
     /// статуса и запись его обязаны быть в одной блокировке.
     pub fn finish_if_running(&self, id: &str, status: &str, error: Option<String>) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) { return false; }
+        if inner.finalizing.contains(id) {
+            return false;
+        }
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
@@ -1079,7 +1251,9 @@ impl State {
     /// и отмена затирала успех. Найдено ревью Gemini.
     pub fn cancel_if_active(&self, id: &str, error: String) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) { return false; }
+        if inner.finalizing.contains(id) {
+            return false;
+        }
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
@@ -1182,7 +1356,9 @@ impl State {
     /// never a side effect of merely trying to enqueue a cancel command.
     pub fn cancel_and_dequeue(&self, id: &str, error: String) -> (CancelOutcome, bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if inner.finalizing.contains(id) { return (CancelOutcome::AlreadyFinished, false); }
+        if inner.finalizing.contains(id) {
+            return (CancelOutcome::AlreadyFinished, false);
+        }
         let Some(record) = inner.downloads.get_mut(id) else {
             return (CancelOutcome::NotFound, false);
         };

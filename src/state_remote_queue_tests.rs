@@ -9,11 +9,23 @@ fn running() -> State {
     state
 }
 fn age_progress(state: &State) {
-    state.inner.lock().unwrap().progress.get_mut("id").unwrap().1 = Instant::now() - Duration::from_secs(400);
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .progress
+        .get_mut("id")
+        .unwrap()
+        .1 = Instant::now() - Duration::from_secs(400);
 }
 fn age_queue(state: &State) -> Instant {
     let at = Instant::now() - Duration::from_secs(1900);
-    state.inner.lock().unwrap().remote_queued.insert("id".into(), at);
+    state
+        .inner
+        .lock()
+        .unwrap()
+        .remote_queued
+        .insert("id".into(), at);
     at
 }
 
