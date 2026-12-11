@@ -14,6 +14,7 @@ fn record(id: &str, created_at: u64) -> DownloadRecord {
         remote_path: "music\\01.flac".to_owned(),
         size: 1,
         expected_size: 1,
+        transfer_size: Some(1),
         status: "succeeded".to_owned(),
         bytes_downloaded: 1,
         local_path: None,

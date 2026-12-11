@@ -9,6 +9,7 @@ fn record(id: &str, status: &str) -> DownloadRecord {
         remote_path: format!("music/{id}.flac"),
         size: 10,
         expected_size: 10,
+        transfer_size: Some(10),
         status: status.to_owned(),
         bytes_downloaded: 0,
         local_path: None,

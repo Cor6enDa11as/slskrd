@@ -128,6 +128,35 @@ started while that retry fails. Request-side failures return `persistence_failed
 instead of success. Such an operation may already exist in memory or on disk;
 when supplied, inspect `downloadId` rather than blindly resubmitting it.
 
+### Interrupted downloads and partial files
+
+Startup can return an unfinished download to the pending queue under its original
+ID, peer, remote path and per-download directory when an identified, regular,
+nonempty `.part` is shorter than the recorded transfer size. Progress is rebuilt
+from the actual partial length, not a stale byte counter. Terminal history is not
+revived, and recovered partials are protected from startup's stale-file cleanup.
+Missing, unsafe or unusable partials leave interrupted transfers explicitly failed;
+recovery does not guess a file by basename or silently substitute a fresh download.
+
+The vendor's partial filename includes the transfer size, which a peer can correct
+when offering the file. A separate identity manifest binds the full peer/path and
+accepted size before the offset is sent or payload is written. This lets recovery
+identify the partial even when the daemon snapshot still contains the earlier
+size. Invalid or foreign manifests do not enable a fallback to another partial.
+Older partials without a manifest require the exact saved `transfer_size` identity.
+Keep the download directory, including hidden identity files, together with the
+state directory when backing up or moving unfinished transfers.
+
+The durable partial-admission implementation currently supports Unix platforms;
+non-Unix transfer admission returns `Unsupported` and has not been cross-built.
+Partial contents themselves are not authenticated by the manifest checksum.
+
+Offline loopback tests cover real dispatch and nonzero wire offsets; fault-injected
+stale snapshots exercise the corrected-size recovery boundary. These tests are
+not a live external-peer SIGKILL test or proof of survival through power loss.
+The current recovery path does not infer success from a full-size partial or a
+final file whose completion was not committed to the daemon snapshot.
+
 ## Security
 
 - `http_bind` defaults to loopback (`127.0.0.1`).

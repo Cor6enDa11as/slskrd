@@ -12,6 +12,7 @@ fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
         remote_path: path.to_owned(),
         size: 100,
         expected_size: 100,
+        transfer_size: Some(100),
         status: status.to_owned(),
         bytes_downloaded: 0,
         local_path: None,

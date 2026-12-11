@@ -18,6 +18,13 @@ pub struct DownloadRecord {
     /// сверка проходит впустую. Здесь — что пир заявил в каталоге ДО передачи.
     #[serde(default)]
     pub expected_size: u64,
+    /// Последний размер передачи, подтверждённый vendor-крейтом.
+    ///
+    /// Входит в имя `.part`; обновляется при сообщении пира о размере,
+    /// но не из текущего числа скачанных байт. `Some(0)` — размер пока
+    /// неизвестен, `None` — старая запись без сохранённой идентичности.
+    #[serde(default)]
+    pub transfer_size: Option<u64>,
     /// queued | running | succeeded | failed | cancelled
     pub status: String,
     pub bytes_downloaded: u64,
@@ -631,7 +638,7 @@ impl State {
         }
         inner.downloads.insert(id.clone(), DownloadRecord {
             id: id.clone(), user: user.to_owned(), remote_path: remote_path.to_owned(),
-            size, expected_size: size, status: "queued".to_owned(), bytes_downloaded: 0,
+            size, expected_size: size, transfer_size: Some(size), status: "queued".to_owned(), bytes_downloaded: 0,
             local_path: None, error: None, query,
             retry_of: Some(parent_id.to_owned()), retry_family: Some(family),
             created_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -759,6 +766,49 @@ impl State {
             let entry = (record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size);
             inner.pending.push(entry);
             restored += 1;
+        }
+        restored
+    }
+
+    /// Recover verified partials: (id, vendor size identity, actual partial length).
+    /// Preserve existing FIFO positions and normalize progress from the file,
+    /// not a possibly stale snapshot. Caller verifies path safety and identity.
+    /// Return the number of newly inserted queue entries; repeat calls are inert.
+    pub fn restore_partials(&self, matches: &[(String, u64, u64)]) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut restored = 0usize;
+        for (id, transfer_size, partial_len) in matches {
+            if *transfer_size == 0 || *partial_len == 0 || *partial_len >= *transfer_size
+                || inner.finalizing.contains(id)
+            {
+                continue;
+            }
+            let Some(entry) = inner.downloads.get_mut(id).and_then(|record| {
+                if !matches!(record.status.as_str(), "running" | "queued")
+                    || record.id != *id
+                    || record.transfer_size != Some(*transfer_size)
+                {
+                    return None;
+                }
+                record.status = "queued".to_owned();
+                record.error = None;
+                record.bytes_downloaded = *partial_len;
+                record.local_path = None;
+                Some((record.id.clone(), record.user.clone(), record.remote_path.clone(), record.size))
+            }) else { continue };
+            if let Some(index) = inner.pending.iter().position(|pending| pending.0 == *id) {
+                inner.pending[index] = entry;
+                // Retain the first position even if a malformed caller had
+                // inserted duplicate entries before startup recovery.
+                let mut seen = false;
+                inner.pending.retain(|pending| {
+                    if pending.0 != *id { return true; }
+                    if seen { false } else { seen = true; true }
+                });
+            } else {
+                inner.pending.push(entry);
+                restored += 1;
+            }
         }
         restored
     }
@@ -1065,6 +1115,7 @@ impl State {
                 remote_path: remote_path.to_owned(),
                 size,
                 expected_size: size,
+                transfer_size: Some(size),
                 status: "queued".to_owned(),
                 bytes_downloaded: 0,
                 local_path: None,
