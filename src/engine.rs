@@ -1261,6 +1261,7 @@ impl Engine {
             "completed_total": self.state.completed_total(),
             "max_active_downloads": self.state.max_active(),
             "last_error": self.state.last_error(),
+            "session_drops": self.state.session_drops(),
         })
     }
 
@@ -1377,6 +1378,7 @@ fn supervise_session(client: &mut Client, state: &Arc<State>) {
         return;
     }
     warn!("сессия потеряна — переподключаюсь");
+    state.record_session_drop();
     match client.connect() {
         Ok(()) => match client.login() {
             Ok(true) => {
