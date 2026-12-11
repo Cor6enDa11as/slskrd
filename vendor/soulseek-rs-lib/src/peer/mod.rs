@@ -1,10 +1,17 @@
 mod download_peer;
+#[cfg(unix)]
+mod partial_identity;
+#[cfg(not(unix))]
+#[path = "partial_identity_unsupported.rs"]
+mod partial_identity;
+pub use partial_identity::{durable_partial_size, resumable_partial};
 pub mod listen;
 pub mod upload_peer;
 
 // Export actor types
 pub use crate::actor::peer_actor::PeerMessage;
 
+pub use download_peer::part_path_for;
 pub use download_peer::part_path_of;
 pub use download_peer::{DownloadError, DownloadPeer};
 

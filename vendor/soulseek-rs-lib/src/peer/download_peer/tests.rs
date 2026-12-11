@@ -336,6 +336,15 @@ fn a_partial_file_resumes_only_for_the_same_transfer() {
         other.filename = filename.into();
         other.size = content.len() as u64;
 
+        // A durable basename binding must not be replaced by a different
+        // peer/path. slskrd isolates requests in per-id directories. A changed
+        // offered size for the SAME peer/path remains supported below.
+        if other.username != original.username || other.filename != original.filename {
+            assert!(PartFile::open(&other).is_err());
+            assert_eq!(std::fs::read(part_of(&original)).unwrap(), b"AAAA");
+            continue;
+        }
+
         let mut part = PartFile::open(&other).unwrap();
         assert_eq!(
             part.written, 0,

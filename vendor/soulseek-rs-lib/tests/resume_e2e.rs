@@ -29,7 +29,7 @@ impl ScratchDir {
         ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create scratch directory");
-        Self(path)
+        Self(fs::canonicalize(path).expect("canonical scratch directory"))
     }
 
     fn path(&self) -> &Path {
@@ -311,12 +311,10 @@ fn an_actual_short_transfer_resumes_opaque_bytes() {
         matches!(status, DownloadStatus::Failed(_))
     });
     assert!(!final_path.exists());
-    let part_path = fs::read_dir(destination.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let part_path = PathBuf::from(soulseek_rs::part_path_for(
+        &control.username, filename, content.len() as u64,
+        destination.path().to_str().unwrap(),
+    ).expect("exact retained partial identity"));
     assert_eq!(
         fs::read(&part_path).expect("read retained partial file"),
         content[..interrupt_at]
@@ -378,12 +376,10 @@ fn a_live_download_pauses_and_resumes_on_the_same_connection() {
         )
     });
 
-    let part_path = fs::read_dir(destination.path())
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let part_path = PathBuf::from(soulseek_rs::part_path_for(
+        &control.username, filename, content.len() as u64,
+        destination.path().to_str().unwrap(),
+    ).expect("exact retained partial identity"));
     assert!(subject.client.pause_download(&control.username, filename));
     let _ = wait_for_status(&statuses, "Paused", |status| {
         matches!(status, DownloadStatus::Paused { .. })

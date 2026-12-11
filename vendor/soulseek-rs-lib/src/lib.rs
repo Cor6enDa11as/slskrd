@@ -35,7 +35,9 @@ pub use actor::server_actor::{PeerAddress, UserMessage};
 pub use client::{CancelHandle, Client, ClientSettings};
 pub use error::{Result, SoulseekRs};
 pub use message::peer::{SharedDirectory, SharedFileEntry};
-pub use peer::{ConnectionType, ParseConnectionTypeError};
+pub use peer::{
+    durable_partial_size, resumable_partial, part_path_for, ConnectionType, ParseConnectionTypeError,
+};
 pub use types::{
     ClientVersion, DownloadStatus, File, Recommendation, RoomEvent, RoomInfo,
     RoomTicker, Search, SearchResult, SessionLoss, SimilarUser, Transfer,

@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
@@ -13,6 +13,10 @@ use crate::trace;
 use crate::types::{Download, DownloadStatus};
 use crate::utils::md5;
 use crate::utils::path::{PART_SUFFIX, expand_tilde};
+use super::partial_identity::{self, Directory};
+#[cfg(all(test, unix))]
+#[path = "download_peer_identity_tests.rs"]
+mod identity_tests;
 
 /// Read in 64 KiB slices: an eighth of the syscalls of the 8 KiB reads before,
 /// and what a fast peer fills per read. slskd reads 256 KiB, Nicotine+ ~50 KiB.
@@ -83,17 +87,48 @@ fn extract_filename_from_path(full_path: &str) -> &str {
 /// `cover.jpg` recur, and resuming another download's partial would put its
 /// bytes at the front of this file.
 fn part_path(final_path: &str, download: &Download) -> String {
+    part_path_for_identity(
+        final_path,
+        &download.username,
+        &download.filename,
+        download.size,
+    )
+}
+
+fn part_path_for_identity(final_path: &str, username: &str, filename: &str, size: u64) -> String {
     // Length prefixes keep field boundaries unambiguous for remote names.
     let identity = format!(
         "{}:{}:{}:{}:{}",
-        download.username.len(),
-        download.username,
-        download.filename.len(),
-        download.filename,
-        download.size
+        username.len(),
+        username,
+        filename.len(),
+        filename,
+        size
     );
     let digest = md5(&identity);
     format!("{final_path}.{}{PART_SUFFIX}", &digest[..8])
+}
+
+pub fn part_path_for(
+    username: &str,
+    filename: &str,
+    size: u64,
+    download_directory: &str,
+) -> Option<String> {
+    let download = Download {
+        username: username.to_owned(),
+        filename: filename.to_owned(),
+        token: 0,
+        size,
+        download_directory: download_directory.to_owned(),
+        status: DownloadStatus::Queued,
+        sender: std::sync::mpsc::channel().0,
+        queue_position: None,
+        metadata: Default::default(),
+    };
+    resolve_download_path(&download)
+        .ok()
+        .map(|path| part_path_for_identity(&path, username, filename, size))
 }
 
 pub fn part_path_of(download: &Download) -> Option<String> {
@@ -142,6 +177,8 @@ fn resolve_download_path(download: &Download) -> Result<String, DownloadError> {
 /// behind what it managed to fetch and the next attempt can pick up from there.
 struct PartFile {
     file: File,
+    directory: Directory,
+    _identity_lock: File,
     path: PathBuf,
     final_path: String,
     written: u64,
@@ -153,25 +190,30 @@ impl PartFile {
         let final_path = resolve_download_path(download)?;
         let path = PathBuf::from(part_path(&final_path, download));
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(DownloadError::FileWriteError)?;
-        }
-
-        // A partial at or past the full size is not a resume point: nothing
-        // is left to ask the peer for.
-        let on_disk = fs::metadata(&path).map_or(0, |m| m.len());
-        let written = if on_disk < download.size { on_disk } else { 0 };
-
-        let file = if written > 0 {
-            OpenOptions::new().append(true).open(&path)
-        } else {
-            File::create(&path)
-        }
-        .map_err(DownloadError::FileWriteError)?;
+        let directory = Directory::open(path.parent().ok_or_else(||
+            DownloadError::FileWriteError(io::Error::other("missing partial parent")))?, true)
+            .map_err(DownloadError::FileWriteError)?;
+        let basename = extract_filename_from_path(&download.filename);
+        let identity_lock = directory.lock(basename).map_err(DownloadError::FileWriteError)?;
+        // Durable identity admission precedes opening the payload and sending
+        // START_DOWNLOAD. Any write/sync/rename failure refuses payload acceptance.
+        partial_identity::admit(&directory, &download.username, &download.filename, download.size)
+            .map_err(DownloadError::FileWriteError)?;
+        let file = directory.partial(path.file_name().unwrap().to_str().unwrap())
+            .map_err(DownloadError::FileWriteError)?;
+        let on_disk = file.metadata().map_err(DownloadError::FileWriteError)?.len();
+        // Preserve vendor retry semantics: full/oversized partials are not
+        // trusted completion evidence and restart from zero after admission.
+        let written = if on_disk < download.size { on_disk } else {
+            file.set_len(0).map_err(DownloadError::FileWriteError)?;
+            0
+        };
+        directory.sync().map_err(DownloadError::FileWriteError)?;
 
         Ok(Self {
             file,
+            directory,
+            _identity_lock: identity_lock,
             path,
             final_path,
             written,
@@ -198,7 +240,7 @@ impl PartFile {
 
     fn discard(self) {
         drop(self.file);
-        let _ = fs::remove_file(self.path);
+        self.directory.remove(self.path.file_name().unwrap().to_str().unwrap());
     }
 
     /// A short transfer is a failure, and the `.part` stays put so the next
@@ -210,9 +252,12 @@ impl PartFile {
                 expected: self.expected,
             });
         }
+        self.file.sync_all().map_err(DownloadError::FileWriteError)?;
         drop(self.file);
-        fs::rename(self.path, &self.final_path)
-            .map_err(DownloadError::FileWriteError)?;
+        self.directory.rename(self.path.file_name().unwrap().to_str().unwrap(),
+            extract_filename_from_path(&self.final_path)).map_err(DownloadError::FileWriteError)?;
+        // Retain the manifest: a stale snapshot must not fall back to some
+        // legacy partial after completion/cancellation or a corrected-size retry.
         Ok(self.final_path)
     }
 }
