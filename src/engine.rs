@@ -200,8 +200,16 @@ fn restore_startup_queue(
 /// fsync a directory so a rename survives process death — the same durability
 /// the vendor applies around its own promotion.
 fn sync_directory(directory: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if SYNC_DIRECTORY_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(std::io::Error::other("injected directory fsync failure"));
+    }
     std::fs::File::open(directory)?.sync_all()
 }
+
+#[cfg(test)]
+static SYNC_DIRECTORY_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// FLAC signature gate keyed on the FINAL name: a partial named
 /// `<name>.<hash>.part` would otherwise bypass `verify_download_sized`'s
@@ -259,7 +267,12 @@ fn salvage_full_size_partials(
             continue;
         }
         let directory = root.join(&record.id);
-        if !directory.is_dir() {
+        // Same symlink hygiene as resume discovery: a symlinked id entry is
+        // not a transfer directory.
+        let Ok(directory_meta) = std::fs::symlink_metadata(&directory) else {
+            continue;
+        };
+        if !directory_meta.is_dir() {
             continue;
         }
         let dir = directory.to_string_lossy().into_owned();
@@ -272,61 +285,70 @@ fn salvage_full_size_partials(
             continue;
         }
         let target = directory.join(tail);
-        let adopted: Option<(std::path::PathBuf, u64)> =
-            match soulseek_rs::salvageable_full_size(&record.user, &record.remote_path, &dir) {
-                // Pre-rename window: the partial holds every byte and the
-                // manifest authenticates it. No basename flock here: the only
-                // writer process died before this point, releasing its lock.
-                Ok(Some(size)) => {
-                    let Some(part) =
-                        soulseek_rs::part_path_for(&record.user, &record.remote_path, size, &dir)
-                    else {
-                        continue;
-                    };
-                    let part = std::path::PathBuf::from(part);
-                    // The partial's own extension is ".part": the FLAC gate
-                    // must be keyed on the final name instead.
-                    if verify_download_sized(&part, size).is_err()
-                        || verify_signature_by_final_name(&part, tail).is_err()
-                    {
-                        continue;
-                    }
-                    if target.exists() {
-                        // Both names present is anomalous: adopt the final
-                        // file if it validates, never overwrite it by rename.
-                        if verify_download_sized(&target, size).is_ok() {
-                            Some((target, size))
-                        } else {
-                            continue;
-                        }
-                    } else if std::fs::rename(&part, &target).is_ok()
-                        && sync_directory(&directory).is_ok()
-                    {
+        let adopted: Option<(std::path::PathBuf, u64)> = match soulseek_rs::salvageable_full_size(
+            &record.user,
+            &record.remote_path,
+            &dir,
+        ) {
+            // Pre-rename window: the partial holds every byte and the
+            // manifest authenticates it. No basename flock here: the only
+            // writer process died before this point, releasing its lock.
+            Ok(Some(size)) => {
+                let Some(part) =
+                    soulseek_rs::part_path_for(&record.user, &record.remote_path, size, &dir)
+                else {
+                    continue;
+                };
+                let part = std::path::PathBuf::from(part);
+                // The partial's own extension is ".part": the FLAC gate
+                // must be keyed on the final name instead.
+                if verify_download_sized(&part, size).is_err()
+                    || verify_signature_by_final_name(&part, tail).is_err()
+                {
+                    continue;
+                }
+                if target.exists() {
+                    // Both names present is anomalous: adopt the final
+                    // file if it validates, never overwrite it by rename.
+                    if verify_download_sized(&target, size).is_ok() {
                         Some((target, size))
                     } else {
                         continue;
                     }
-                }
-                // Post-rename window: the vendor renamed the payload and the
-                // manifest is retained; only the state file missed the news.
-                Ok(None) => {
-                    let manifest_size =
-                        soulseek_rs::durable_partial_size(&record.user, &record.remote_path, &dir)
-                            .ok()
-                            .flatten();
-                    let Some(size) = manifest_size else {
-                        continue;
-                    };
-                    let Ok(meta) = std::fs::metadata(&target) else {
-                        continue;
-                    };
-                    if meta.len() != size || verify_download_sized(&target, size).is_err() {
-                        continue;
+                } else if std::fs::rename(&part, &target).is_err() {
+                    continue;
+                } else {
+                    // The rename already happened: the adoption must not
+                    // hinge on the fsync. A failed dir sync only weakens
+                    // POWER-CUT durability — outside the stated boundary —
+                    // and the next startup re-adopts the same file through
+                    // the post-rename arm. Never orphan a promoted file.
+                    if let Err(error) = sync_directory(&directory) {
+                        warn!("salvage: fsync каталога не удался ({error}); файл уже переименован");
                     }
                     Some((target, size))
                 }
-                Err(_) => continue,
-            };
+            }
+            // Post-rename window: the vendor renamed the payload and the
+            // manifest is retained; only the state file missed the news.
+            Ok(None) => {
+                let manifest_size =
+                    soulseek_rs::durable_partial_size(&record.user, &record.remote_path, &dir)
+                        .ok()
+                        .flatten();
+                let Some(size) = manifest_size else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&target) else {
+                    continue;
+                };
+                if meta.len() != size || verify_download_sized(&target, size).is_err() {
+                    continue;
+                }
+                Some((target, size))
+            }
+            Err(_) => continue,
+        };
         let Some((path, size)) = adopted else {
             continue;
         };
@@ -346,6 +368,11 @@ fn salvage_full_size_partials(
             .unwrap_or(false);
         if committed {
             state.bump_completed();
+            // A crash could leave the id in the persisted pending queue while
+            // its record still said queued/bytes 0. The drain would skip it on
+            // the status guard, but a salvaged record must not linger as queue
+            // filler — prune it with the commit.
+            state.drop_pending(&record.id);
             salvaged += 1;
             info!(
                 "salvage: загрузка {} остановлена после последнего байта — файл сохранён",
