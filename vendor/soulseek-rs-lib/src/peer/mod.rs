@@ -4,7 +4,7 @@ mod partial_identity;
 #[cfg(not(unix))]
 #[path = "partial_identity_unsupported.rs"]
 mod partial_identity;
-pub use partial_identity::{durable_partial_size, resumable_partial};
+pub use partial_identity::{durable_partial_size, resumable_partial, salvageable_full_size};
 pub mod listen;
 pub mod upload_peer;
 

@@ -13,4 +13,5 @@ impl Directory {
 }
 pub fn durable_partial_size(_: &str, _: &str, _: &str) -> io::Result<Option<u64>> { Err(unsupported()) }
 pub fn resumable_partial(_: &str, _: &str, _: Option<u64>, _: &str) -> io::Result<Option<(u64, u64)>> { Err(unsupported()) }
+pub fn salvageable_full_size(_: &str, _: &str, _: &str) -> io::Result<Option<u64>> { Err(unsupported()) }
 pub(super) fn admit(_: &Directory, _: &str, _: &str, _: u64) -> io::Result<()> { Err(unsupported()) }
