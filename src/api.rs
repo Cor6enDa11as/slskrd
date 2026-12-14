@@ -11,7 +11,8 @@ use serde_json::json;
 
 use crate::engine::Engine;
 use slskrd::state::{
-    CancelRequest, DownloadRequest, FetchRequest, SearchHit, SearchRequest, SlskdDownload,
+    CancelRequest, DownloadRequest, FetchRequest, FolderEntry, FolderOrder, SearchHit,
+    SearchRequest, SlskdDownload,
 };
 
 #[derive(Clone)]
@@ -21,6 +22,59 @@ struct ApiState {
 }
 
 /// Test seam invokes the actual private handlers, never a replacement policy.
+#[cfg(test)]
+pub(crate) mod folder_test_seams {
+    pub(crate) use super::{user_folder_contents, user_folder_order, user_folders};
+    use crate::engine::Engine;
+    use axum::extract::{Path, Query, State};
+    use axum::http::HeaderMap;
+    use axum::response::Response;
+    use axum::Json;
+    use std::sync::Arc;
+
+    pub(crate) fn folder_test_state(engine: Arc<Engine>) -> State<super::ApiState> {
+        State(super::ApiState {
+            engine,
+            token: None,
+        })
+    }
+
+    /// GET /api/users/:name/folders — тот самый хендлер, сырой ответ.
+    pub(crate) async fn folders_endpoint(engine: Arc<Engine>, user: String) -> Response {
+        user_folders(folder_test_state(engine), HeaderMap::new(), Path(user)).await
+    }
+
+    /// GET /api/users/:name/folders/contents?folder=… — тот самый хендлер.
+    pub(crate) async fn folder_contents_endpoint(
+        engine: Arc<Engine>,
+        user: String,
+        folder: String,
+    ) -> Response {
+        user_folder_contents(
+            folder_test_state(engine),
+            HeaderMap::new(),
+            Path(user),
+            Query(super::FolderContentsQuery { folder }),
+        )
+        .await
+    }
+
+    /// POST /api/users/:name/folder-order — тот самый хендлер.
+    pub(crate) async fn folder_order_endpoint(
+        engine: Arc<Engine>,
+        user: String,
+        folder: String,
+    ) -> Response {
+        user_folder_order(
+            folder_test_state(engine),
+            HeaderMap::new(),
+            Path(user),
+            Json(super::FolderOrderRequest { folder }),
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 pub(crate) async fn lifecycle_test_request(
     engine: Arc<Engine>,
@@ -100,6 +154,12 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/downloads/:id/retry", post(retry_download))
         .route("/api/searches", post(search))
         .route("/api/fetch", post(fetch))
+        .route("/api/users/:name/folders", get(user_folders))
+        .route(
+            "/api/users/:name/folders/contents",
+            get(user_folder_contents),
+        )
+        .route("/api/users/:name/folder-order", post(user_folder_order))
         .with_state(state)
 }
 
@@ -806,5 +866,155 @@ async fn retry_download(
             )
                 .into_response()
         }
+    }
+}
+
+// ── папки пира (роадмап №2) ────────────────────────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+struct FolderContentsQuery {
+    folder: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FolderOrderRequest {
+    folder: String,
+}
+
+/// Сводка каталога для ответа: сами файлы не входят — полный листинг пира
+/// бывает огромным, детали одной папки тянут `/folders/contents`.
+fn folder_summary(entry: FolderEntry) -> serde_json::Value {
+    json!({
+        "name": entry.name,
+        "file_count": entry.files.len(),
+        "total_bytes": entry.files.iter().map(|f| f.size).sum::<u64>(),
+    })
+}
+
+/// `GET /api/users/:name/folders` — верхний уровень расшаренного каталога
+/// пира: имена папок, число файлов и суммарный объём, без файлов.
+pub(crate) async fn user_folders(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let user = user.trim().to_owned();
+    if user.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужно имя пира"})),
+        )
+            .into_response();
+    }
+    match state.engine.browse(user.clone()).await {
+        Ok(folders) => {
+            let total = folders.len();
+            let list: Vec<_> = folders.into_iter().map(folder_summary).collect();
+            Json(json!({
+                "user": user,
+                "folders": list,
+                "returned": list.len(),
+                "total": total,
+            }))
+            .into_response()
+        }
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error, "code": "browse_failed", "retryable": true})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/users/:name/folders/contents?folder=…` — файлы одной папки:
+/// имя, размер и объявленные пиром атрибуты (битрейт/длительность).
+pub(crate) async fn user_folder_contents(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+    Query(query): Query<FolderContentsQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let user = user.trim().to_owned();
+    let folder = query.folder.trim().to_owned();
+    if user.is_empty() || folder.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужны имя пира и folder"})),
+        )
+            .into_response();
+    }
+    match state
+        .engine
+        .folder_contents(user.clone(), folder.clone())
+        .await
+    {
+        Ok(entry) => Json(json!({"user": user, "folder": entry})).into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error, "code": "folder_contents_failed", "retryable": true})),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/users/:name/folder-order` — заказ целой папки одним шагом.
+/// Частичный успех — не ошибка: ответ несёт счётчики (ordered/already_active/
+/// failed) и id созданных загрузок; Err движка значит «не стартовало ничего».
+pub(crate) async fn user_folder_order(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+    Json(request): Json<FolderOrderRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let user = user.trim().to_owned();
+    let folder = request.folder.trim().to_owned();
+    if user.is_empty() || folder.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужны имя пира и folder"})),
+        )
+            .into_response();
+    }
+    match state.engine.download_folder(user.clone(), folder).await {
+        Ok(order) => {
+            let FolderOrder {
+                folder,
+                total_files,
+                audio_files,
+                ordered,
+                already_active,
+                failed,
+                download_ids,
+                last_error,
+            } = order;
+            Json(json!({
+                "ok": ordered > 0 || already_active > 0,
+                "user": user,
+                "folder": folder,
+                "total_files": total_files,
+                "audio_files": audio_files,
+                "ordered": ordered,
+                "already_active": already_active,
+                "failed": failed,
+                "download_ids": download_ids,
+                "last_error": last_error,
+                "next": "/api/downloads",
+            }))
+            .into_response()
+        }
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error, "code": "folder_order_failed", "retryable": true})),
+        )
+            .into_response(),
     }
 }

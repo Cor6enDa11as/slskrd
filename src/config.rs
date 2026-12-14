@@ -38,6 +38,11 @@ pub struct Config {
     pub remote_queue_timeout_seconds: u64,
     #[serde(default = "default_search_timeout")]
     pub search_timeout_seconds: u64,
+    /// Бюджет ожидания листинга/содержимого папки от пира: подключение к
+    /// чужому пир-каналу плюс передача листинга могут занять заметно дольше
+    /// поиска; офлайн-пир ответит тишиной и упрётся в этот потолок.
+    #[serde(default = "default_browse_timeout")]
+    pub browse_timeout_seconds: u64,
 }
 
 fn default_http_bind() -> String {
@@ -66,6 +71,9 @@ fn default_remote_queue_timeout() -> u64 {
 }
 fn default_search_timeout() -> u64 {
     15
+}
+fn default_browse_timeout() -> u64 {
+    90
 }
 
 impl Config {
