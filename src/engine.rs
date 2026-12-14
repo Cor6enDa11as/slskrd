@@ -170,7 +170,7 @@ fn discover_resumable_partials(
                 return None;
             }
             let directory = directory_path.to_string_lossy();
-            let (size, partial_len) = soulseek_rs::resumable_partial(
+            let (size, partial_len) = crate::partial_identity::resumable_partial(
                 &record.user,
                 &record.remote_path,
                 record.transfer_size,
@@ -306,70 +306,77 @@ fn salvage_full_size_partials(
             continue;
         }
         let target = directory.join(tail);
-        let adopted: Option<(std::path::PathBuf, u64)> = match soulseek_rs::salvageable_full_size(
-            &record.user,
-            &record.remote_path,
-            &dir,
-        ) {
-            // Pre-rename window: the partial holds every byte and the
-            // manifest authenticates it. No basename flock here: the only
-            // writer process died before this point, releasing its lock.
-            Ok(Some(size)) => {
-                let Some(part) =
-                    soulseek_rs::part_path_for(&record.user, &record.remote_path, size, &dir)
-                else {
-                    continue;
-                };
-                let part = std::path::PathBuf::from(part);
-                // The partial's own extension is ".part": the FLAC gate
-                // must be keyed on the final name instead.
-                if verify_download_sized(&part, size).is_err()
-                    || verify_signature_by_final_name(&part, tail).is_err()
-                {
-                    continue;
-                }
-                if target.exists() {
-                    // Both names present is anomalous: adopt the final
-                    // file if it validates, never overwrite it by rename.
-                    if verify_download_sized(&target, size).is_ok() {
-                        Some((target, size))
-                    } else {
+        let adopted: Option<(std::path::PathBuf, u64)> =
+            match crate::partial_identity::salvageable_full_size(
+                &record.user,
+                &record.remote_path,
+                &dir,
+            ) {
+                // Pre-rename window: the partial holds every byte and the
+                // manifest authenticates it. No basename flock here: the only
+                // writer process died before this point, releasing its lock.
+                Ok(Some(size)) => {
+                    let Some(part) = crate::partial_identity::part_path_for(
+                        &record.user,
+                        &record.remote_path,
+                        size,
+                        &dir,
+                    ) else {
+                        continue;
+                    };
+                    let part = std::path::PathBuf::from(part);
+                    // The partial's own extension is ".part": the FLAC gate
+                    // must be keyed on the final name instead.
+                    if verify_download_sized(&part, size).is_err()
+                        || verify_signature_by_final_name(&part, tail).is_err()
+                    {
                         continue;
                     }
-                } else if std::fs::rename(&part, &target).is_err() {
-                    continue;
-                } else {
-                    // The rename already happened: the adoption must not
-                    // hinge on the fsync. A failed dir sync only weakens
-                    // POWER-CUT durability — outside the stated boundary —
-                    // and the next startup re-adopts the same file through
-                    // the post-rename arm. Never orphan a promoted file.
-                    if let Err(error) = sync_directory(&directory) {
-                        warn!("salvage: fsync каталога не удался ({error}); файл уже переименован");
+                    if target.exists() {
+                        // Both names present is anomalous: adopt the final
+                        // file if it validates, never overwrite it by rename.
+                        if verify_download_sized(&target, size).is_ok() {
+                            Some((target, size))
+                        } else {
+                            continue;
+                        }
+                    } else if std::fs::rename(&part, &target).is_err() {
+                        continue;
+                    } else {
+                        // The rename already happened: the adoption must not
+                        // hinge on the fsync. A failed dir sync only weakens
+                        // POWER-CUT durability — outside the stated boundary —
+                        // and the next startup re-adopts the same file through
+                        // the post-rename arm. Never orphan a promoted file.
+                        if let Err(error) = sync_directory(&directory) {
+                            warn!("salvage: fsync каталога не удался ({error}); файл уже переименован");
+                        }
+                        Some((target, size))
+                    }
+                }
+                // Post-rename window: the vendor renamed the payload and the
+                // manifest is retained; only the state file missed the news.
+                Ok(None) => {
+                    let manifest_size = crate::partial_identity::durable_partial_size(
+                        &record.user,
+                        &record.remote_path,
+                        &dir,
+                    )
+                    .ok()
+                    .flatten();
+                    let Some(size) = manifest_size else {
+                        continue;
+                    };
+                    let Ok(meta) = std::fs::metadata(&target) else {
+                        continue;
+                    };
+                    if meta.len() != size || verify_download_sized(&target, size).is_err() {
+                        continue;
                     }
                     Some((target, size))
                 }
-            }
-            // Post-rename window: the vendor renamed the payload and the
-            // manifest is retained; only the state file missed the news.
-            Ok(None) => {
-                let manifest_size =
-                    soulseek_rs::durable_partial_size(&record.user, &record.remote_path, &dir)
-                        .ok()
-                        .flatten();
-                let Some(size) = manifest_size else {
-                    continue;
-                };
-                let Ok(meta) = std::fs::metadata(&target) else {
-                    continue;
-                };
-                if meta.len() != size || verify_download_sized(&target, size).is_err() {
-                    continue;
-                }
-                Some((target, size))
-            }
-            Err(_) => continue,
-        };
+                Err(_) => continue,
+            };
         let Some((path, size)) = adopted else {
             continue;
         };
@@ -441,9 +448,13 @@ mod resume_discovery_tests {
         let root = test_root("startup");
         let dir = root.join("resume");
         std::fs::create_dir_all(&dir).unwrap();
-        let partial =
-            soulseek_rs::part_path_for("peer", "music\\song.flac", 100, &dir.to_string_lossy())
-                .unwrap();
+        let partial = crate::partial_identity::part_path_for(
+            "peer",
+            "music\\song.flac",
+            100,
+            &dir.to_string_lossy(),
+        )
+        .unwrap();
         std::fs::write(&partial, vec![7u8; 40]).unwrap();
         let mut state = State::default();
         state.put_download(record("resume", "running", 40, Some(100)));
@@ -492,9 +503,13 @@ mod resume_discovery_tests {
             std::env::temp_dir().join(format!("slskrd-resume-discovery-{}", uuid::Uuid::new_v4()));
         let dir = root.join("active");
         std::fs::create_dir_all(&dir).unwrap();
-        let partial =
-            soulseek_rs::part_path_for("peer", "music\\song.flac", 100, &dir.to_string_lossy())
-                .unwrap();
+        let partial = crate::partial_identity::part_path_for(
+            "peer",
+            "music\\song.flac",
+            100,
+            &dir.to_string_lossy(),
+        )
+        .unwrap();
         std::fs::write(&partial, vec![1u8; 40]).unwrap();
         let found = discover_resumable_partials(
             root.to_str().unwrap(),
@@ -510,9 +525,13 @@ mod resume_discovery_tests {
             std::env::temp_dir().join(format!("slskrd-resume-discovery-{}", uuid::Uuid::new_v4()));
         let dir = root.join("active");
         std::fs::create_dir_all(&dir).unwrap();
-        let partial =
-            soulseek_rs::part_path_for("peer", "music\\song.flac", 100, &dir.to_string_lossy())
-                .unwrap();
+        let partial = crate::partial_identity::part_path_for(
+            "peer",
+            "music\\song.flac",
+            100,
+            &dir.to_string_lossy(),
+        )
+        .unwrap();
         std::fs::write(&partial, vec![1u8; 100]).unwrap();
         assert!(discover_resumable_partials(
             root.to_str().unwrap(),
@@ -608,7 +627,7 @@ impl Engine {
             .iter()
             .filter_map(|(id, size, _)| {
                 let directory = std::path::Path::new(&config.download_dir).join(id);
-                soulseek_rs::part_path_for(
+                crate::partial_identity::part_path_for(
                     &state.download(id)?.user,
                     &state.download(id)?.remote_path,
                     *size,
@@ -1697,6 +1716,18 @@ fn start_download_claimed(
         fail_start(state, store, &id, &reason);
         reason
     })?;
+    // ⛔ Durable admission ДО START_DOWNLOAD (как делал вендорский фикс):
+    // манифест идентичности пишется и fsync-ится с отказом передачи при любой
+    // ошибке; иначе resume/salvage после рестарта потеряли бы доказательство.
+    // Апстрим 22.0.0 эту защиту не содержит — она перенесена в наш
+    // partial_identity и вызывается здесь, на границе старта передачи.
+    if let Err(error) =
+        crate::partial_identity::admit_transfer(&transfer_dir, user, remote_path, vendor_size)
+    {
+        let reason = format!("durable admission: {error}");
+        fail_start(state, store, &id, &reason);
+        return Err(reason);
+    }
     let (_download, updates) = match client.download(
         remote_path.to_owned(),
         user.to_owned(),
@@ -1716,6 +1747,13 @@ fn start_download_claimed(
 
     let state_for_updates = state.clone();
     let id_for_updates = id.clone();
+    // ⛔ Пир вправе поправить каталожный размер офертой; вендор считает .part
+    // по РЕАЛЬНОМУ размеру, а наш манифест идентичности писался по стартовому
+    // (см. запись «The vendor uses that corrected value in the .part identity»
+    // ниже). Без перезаписи манифеста resume после рестарта искал бы .part
+    // не того размера — регресс: first_transfer_persists_corrected_identity.
+    let user_for_updates = user.to_owned();
+    let path_for_updates = remote_path.to_owned();
     // Каталог стока нужен потоку watcher'а: по нему проверяется, что файл
     // действительно лёг на диск (единственное доказательство приёмки).
     let download_dir = transfer_dir;
@@ -1730,6 +1768,7 @@ fn start_download_claimed(
             let _ = persist_state(&state_for_updates, &store_for_updates);
             // История не растёт бесконечно: держим последние 200 записей.
             state_for_updates.trim_history(200);
+            let mut admitted_size = vendor_size;
             while let Ok(status) = updates.recv() {
                 match status {
                     DownloadStatus::Queued => state_for_updates.note_remote_queued(&id_for_updates),
@@ -1767,6 +1806,26 @@ fn start_download_claimed(
                                 }
                             }
                         });
+                        // Поправка манифеста под размер из оферты: вендор уже
+                        // пишет .part по этой величине, поэтому идентичность на
+                        // диске должна совпадать. Пишем один раз на изменение
+                        // размера; отказ манифеста передачу не рвёт (vendor
+                        // уже качает), но resume/salvage без него не сработают —
+                        // поэтому это warn, а не silent.
+                        if total_bytes > 0 && total_bytes != admitted_size {
+                            admitted_size = total_bytes;
+                            if let Err(error) = crate::partial_identity::admit_transfer(
+                                &download_dir,
+                                &user_for_updates,
+                                &path_for_updates,
+                                total_bytes,
+                            ) {
+                                warn!(
+                                    "манифест идентичности для {} не обновлён под размер {}: {error}",
+                                    id_for_updates, total_bytes
+                                );
+                            }
+                        }
                         state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
                     }
                     DownloadStatus::Paused {
