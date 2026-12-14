@@ -456,7 +456,8 @@ server.registerTool(
   {
     title: "Peer folder listing",
     description:
-      "Top level of a peer's shared catalog: folder names with file counts and total bytes, " +
+      "The peer's full shared listing grouped by directory — the whole tree " +
+      "browse returns, not only top level: folder names with file counts and total bytes, " +
       "without individual files. Step 1 of album browsing — open one folder exactly by name " +
       "with slskrd_folder_contents. The call blocks until the peer answers or the daemon's " +
       "browse timeout expires (offline peers therefore cost the full wait, tens of seconds).",
@@ -526,8 +527,10 @@ server.registerTool(
       "Start downloads for every audio file in one peer folder. Partial success is NOT an " +
       "error: the reply carries ordered / already_active / failed counters and the ids of " +
       "created downloads, so `ordered` may be 0 with already_active>0 when some transfers " +
-      "run already. Total `ok:false` (nothing started) surfaces as a daemon error with " +
-      "code folder_order_failed, retryable.",
+      "run already. A folder whose listing has NO audio files (empty listing, only " +
+      "covers/cues/logs) is an error with code no_audio_files, retryable:false — repeating " +
+      "the same order will not help. Nothing started because every start failed is code " +
+      "folder_order_failed, retryable.",
     inputSchema: {
       user: z.string().describe("Peer username"),
       folder: z
@@ -544,8 +547,10 @@ server.registerTool(
       const result = body as Json;
       const ids = Array.isArray(result.download_ids) ? result.download_ids : [];
       return success({
-        ok: true,
+        // Спред первым: ok выше — факт этого вызова (сюда попадает только
+        // ok:true демона), а не мёртвый литерал, который тело перетирает.
         ...result,
+        ok: true,
         next_tool: "slskrd_downloads",
         next_args: { only_active: true },
         hint:

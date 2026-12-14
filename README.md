@@ -92,7 +92,7 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | GET | `/api/downloads` | all downloads |
 | GET | `/api/downloads/{id}` | one download |
 | DELETE | `/api/downloads/{id}` | cancel |
-| GET | `/api/users/{name}/folders` | peer catalog summary: folder names, file counts, total bytes |
+| GET | `/api/users/{name}/folders` | peer catalog: every directory of the browse listing (full tree), file counts, total bytes |
 | GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration) |
 | POST | `/api/users/{name}/folder-order` | `{"folder": "..."}` — queue every audio file of the folder |
 
@@ -100,7 +100,9 @@ Browse-family calls wait for the peer until `browse_timeout_seconds` (default 90
 answer `503 {"code": "browse_failed"|"folder_contents_failed"|"folder_order_failed",
 "retryable": true}` when it stays silent. `folder-order` with a working peer is partial
 success by design: the reply carries `ordered` / `already_active` / `failed` counters
-and the ids of the downloads it created.
+and the ids of the downloads it created. A folder whose listing holds no audio files
+(empty listing, covers/cues only) answers `400 {"code": "no_audio_files",
+"retryable": false}` — repeating the same order will not help.
 
 ## Shared paths and audio metadata
 

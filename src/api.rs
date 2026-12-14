@@ -891,8 +891,9 @@ fn folder_summary(entry: FolderEntry) -> serde_json::Value {
     })
 }
 
-/// `GET /api/users/:name/folders` — верхний уровень расшаренного каталога
-/// пира: имена папок, число файлов и суммарный объём, без файлов.
+/// `GET /api/users/:name/folders` — ВСЕ каталоги расшаренного листинга пира
+/// (полное дерево, которое возвращает browse, а не только верхний уровень):
+/// имена папок, число файлов и суммарный объём, без файлов.
 pub(crate) async fn user_folders(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -941,14 +942,15 @@ pub(crate) async fn user_folder_contents(
         return unauthorized();
     }
     let user = user.trim().to_owned();
-    let folder = query.folder.trim().to_owned();
-    if user.is_empty() || folder.is_empty() {
+    // folder — вербатим, как и в folder-order: края значимы (ревью Gemini).
+    if user.is_empty() || query.folder.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "нужны имя пира и folder"})),
         )
             .into_response();
     }
+    let folder = query.folder;
     match state
         .engine
         .folder_contents(user.clone(), folder.clone())
@@ -965,7 +967,8 @@ pub(crate) async fn user_folder_contents(
 
 /// `POST /api/users/:name/folder-order` — заказ целой папки одним шагом.
 /// Частичный успех — не ошибка: ответ несёт счётчики (ordered/already_active/
-/// failed) и id созданных загрузок; Err движка значит «не стартовало ничего».
+/// failed) и id созданных загрузок; Err движка значит «не стартовало ничего»
+/// (503 folder_order_failed), папка без аудиофайлов — 400 no_audio_files.
 pub(crate) async fn user_folder_order(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -976,45 +979,126 @@ pub(crate) async fn user_folder_order(
         return unauthorized();
     }
     let user = user.trim().to_owned();
-    let folder = request.folder.trim().to_owned();
-    if user.is_empty() || folder.is_empty() {
+    // Имя папки идёт ВЕРБАТИМ (MCP обещает «exact spelling»): пробелы по
+    // краям значимы, режем их только для проверки пустоты (ревью Gemini).
+    if user.is_empty() || request.folder.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "нужны имя пира и folder"})),
         )
             .into_response();
     }
+    let folder = request.folder;
     match state.engine.download_folder(user.clone(), folder).await {
-        Ok(order) => {
-            let FolderOrder {
-                folder,
-                total_files,
-                audio_files,
-                ordered,
-                already_active,
-                failed,
-                download_ids,
-                last_error,
-            } = order;
-            Json(json!({
-                "ok": ordered > 0 || already_active > 0,
-                "user": user,
-                "folder": folder,
-                "total_files": total_files,
-                "audio_files": audio_files,
-                "ordered": ordered,
-                "already_active": already_active,
-                "failed": failed,
-                "download_ids": download_ids,
-                "last_error": last_error,
-                "next": "/api/downloads",
-            }))
-            .into_response()
-        }
+        Ok(order) => folder_order_response(user, order),
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": error, "code": "folder_order_failed", "retryable": true})),
         )
             .into_response(),
+    }
+}
+
+/// Тело folder-order из готового FolderOrder — выделено отдельно под регресс:
+/// нулевые счётчики обязаны давать 400 no_audio_files, а не «успех» с
+/// ok:false (ревью Qwen/Gemini/ChatGPT), всё остальное — прежний контракт.
+pub(crate) fn folder_order_response(user: String, order: FolderOrder) -> Response {
+    let FolderOrder {
+        folder,
+        total_files,
+        audio_files,
+        ordered,
+        already_active,
+        failed,
+        download_ids,
+        last_error,
+    } = order;
+    // Папка без аудиофайлов (пустой листинг, только обложки/.cue) — НЕ успех
+    // и НЕ folder_order_failed: это неповторяемый исход, повтор тем же
+    // запросом снова даст нули. Раньше уезжал 200 с ok:false без кода, а
+    // MCP обещал folder_order_failed (ревью Qwen/Gemini/ChatGPT).
+    if ordered == 0 && already_active == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("в папке «{folder}» нет аудиофайлов — заказывать нечего"),
+                "code": "no_audio_files",
+                "retryable": false,
+                "user": user,
+                "folder": folder,
+                "total_files": total_files,
+                "audio_files": audio_files,
+                "failed": failed,
+                "last_error": last_error,
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "user": user,
+        "folder": folder,
+        "total_files": total_files,
+        "audio_files": audio_files,
+        "ordered": ordered,
+        "already_active": already_active,
+        "failed": failed,
+        "download_ids": download_ids,
+        "last_error": last_error,
+        "next": "/api/downloads",
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod folder_order_response_tests {
+    use super::*;
+
+    fn order(ordered: usize, already_active: usize, failed: usize) -> FolderOrder {
+        FolderOrder {
+            folder: "music\\\\Korn".into(),
+            total_files: 4,
+            audio_files: 2,
+            ordered,
+            already_active,
+            failed,
+            download_ids: (0..ordered).map(|i| format!("id-{i}")).collect(),
+            last_error: (failed > 0).then(|| "пир отказал".to_owned()),
+        }
+    }
+
+    async fn body(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Раньше эта ветка возвращала 200 с ok:false и без кода, а MCP обещал
+    /// folder_order_failed — агент крутил «retryable» повтор, которому помощи
+    /// нет (ревью Qwen/Gemini/ChatGPT). Теперь — неповторяемый 400 с кодом.
+    #[tokio::test]
+    async fn no_started_downloads_is_non_retryable_no_audio_files() {
+        let response = folder_order_response("peer".into(), order(0, 0, 0));
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body(response).await;
+        assert_eq!(body["code"], "no_audio_files");
+        assert_eq!(body["retryable"], false);
+        assert_eq!(body["audio_files"], 2, "папка была, аудио в ней не было");
+    }
+
+    /// Частичный успех не изменился: созданные — ok:true, переиспользованные
+    /// — тоже (already_active>0 при ordered=0).
+    #[tokio::test]
+    async fn created_and_already_active_both_answer_ok_true() {
+        for (ordered, already_active) in [(2usize, 0usize), (0, 1)] {
+            let response = folder_order_response("peer".into(), order(ordered, already_active, 0));
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body(response).await;
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["ordered"], ordered);
+            assert_eq!(body["already_active"], already_active);
+            assert_eq!(body["next"], "/api/downloads");
+        }
     }
 }

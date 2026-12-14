@@ -1203,12 +1203,16 @@ fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) 
 }
 
 /// Аудио-расширение? Один список для поиска и заказа папок: менять — только
-/// здесь (регресс `folder_audio_filter` фиксирует состав).
+/// здесь (регресс `is_audio_file_filters_folder_order_candidates` фиксирует
+/// состав). `.wav` — такой же несжатый PCM, как включённые `.aiff` (ревью
+/// Qwen); `.ape`/`.wv`/`.dsf` не добавлены сознательно — в обмене редкость.
 fn is_audio_file(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    [".flac", ".mp3", ".m4a", ".aiff", ".aif", ".ogg", ".opus"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".flac", ".mp3", ".m4a", ".aiff", ".aif", ".ogg", ".opus", ".wav",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 /// Полный удалённый путь файла внутри папки пира. Soulseek-пути с
@@ -1243,6 +1247,12 @@ fn folder_entries(directories: Vec<soulseek_rs::SharedDirectory>) -> Vec<FolderE
 /// Запрос листинга пиру + ожидание асинхронного ответа: `browse_user` и
 /// `request_folder_contents` возвращаются сразу, ответ забирается `take_*`.
 /// Офлайн-пир ответит тишиной — упрёмся в потолок с внятной причиной.
+///
+/// ⛔ Перед запросом ДРЕНИРУЕМ аккумулятор: ответ вендор хранит до TTL (10 мин)
+/// и после нашего таймаута он ещё может прийти и остаться лежать под ключом
+/// этого пира. Без дрена первый же `take()` на новом запросе вернул бы
+/// запоздалый листинг прошлой операции как свежий (ревью Qwen). Здесь же один
+/// поток-актор, так что конкурирующих читателей аккумулятора нет.
 fn wait_peer_listing<R, T>(
     client: &mut Client,
     request: R,
@@ -1257,6 +1267,7 @@ where
     T: Fn(&Client) -> Option<Vec<soulseek_rs::SharedDirectory>>,
 {
     operation.check()?;
+    let _stale = take(client);
     request(client)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
