@@ -66,10 +66,83 @@ fn is_audio_file_filters_folder_order_candidates() {
         "booklet.m4a",
         "x.OGG",
         "y.opus",
+        "audio.wav",
     ] {
         assert!(is_audio_file(name), "{name} должен считаться аудио");
     }
     for name in ["cover.jpg", "notes.txt", "cue.cue", "playlist.m3u"] {
         assert!(!is_audio_file(name), "{name} не аудио");
     }
+}
+
+/// Дренаж прошлого ответа обязан случиться ДО отправки нового запроса:
+/// аккумулятор вендора переживает наш таймаут (TTL 10 мин), и первый же
+/// take() без дрена вернул бы запоздалый листинг прошлой операции как
+/// свежий (ревью Qwen).
+#[test]
+fn wait_peer_listing_drains_before_request() {
+    let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
+    let control = WorkerControl::default();
+    let operation = Operation {
+        control: &control,
+        request: None,
+    };
+    let drains = std::cell::Cell::new(0usize);
+    let seen_at_request = std::cell::Cell::new(None::<usize>);
+    let result = wait_peer_listing(
+        &mut client,
+        |_c| {
+            seen_at_request.set(Some(drains.get()));
+            Err("стоп".into())
+        },
+        |_c| {
+            drains.set(drains.get() + 1);
+            None
+        },
+        "peer",
+        "листинг",
+        std::time::Duration::from_millis(200),
+        &operation,
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        seen_at_request.get(),
+        Some(1),
+        "запрос ушёл ровно после одного дрена, не раньше и не позже"
+    );
+    assert_eq!(drains.get(), 1, "дренаж только один: перед запросом");
+}
+
+/// Дренированный хвост НЕ выдаётся за ответ: он отбрасывается, а свежий
+/// результат приходит только из новой пары «запрос → take».
+#[test]
+fn wait_peer_listing_discards_drained_stale_answer() {
+    let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
+    let control = WorkerControl::default();
+    let operation = Operation {
+        control: &control,
+        request: None,
+    };
+    let scripted = std::cell::RefCell::new(vec![
+        Some(vec![SharedDirectory {
+            name: "old\\\\album".into(),
+            files: vec![],
+        }]),
+        None,
+        Some(vec![SharedDirectory {
+            name: "new\\\\album".into(),
+            files: vec![],
+        }]),
+    ]);
+    let result = wait_peer_listing(
+        &mut client,
+        |_| Ok(()),
+        |_c| scripted.borrow_mut().remove(0),
+        "peer",
+        "листинг",
+        std::time::Duration::from_secs(2),
+        &operation,
+    );
+    let directories = result.expect("свежий ответ должен приехать");
+    assert_eq!(directories[0].name, "new\\\\album");
 }
