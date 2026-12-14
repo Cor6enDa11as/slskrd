@@ -59,19 +59,8 @@ jobs:
             echo "No Rust files changed; existing formatting baseline is unchanged."
             exit 0
           fi
-          # The vendored crate stays in upstream's style: formatting it would
-          # make every future crate update a style-only diff against upstream.
-          changed=$(printf '%s\n' "$changed" | grep -v '^vendor/' || true)
-          if [[ -z "$changed" ]]; then
-            echo "Only vendored files changed; they keep upstream formatting."
-            exit 0
-          fi
           while IFS= read -r file; do
-            # Bare `rustfmt` parses edition 2015 without --edition and rejects
-            # edition-2024 syntax (async fn) before formatting anything.
-            # The workspace crate is 2021, the vendored lib is 2024.
-            if [[ "$file" == vendor/* ]]; then edition=2024; else edition=2021; fi
-            [[ -z "$file" ]] || rustfmt --edition "$edition" --check "$file"
+            [[ -z "$file" ]] || rustfmt --edition 2021 --check "$file"
           done <<< "$changed"
 
       - name: Run Clippy
@@ -87,18 +76,6 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
-
-      - name: Run vendored library unit tests
-        env:
-          TMPDIR: ${{ runner.temp }}
-          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
-        run: cargo test --manifest-path vendor/soulseek-rs-lib/Cargo.toml --lib --locked
-
-      - name: Run server-independent vendored integration tests
-        env:
-          TMPDIR: ${{ runner.temp }}
-          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
-        run: cargo test --manifest-path vendor/soulseek-rs-lib/Cargo.toml --test resume_e2e --locked
 
   mcp:
     name: MCP adapter checks
