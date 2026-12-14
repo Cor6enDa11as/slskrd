@@ -363,7 +363,9 @@ function renderDownloads(items) {
     const progSig = [d.bytes_downloaded || 0, d.size || 0].join("\u0001");
     let tr = dlRows.querySelector('tr[data-id="' + CSS.escape(id) + '"]');
     if (!tr) {
-      if (!moving) {
+      // Создание — ровно когда не мешаем указателю; при взаимодействии
+      // запись дождётся следующего тика (иначе строка прыгнет под курсором).
+      if (moving) {
         tr = document.createElement("tr");
         tr.dataset.id = id;
         tr.innerHTML = rowCells(d);
