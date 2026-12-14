@@ -305,38 +305,75 @@ dlFilter.addEventListener("change", () => { lastData = ""; });
 dlText.addEventListener("input", () => { lastData = ""; });
 dlActiveFirst.addEventListener("change", () => { lastData = ""; });
 
+/* SORT-CORE-BEGIN */
+// Чистая сортировка: исполняется тестом (web.rs, node). Правки только по
+// поведению; строки между маркерами читает cargo test.
+// Свежие сверху: API отдаёт по возрастанию created_at («новейшие последними» —
+// контракт /api/downloads и MCP), морда сортирует сама и не полагается на порядок.
+// Тайбрейк по id — в ПОРЯДКЕ КОДОВЫХ ТОЧЕК, как cmp() на сервере: локализуемое
+// сравнение строк добавляет ICU-коллацию и может разойтись с байт-порядком UUID.
+function newestFirst(a, b) {
+  const byDate = (b.created_at || 0) - (a.created_at || 0);
+  if (byDate) return byDate;
+  const bi = String(b.id), ai = String(a.id);
+  return bi < ai ? -1 : bi > ai ? 1 : 0;
+}
+// Ранг «активные сверху»; Array#sort стабилен (ES2019+) — внутри ранга
+// сохраняется «свежие сверху» от newestFirst.
+function rankActiveFirst(d) {
+  return d.status === "running" ? 0 : d.status === "queued" ? 1 : 3;
+}
+/* SORT-CORE-END */
+
+// Перестановка строк гонится с кликом: тик вставляет новую запись сверху и
+// сдвигает все строки вниз; тик между mousedown и mouseup цели click уже
+// в другую строку (делегат теряет кнопку на tbody). Пока указатель занят
+// пользователем таблицей, новые записи ждут его отпускания.
+let dlInteraction = false;
+dlRows.addEventListener("pointerdown", () => { dlInteraction = true; }, { passive: true });
+addEventListener("pointerup", () => { dlInteraction = false; }, { passive: true });
+addEventListener("pointercancel", () => { dlInteraction = false; }, { passive: true });
+
 function renderDownloads(items) {
   const fl = dlFilter.value, text = dlText.value.trim().toLowerCase();
   const filtered = items.filter((d) =>
     (fl === "all" || d.status === fl) &&
     (!text || (String(d.remote_path) + " " + String(d.user)).toLowerCase().includes(text)));
-  // Свежие сверху: API отдаёт по возрастанию created_at («новейшие последними» —
-  // контракт /api/downloads и MCP), морда сортирует сама и не полагается на порядок.
-  // Тайбрейк по id — детерминированный порядок при равных created_at.
-  let rows = filtered.sort((a, b) =>
-    (b.created_at || 0) - (a.created_at || 0) || String(b.id).localeCompare(String(a.id)));
+  let rows = filtered.sort(newestFirst);
   if (dlActiveFirst.checked) {
-    // Стабильная сортировка: внутри одного ранга сохраняется «свежие сверху».
-    const rank = (d) => (d.status === "running" ? 0 : d.status === "queued" ? 1 : 3);
-    rows = rows.slice().sort((a, b) => rank(a) - rank(b));
+    rows = rows.slice().sort((a, b) => rankActiveFirst(a) - rankActiveFirst(b));
   }
   document.getElementById("dl-empty").hidden = rows.length > 0;
   // Ключевание по id: неизменённые строки не пересобираются (выделение и
   // клики живут), прогресс обновляется точечно — без замены кнопок.
-  const present = new Set(rows.map((d) => String(d.id)));
-  for (const tr of Array.from(dlRows.querySelectorAll("tr[data-id]"))) {
-    if (!present.has(tr.dataset.id)) tr.remove();
+  // ПЕРЕСТАНОВКИ/вставки/удаления строк откладываются, пока пользователь
+  // держит указатель на таблице; статус и прогресс строк при этом тикают.
+  const moving = !dlInteraction;
+  if (moving) {
+    const present = new Set(rows.map((d) => String(d.id)));
+    for (const tr of Array.from(dlRows.querySelectorAll("tr[data-id]"))) {
+      if (!present.has(tr.dataset.id)) tr.remove();
+    }
   }
   let prev = null;
+  let placedAny = false;
   for (const d of rows) {
     const id = String(d.id);
     const contentSig = [d.status, d.error || "", d.user || "", d.remote_path || "", d.created_at || 0].join("\u0001");
     const progSig = [d.bytes_downloaded || 0, d.size || 0].join("\u0001");
     let tr = dlRows.querySelector('tr[data-id="' + CSS.escape(id) + '"]');
     if (!tr) {
-      tr = document.createElement("tr");
-      tr.dataset.id = id;
-      tr.innerHTML = rowCells(d);
+      if (!moving) {
+        tr = document.createElement("tr");
+        tr.dataset.id = id;
+        tr.innerHTML = rowCells(d);
+        tr.dataset.sig = contentSig;
+        tr.dataset.prog = progSig;
+        if (!placedAny) dlRows.insertBefore(tr, dlRows.firstChild);
+        else prev.after(tr);
+        prev = tr; placedAny = true;
+      }
+      continue;
     } else if (tr.dataset.sig !== contentSig) {
       tr.innerHTML = rowCells(d);
     } else if (tr.dataset.prog !== progSig) {
@@ -349,12 +386,14 @@ function renderDownloads(items) {
     }
     tr.dataset.sig = contentSig;
     tr.dataset.prog = progSig;
-    if (prev === null) {
-      if (dlRows.firstElementChild !== tr) dlRows.insertBefore(tr, dlRows.firstChild);
-    } else if (prev.nextElementSibling !== tr) {
-      prev.after(tr);
+    if (moving) {
+      if (!placedAny) {
+        if (dlRows.firstElementChild !== tr) dlRows.insertBefore(tr, dlRows.firstChild);
+      } else if (prev.nextElementSibling !== tr) {
+        prev.after(tr);
+      }
+      prev = tr; placedAny = true;
     }
-    prev = tr;
   }
 }
 
@@ -367,7 +406,7 @@ function rowCells(d) {
   const actions = active
     ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
     : d.status === "failed"
-      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}">повторить</button>`
+      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">повторить</button>`
       : "";
   return `<td class="mono">${esc(d.user)}</td>
     <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
@@ -392,6 +431,9 @@ dlRows.addEventListener("click", async (e) => {
     }
     catch (err) { toast("не удалось отменить: " + failText(err), "bad"); }
   } else if (btn.dataset.act === "retry") {
+    // Путь в окне подтверждения — та же страховка от клика мимо строки, что и
+    // у отмены: повтор уводит к другому пиру, промах кончается лишней загрузкой.
+    if (!confirm("Повторить загрузку «" + basename(btn.dataset.path || "") + "»?")) return;
     try { await api("/api/downloads/" + encodeURIComponent(id) + "/retry", { method: "POST" });
       toast("повтор запущен", "ok"); }
     catch (err) { toast("не удалось повторить: " + failText(err), "bad"); }
