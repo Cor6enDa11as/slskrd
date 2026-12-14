@@ -55,6 +55,12 @@
   .meta { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; min-height: 18px; }
   .meta.bad { color: var(--bad); font-weight: 600; }
   .meta b { color: var(--text); font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0 0 10px; font-size: 12.5px; color: var(--muted); }
+  .chips.bad { color: var(--bad); font-weight: 600; }
+  .chip { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+  .chip b { color: var(--text); font-weight: 650; }
+  .chip.muted { background: transparent; border-color: transparent; color: var(--faint); }
+  .chip.bad { color: var(--bad); border-color: var(--bad); font-weight: 600; white-space: normal; }
 
   .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 14px 0; }
   .toolbar input[type="text"] {
@@ -153,13 +159,12 @@
   <nav class="tabs" aria-label="разделы">
     <button data-tab="downloads" class="active">Загрузки</button>
     <button data-tab="search">Поиск</button>
-    <button data-tab="status">Статус</button>
   </nav>
   <button class="theme-btn" id="theme-btn" title="тема">◐</button>
 </header>
 
 <main>
-  <div class="meta" id="meta">загрузка…</div>
+  <div class="chips" id="meta">загрузка…</div>
 
   <!-- ЗАГРУЗКИ -->
   <section id="tab-downloads" class="tab-page">
@@ -202,11 +207,6 @@
       </table>
       <div class="empty" id="search-empty" hidden>результатов нет</div>
     </div>
-  </section>
-
-  <!-- СТАТУС -->
-  <section id="tab-status" class="tab-page" hidden>
-    <div class="card-grid" id="status-cards"></div>
   </section>
 </main>
 
@@ -264,7 +264,7 @@ document.getElementById("theme-btn").addEventListener("click", () => {
 // ---------- вкладки ----------
 let activeTab = null;
 function showTab(name) {
-  if (!["downloads", "search", "status"].includes(name)) name = "downloads";
+  if (!["downloads", "search"].includes(name)) name = "downloads";
   if (activeTab === name) return; // повторный вызов (эхо от установки hash) — без новых запросов
   activeTab = name;
   document.querySelectorAll(".tab-page").forEach((s) => s.hidden = s.id !== "tab-" + name);
@@ -273,12 +273,6 @@ function showTab(name) {
   if (location.hash !== "#" + name) location.hash = name;
   lastData = ""; // свежая перерисовка после смены вкладки
   if (name === "search") document.getElementById("search-query").focus();
-  if (name === "status" && lastStatus) {
-    // Мгновенный добор статистики: не ждать следующего тика.
-    api("/api/stats").then((s) => {
-      if (activeTab === "status") renderStatus(lastStatus, s);
-    }).catch(() => {});
-  }
 }
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 // Навигация мышью: у кнопок нет встроенных действий, hashchange от клика не срабатывает.
@@ -586,31 +580,11 @@ searchBest.addEventListener("click", async () => {
 });
 
 // ---------- статус ----------
-function renderStatus(status, stats) {
-  if (!stats) return;
-  const cards = [
-    ["версия", status.version || "—"],
-    ["аптайм", fmtUptime(stats.uptime_seconds)],
-    ["активных", String(stats.active_downloads ?? "—")],
-    ["в очереди", String(stats.pending ?? "—")],
-    ["всего записей", String(stats.total_downloads ?? "—")],
-    ["завершено здесь", String(stats.completed_total ?? "—")],
-    ["слотов", String(stats.max_active_downloads ?? "—")],
-    ["разрывов сессии", String(stats.session_drops ?? 0)],
-    ["потоков", String(stats.threads ?? "—")],
-    ["память", fmtBytes(stats.rss_bytes)],
-    ["последняя ошибка", stats.last_error || "—", stats.last_error ? "bad" : ""],
-    ["персистенция", stats.persistence_error || "ок", stats.persistence_error ? "bad" : ""],
-  ];
-  document.getElementById("status-cards").innerHTML = cards.map(([k, v, cls]) =>
-    `<div class="card"><div class="k">${esc(k)}</div><div class="v ${cls || ""}">${esc(v)}</div></div>`).join("");
-}
 
 // ---------- общий тик ----------
 let latest = 0;              // монотонный номер тика: устаревший ответ не перезаписывает свежий
 let lastData = "";
-let lastStats = "";
-let lastStatus = null; // последний снимок /api/status для мгновенного рендера статуса  // сериализованные снимки: перерисовка только при изменении
+let lastStatus = null; // последний снимок /api/status (деградация: остаётся валидным)
 
 async function tick() {
   try {
@@ -622,7 +596,6 @@ async function tick() {
       // Сервер clamp'ит limit до 10000: запрос без limit отдаёт только
       // последние 100 записей с truncated: true, который легко пропустить.
       api("/api/downloads?limit=10000"),
-      activeTab === "status" ? api("/api/stats") : Promise.resolve(null),
     ];
     const results = await Promise.allSettled(jobs);
     if (seq !== latest) return; // ответ раннего тика пришёл после позднего
@@ -642,31 +615,34 @@ async function tick() {
       return;
     }
 
-    const [status, list, stats] = results.map((r) => r.value);
+    const [status, list] = results.map((r) => r.value);
     lastStatus = status;
     document.getElementById("version").textContent = status.version || "—";
     const meta = document.getElementById("meta");
     meta.classList.remove("bad");
+    // Шапка «Загрузок» = вся полезная сводка. Технические числа (потоки,
+    // память, разрывы) живут в /api/stats для агента, а не в UI: владельцу
+    // они ничего не говорят. Ошибки показываем ТОЛЬКО когда они есть.
     meta.innerHTML =
-      `активных: <b>${status.active_downloads ?? 0}</b>` +
-      (status.last_error ? ` · <span style="color:var(--bad)">${esc(status.last_error)}</span>` : "") +
-      (status.degraded
-        ? ` · <span style="color:var(--bad)">СОСТОЯНИЕ НЕ СОХРАНЯЕТСЯ${status.persistence_error ? ": " + esc(status.persistence_error) : ""}</span>`
+      `<span class="chip">активных <b>${status.active_downloads ?? 0}</b> / ${status.max_active_downloads ?? "—"}</span>` +
+      `<span class="chip">в очереди <b>${status.pending ?? 0}</b></span>` +
+      `<span class="chip">всего <b>${status.total_downloads ?? 0}</b></span>` +
+      `<span class="chip muted">работает ${fmtUptime(status.uptime_seconds)}</span>` +
+      `<span class="chip muted">обновлено ${new Date().toTimeString().slice(0, 8)}</span>` +
+      (status.last_error
+        ? `<span class="chip bad">последняя ошибка: ${esc(status.last_error)}</span>`
         : "") +
-      ` · обновлено: ${new Date().toTimeString().slice(0, 8)}` +
-      (list.truncated ? ` · показаны ${list.returned} из ${list.total}` : "");
+      (status.degraded
+        ? `<span class="chip bad">хранилище: ${esc(status.persistence_error || "не сохраняется")}</span>`
+        : "") +
+      (list.truncated
+        ? `<span class="chip muted">показаны ${list.returned} из ${list.total}</span>`
+        : "");
 
     const data = JSON.stringify([list, dlFilter.value, dlText.value, dlActiveFirst.checked]);
     if (data !== lastData) {
       lastData = data;
       renderDownloads(list.downloads || []);
-    }
-    if (activeTab === "status") {
-      const statsData = JSON.stringify([status, stats]);
-      if (statsData !== lastStats) {
-        lastStats = statsData;
-        renderStatus(status, stats);
-      }
     }
   } catch (e) {
     // Сюда дожимаются только исключения вне запросов (защита рендера).
