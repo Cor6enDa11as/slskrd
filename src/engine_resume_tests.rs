@@ -215,7 +215,7 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     socket.write_all(&prefix).unwrap();
     socket.flush().unwrap();
     let directory = Path::new(&config.download_dir).join(&id);
-    let partial = soulseek_rs::part_path_for(
+    let partial = crate::partial_identity::part_path_for(
         &peer.username,
         "corrected.bin",
         200,
@@ -322,7 +322,7 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
     let tail: Vec<u8> = (prefix_len..total as usize).map(|n| n as u8).collect();
     let transfer_dir = download_root.join(id);
     fs::create_dir_all(&transfer_dir).unwrap();
-    let partial = soulseek_rs::part_path_for(
+    let partial = crate::partial_identity::part_path_for(
         "engine_resume_peer",
         filename,
         total,
@@ -476,8 +476,13 @@ fn salvage_fixture(
         soulseek_rs::utils::md5(name)
     ));
     fs::write(&manifest, manifest_bytes_for(user, remote_path, size)).unwrap();
-    let part =
-        soulseek_rs::part_path_for(user, remote_path, size, &directory.to_string_lossy()).unwrap();
+    let part = crate::partial_identity::part_path_for(
+        user,
+        remote_path,
+        size,
+        &directory.to_string_lossy(),
+    )
+    .unwrap();
     fs::write(&part, payload).unwrap();
     (directory.join(name), PathBuf::from(part))
 }
@@ -624,7 +629,7 @@ fn startup_keeps_legacy_full_size_partial_outside_salvage() {
     ));
     let directory = root.join("salvage-d");
     fs::create_dir_all(&directory).unwrap();
-    let part = soulseek_rs::part_path_for(
+    let part = crate::partial_identity::part_path_for(
         "salvage-peer",
         "music\\song.flac",
         100,
@@ -843,7 +848,7 @@ fn salvage_skips_symlinked_id_directory() {
         manifest_bytes_for("salvage-peer", "music\\song.flac", 100),
     )
     .unwrap();
-    let part = soulseek_rs::part_path_for(
+    let part = crate::partial_identity::part_path_for(
         "salvage-peer",
         "music\\song.flac",
         100,

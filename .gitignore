@@ -31,5 +31,3 @@ src.bak-*/
 .idea/
 .vscode/
 
-# vendored crate build cache
-vendor/*/target/

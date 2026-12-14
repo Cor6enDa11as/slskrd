@@ -523,6 +523,7 @@ name = "slskrd"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "libc",
  "serde",
  "serde_json",
  "soulseek-rs-lib",
@@ -552,7 +553,9 @@ dependencies = [
 
 [[package]]
 name = "soulseek-rs-lib"
-version = "21.0.0"
+version = "22.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e627dfe233b346bc3c829ee896e9f768c11461ada6c79f0ccf01e26e6923168b"
 dependencies = [
  "libc",
 ]

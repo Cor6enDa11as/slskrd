@@ -7,5 +7,6 @@
 
 pub mod config;
 pub mod engine;
+pub mod partial_identity;
 pub mod state;
 pub mod store;
