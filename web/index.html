@@ -174,7 +174,7 @@
       </select>
       <input type="text" id="dl-text" placeholder="фильтр: путь или пир">
       <label class="check"><input type="checkbox" id="dl-active-first" checked> активные сверху</label>
-      <button id="dl-del-selected" class="ghost danger" hidden>удалить выбранные (<span id="dl-pick-count">0</span>)</button>
+      <button id="dl-del-selected" class="ghost danger" disabled>удалить выбранные (<span id="dl-pick-count">0</span>)</button>
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
@@ -310,7 +310,9 @@ const dlPickCount = document.getElementById("dl-pick-count");
 function syncPickUi() {
   const boxes = Array.from(dlRows.querySelectorAll("input.pick"));
   const selected = boxes.filter((box) => dlPick.has(box.dataset.id)).length;
-  dlDelSelected.hidden = selected === 0;
+  // Кнопка всегда на виду (иначе механизм удаления не виден), но без выбора
+  // неактивна. Скрывать её в момент выбора — прыжок тулбара под курсором.
+  dlDelSelected.disabled = selected === 0;
   dlPickCount.textContent = String(selected);
   dlPickAll.checked = boxes.length > 0 && selected === boxes.length;
   dlPickAll.indeterminate = selected > 0 && selected < boxes.length;
@@ -429,14 +431,11 @@ function rowCells(d) {
   const pick = terminal
     ? `<td class="pick"><input type="checkbox" class="pick" data-id="${esc(d.id)}"${dlPick.has(String(d.id)) ? " checked" : ""}></td>`
     : `<td class="pick"></td>`;
-  const del = terminal
-    ? `<button class="ghost danger" data-act="delete" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">удалить</button>`
-    : "";
   const actions = active
     ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
     : d.status === "failed"
-      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">повторить</button> ${del}`
-      : del;
+      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">повторить</button>`
+      : "";
   return `${pick}<td class="mono">${esc(d.user)}</td>
     <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
     <td><span class="pill ${esc(d.status)}">${esc(STATUS_RU[d.status] || d.status)}</span>${err}</td>
@@ -507,12 +506,6 @@ dlRows.addEventListener("click", async (e) => {
       else toast("загрузка отменена", "ok");
     }
     catch (err) { toast("не удалось отменить: " + failText(err), "bad"); }
-  } else if (btn.dataset.act === "delete") {
-    // Удаление необратимо (каталог стирается), поэтому спрашиваем с именем
-    // файла: промах мышью по соседней строке иначе стирал бы чужую загрузку.
-    if (!confirm("Удалить загрузку «" + basename(btn.dataset.path || "") + "» и её каталог с диска?")) return;
-    await deleteRows([id], "удаление");
-    return;
   } else if (btn.dataset.act === "retry") {
     // Путь в окне подтверждения — та же страховка от клика мимо строки, что и
     // у отмены: повтор уводит к другому пиру, промах кончается лишней загрузкой.
