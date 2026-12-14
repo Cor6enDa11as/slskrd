@@ -124,6 +124,42 @@ pub struct SearchHit {
     pub speed: Option<u64>,
 }
 
+/// Один каталог из расшаренного листинга пира (`browse`) или ответа на
+/// folder-contents: имя каталога и его файлы (имя файла без пути каталога).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FolderEntry {
+    pub name: String,
+    pub files: Vec<FolderFile>,
+}
+
+/// Файл в каталоге пира. Атрибуты (битрейт/длительность) пир мог не объявить —
+/// тогда `None`, а не ноль: ноль выглядел бы как «бесплатный битрейт».
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FolderFile {
+    pub name: String,
+    pub size: u64,
+    /// Код 0 — битрейт в килобитах/с (как его шлёт сеть).
+    pub bitrate_kbps: Option<u32>,
+    /// Код 1 — длительность в секундах.
+    pub duration_seconds: Option<u32>,
+}
+
+/// Итог заказа целой папки: сколько файлов увидели, сколько ушло в загрузки,
+/// сколько уже шли (повторный заказ папки — норма, а не ошибка).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FolderOrder {
+    pub folder: String,
+    pub total_files: usize,
+    pub audio_files: usize,
+    pub ordered: usize,
+    pub already_active: usize,
+    pub failed: usize,
+    pub download_ids: Vec<String>,
+    /// Последняя ошибка старта (если была): порядок папки не валим из-за
+    /// одного файла, но и не прячем отказ.
+    pub last_error: Option<String>,
+}
+
 #[cfg(test)]
 #[path = "state_remote_queue_tests.rs"]
 mod remote_queue_tests;

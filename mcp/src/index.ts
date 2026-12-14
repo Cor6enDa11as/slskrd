@@ -31,6 +31,13 @@ const MAX_SEARCH_LIMIT = 5000;
 const DEFAULT_DOWNLOADS_LIMIT = 20;
 /** Окно истории, когда фильтр `only_active` считает сам адаптер. */
 const ACTIVE_SCAN_LIMIT = 10_000;
+/** Таймаут folder-вызовов. Браузинг каталога держит запрос до
+ * `browse_timeout_seconds` демона (по умолчанию 90 с — оффлайн-пир съедает
+ * весь таймаут), а общий `api()` режет поток через 60 с: агент получал бы
+ * `timeout` от адаптера там, где демон ещё честно ждёт пира. Запас дважды
+ * против дефолта демона; если таймаут в его конфиге поднят сильнее — признак
+ * останется `timeout` после 150 с, `retryable: true`. */
+const FOLDER_CALL_TIMEOUT_MS = 150_000;
 
 type Json = Record<string, unknown>;
 
@@ -435,6 +442,116 @@ server.registerTool(
         // шире не станет. Найдено на живом прогоне.
         truncated: only_active ? false : rows.length < total,
         downloads: rows,
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+// ── folders ────────────────────────────────────────────────────────────────
+
+server.registerTool(
+  "slskrd_user_folders",
+  {
+    title: "Peer folder listing",
+    description:
+      "Top level of a peer's shared catalog: folder names with file counts and total bytes, " +
+      "without individual files. Step 1 of album browsing — open one folder exactly by name " +
+      "with slskrd_folder_contents. The call blocks until the peer answers or the daemon's " +
+      "browse timeout expires (offline peers therefore cost the full wait, tens of seconds).",
+    inputSchema: {
+      user: z.string().describe("Peer username"),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ user }) => {
+    try {
+      const body = await api(
+        `/api/users/${encodeURIComponent(user)}/folders`,
+        {},
+        FOLDER_CALL_TIMEOUT_MS,
+      );
+      return success({
+        ok: true,
+        ...(body as Json),
+        hint: "Pass a folder name VERBATIM (peer paths are case-sensitive) to slskrd_folder_contents.",
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_folder_contents",
+  {
+    title: "Files inside one peer folder",
+    description:
+      "Files of a single shared folder: name, size and the attributes the peer declared " +
+      "(bitrate_kbps / duration_seconds, either may be absent). Read-only inspection " +
+      "before ordering the whole album with slskrd_download_folder. Same long blocking " +
+      "wait as slskrd_user_folders.",
+    inputSchema: {
+      user: z.string().describe("Peer username"),
+      folder: z
+        .string()
+        .describe("Folder name from slskrd_user_folders — exact spelling, including slashes"),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ user, folder }) => {
+    try {
+      const body = await api(
+        `/api/users/${encodeURIComponent(user)}/folders/contents?folder=${encodeURIComponent(folder)}`,
+        {},
+        FOLDER_CALL_TIMEOUT_MS,
+      );
+      return success({
+        ok: true,
+        ...(body as Json),
+        hint: "Order the whole folder with slskrd_download_folder, or single files with slskrd_download.",
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_download_folder",
+  {
+    title: "Queue a whole peer folder",
+    description:
+      "Start downloads for every audio file in one peer folder. Partial success is NOT an " +
+      "error: the reply carries ordered / already_active / failed counters and the ids of " +
+      "created downloads, so `ordered` may be 0 with already_active>0 when some transfers " +
+      "run already. Total `ok:false` (nothing started) surfaces as a daemon error with " +
+      "code folder_order_failed, retryable.",
+    inputSchema: {
+      user: z.string().describe("Peer username"),
+      folder: z
+        .string()
+        .describe("Folder name from slskrd_user_folders — exact spelling, including slashes"),
+    },
+  },
+  async ({ user, folder }) => {
+    try {
+      const body = await api(`/api/users/${encodeURIComponent(user)}/folder-order`, {
+        method: "POST",
+        body: JSON.stringify({ folder }),
+      }, FOLDER_CALL_TIMEOUT_MS);
+      const result = body as Json;
+      const ids = Array.isArray(result.download_ids) ? result.download_ids : [];
+      return success({
+        ok: true,
+        ...result,
+        next_tool: "slskrd_downloads",
+        next_args: { only_active: true },
+        hint:
+          ids.length > 0
+            ? "Each created download has its own id — poll slskrd_download_status by id."
+            : "Nothing new queued: check ordered / already_active / failed in this reply.",
       });
     } catch (error) {
       return failure(error);

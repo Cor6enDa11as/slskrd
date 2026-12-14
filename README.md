@@ -29,6 +29,9 @@ Self-hosted Soulseek clients already exist (`slskd`, `slskr`). Three things drov
 - search the network (`POST /api/searches`)
 - download from a given peer or by auto-picking (`POST /api/downloads`)
 - per-download state and progress, cancel (`DELETE /api/downloads/:id`)
+- browse a peer's shared folders and queue a whole album in one call
+  (`GET /api/users/:name/folders`, `POST /api/users/:name/folder-order` — a peer
+  without a free browse answer degrades to a retryable 503 instead of hanging forever)
 - history and pending queue survive restarts (one versioned `state.json` snapshot)
 - built-in status page at `/` — no frontend build step
 - TOML config; password and API token from the environment
@@ -66,6 +69,12 @@ curl -s -X POST localhost:5030/api/downloads \
 curl -s -X POST localhost:5030/api/downloads \
   -H 'Content-Type: application/json' \
   -d '{"user":"somepeer","remotePath":"music\\Korn\\Korn - 01 - Blind.flac"}'
+
+# browse a peer's catalog, inspect one folder, queue the whole album
+curl -s localhost:5030/api/users/somepeer/folders
+curl -s 'localhost:5030/api/users/somepeer/folders/contents?folder=music\Korn\Korn'
+curl -s -X POST localhost:5030/api/users/somepeer/folder-order \
+  -H 'Content-Type: application/json' -d '{"folder":"music\\Korn\\Korn"}'
 ```
 
 ## API
@@ -83,6 +92,15 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | GET | `/api/downloads` | all downloads |
 | GET | `/api/downloads/{id}` | one download |
 | DELETE | `/api/downloads/{id}` | cancel |
+| GET | `/api/users/{name}/folders` | peer catalog summary: folder names, file counts, total bytes |
+| GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration) |
+| POST | `/api/users/{name}/folder-order` | `{"folder": "..."}` — queue every audio file of the folder |
+
+Browse-family calls wait for the peer until `browse_timeout_seconds` (default 90) and
+answer `503 {"code": "browse_failed"|"folder_contents_failed"|"folder_order_failed",
+"retryable": true}` when it stays silent. `folder-order` with a working peer is partial
+success by design: the reply carries `ordered` / `already_active` / `failed` counters
+and the ids of the downloads it created.
 
 ## Shared paths and audio metadata
 

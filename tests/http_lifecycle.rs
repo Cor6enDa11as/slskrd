@@ -229,5 +229,86 @@ mod engine {
             assert_eq!(body["stopping"], true);
             assert!(body["waited_seconds"].as_u64().unwrap() < 86400);
         }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn offline_peer_folder_endpoints_degrade_with_retryable_503() {
+            /// Контракт одного деград-эндпоинта: 503, код, retryable.
+            async fn expect_degrade(response: axum::response::Response, expected_code: &str) {
+                assert_eq!(
+                    response.status(),
+                    503,
+                    "offline peer endpoint must degrade, not hang or lie"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(body["code"], expected_code);
+                assert_eq!(body["retryable"], true);
+            }
+            let mut f = Fixture::new();
+            // Офлайн-пир держит запрос до полного таймаута листинга; нулевой
+            // бюджет срабатывает на первом обороте цикла ожидания — контракт
+            // (503 + код + retryable) проверяем мгновенно, а не через 90 с.
+            f.config.browse_timeout_seconds = 0;
+            let engine = f.start(|| Ok(vec![hit()]));
+            expect_degrade(
+                crate::api::folder_test_seams::folders_endpoint(engine.clone(), "ghost".into())
+                    .await,
+                "browse_failed",
+            )
+            .await;
+            expect_degrade(
+                crate::api::folder_test_seams::folder_contents_endpoint(
+                    engine.clone(),
+                    "ghost".into(),
+                    "Ghost Album".into(),
+                )
+                .await,
+                "folder_contents_failed",
+            )
+            .await;
+            expect_degrade(
+                crate::api::folder_test_seams::folder_order_endpoint(
+                    engine.clone(),
+                    "ghost".into(),
+                    "Ghost Album".into(),
+                )
+                .await,
+                "folder_order_failed",
+            )
+            .await;
+            // Загрузки не должны были появиться: декрад-запрос ничего не начал,
+            // кроме предзаведённой записи фикстуры.
+            assert_eq!(f.state.downloads().len(), 1);
+            engine.shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn folder_endpoints_validate_input_before_touching_the_engine() {
+            let mut f = Fixture::new();
+            f.config.browse_timeout_seconds = 0;
+            let engine = f.start(|| Ok(vec![hit()]));
+            let contents = crate::api::folder_test_seams::folder_contents_endpoint(
+                engine.clone(),
+                "peer".into(),
+                "   ".into(),
+            )
+            .await;
+            assert_eq!(contents.status(), 400);
+            let bytes = axum::body::to_bytes(contents.into_body(), 65536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], "нужны имя пира и folder");
+            let order = crate::api::folder_test_seams::folder_order_endpoint(
+                engine.clone(),
+                "peer".into(),
+                "".into(),
+            )
+            .await;
+            assert_eq!(order.status(), 400);
+            engine.shutdown().await.unwrap();
+        }
     }
 }

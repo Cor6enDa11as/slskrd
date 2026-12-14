@@ -16,7 +16,11 @@ download files without implementing the protocol or polling logic.
 | `slskrd_download` | Download a specific peer/path you picked yourself |
 | `slskrd_download_status` | State, bytes, percentage, error for one download |
 | `slskrd_downloads` | Recent downloads, optionally only the active ones |
+| `slskrd_user_folders` | Top level of a peer's shared catalog: folder names with file counts and sizes |
+| `slskrd_folder_contents` | Files of one folder: name, size, peer-declared bitrate/duration |
+| `slskrd_download_folder` | Queue every audio file of one folder; answers ordered/already_active/failed counters |
 | `slskrd_cancel` | Cancel a queued or running download |
+| `slskrd_retry` | Re-run a failed download by searching again and picking a different peer |
 | `slskrd_stats` | Uptime, threads, memory, queue and history counters |
 
 Every failure is `{ok:false, error, code, retryable}` — retry a `retryable` error, change

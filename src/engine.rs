@@ -12,7 +12,10 @@ use std::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::state::{BeginOutcome, CancelOutcome, DownloadRecord, SearchHit, State};
+use crate::state::{
+    BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile, FolderOrder, SearchHit,
+    State,
+};
 use crate::store::Store;
 
 #[path = "engine_review.rs"]
@@ -78,6 +81,24 @@ pub enum Command {
         want_lossless: bool,
         avoid: Vec<String>,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+    /// Листинг расшаренного каталога пира (peer code 4→5). Ответ пира приходит
+    /// асинхронно — ждём его в потоке движка, как поиск.
+    Browse {
+        user: String,
+        reply: tokio::sync::oneshot::Sender<Result<Vec<FolderEntry>, String>>,
+    },
+    /// Содержимое одной папки пира (peer code 36→37) — без листинга целиком.
+    FolderContents {
+        user: String,
+        folder: String,
+        reply: tokio::sync::oneshot::Sender<Result<FolderEntry, String>>,
+    },
+    /// Заказ целой папки одним шагом: содержимое пира + по загрузке на файл.
+    DownloadFolder {
+        user: String,
+        folder: String,
+        reply: tokio::sync::oneshot::Sender<Result<FolderOrder, String>>,
     },
     Shutdown {
         reply: tokio::sync::oneshot::Sender<()>,
@@ -523,6 +544,10 @@ mod persistence_tests;
 #[path = "engine_resume_tests.rs"]
 mod resume_tests;
 
+#[cfg(test)]
+#[path = "engine_folder_tests.rs"]
+mod folder_tests;
+
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
         // ⛔ Одна очередь на всё — долгий поиск задерживает скачивание.
@@ -749,6 +774,50 @@ impl Engine {
                 query,
                 want_lossless,
                 avoid,
+                reply,
+            },
+        )?;
+        caller.wait(rx).await
+    }
+
+    /// Листинг расшаренного каталога пира. Обычная очередь: это не старт
+    /// загрузки, задержка за поиском допустима.
+    pub async fn browse(&self, user: String) -> Result<Vec<FolderEntry>, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_normal, Command::Browse { user, reply })?;
+        caller.wait(rx).await
+    }
+
+    /// Содержимое одной папки пира.
+    pub async fn folder_contents(
+        &self,
+        user: String,
+        folder: String,
+    ) -> Result<FolderEntry, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(
+            &self.tx_normal,
+            Command::FolderContents {
+                user,
+                folder,
+                reply,
+            },
+        )?;
+        caller.wait(rx).await
+    }
+
+    /// Заказ целой папки: срочная очередь — владелец ждёт, что пошло качаться.
+    pub async fn download_folder(
+        &self,
+        user: String,
+        folder: String,
+    ) -> Result<FolderOrder, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(
+            &self.tx_urgent,
+            Command::DownloadFolder {
+                user,
+                folder,
                 reply,
             },
         )?;
@@ -1005,6 +1074,39 @@ fn run_engine(
                 };
                 let _ = reply.send(hits);
             }
+            Command::Browse { user, reply } => {
+                let timeout = std::time::Duration::from_secs(config.browse_timeout_seconds);
+                let _ = reply.send(browse_listing(&mut client, &user, timeout, &operation));
+            }
+            Command::FolderContents {
+                user,
+                folder,
+                reply,
+            } => {
+                let timeout = std::time::Duration::from_secs(config.browse_timeout_seconds);
+                let _ = reply.send(folder_listing(
+                    &mut client,
+                    &user,
+                    &folder,
+                    timeout,
+                    &operation,
+                ));
+            }
+            Command::DownloadFolder {
+                user,
+                folder,
+                reply,
+            } => {
+                let _ = reply.send(order_folder(
+                    &mut client,
+                    &state,
+                    &store,
+                    &config,
+                    &user,
+                    &folder,
+                    &operation,
+                ));
+            }
             Command::Download {
                 user,
                 remote_path,
@@ -1098,6 +1200,196 @@ fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) 
     }) {
         state.note_remote_queued(id);
     }
+}
+
+/// Аудио-расширение? Один список для поиска и заказа папок: менять — только
+/// здесь (регресс `folder_audio_filter` фиксирует состав).
+fn is_audio_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".flac", ".mp3", ".m4a", ".aiff", ".aif", ".ogg", ".opus"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Полный удалённый путь файла внутри папки пира. Soulseek-пути с
+/// бэкслешами: PathBuf на Linux их не понимает — склейка строкой, хвостовой
+/// разделитель папки не дублируем (регресс `folder_path_join` фиксирует).
+fn join_peer_path(folder: &str, file: &str) -> String {
+    let folder_trimmed = folder.trim_end_matches('\\');
+    format!("{folder_trimmed}\\{file}")
+}
+
+/// Vendor-каталоги → DTO наружу. Атрибуты кодов: 0 битрейт (кбит/с),
+/// 1 длительность (с) — прочие нас не интересуют.
+fn folder_entries(directories: Vec<soulseek_rs::SharedDirectory>) -> Vec<FolderEntry> {
+    directories
+        .into_iter()
+        .map(|dir| FolderEntry {
+            name: dir.name,
+            files: dir
+                .files
+                .into_iter()
+                .map(|file| FolderFile {
+                    bitrate_kbps: file.attribute(0),
+                    duration_seconds: file.attribute(1),
+                    name: file.name,
+                    size: file.size,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Запрос листинга пиру + ожидание асинхронного ответа: `browse_user` и
+/// `request_folder_contents` возвращаются сразу, ответ забирается `take_*`.
+/// Офлайн-пир ответит тишиной — упрёмся в потолок с внятной причиной.
+fn wait_peer_listing<R, T>(
+    client: &mut Client,
+    request: R,
+    take: T,
+    user: &str,
+    what: &str,
+    timeout: std::time::Duration,
+    operation: &Operation<'_>,
+) -> Result<Vec<soulseek_rs::SharedDirectory>, String>
+where
+    R: FnOnce(&Client) -> Result<(), String>,
+    T: Fn(&Client) -> Option<Vec<soulseek_rs::SharedDirectory>>,
+{
+    operation.check()?;
+    request(client)?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        operation.check()?;
+        if let Some(directories) = take(client) {
+            return Ok(directories);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "пир {user} не ответил с {what} за {} с: офлайн, большой список или не отвечает",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+fn browse_listing(
+    client: &mut Client,
+    user: &str,
+    timeout: std::time::Duration,
+    operation: &Operation<'_>,
+) -> Result<Vec<FolderEntry>, String> {
+    let directories = wait_peer_listing(
+        client,
+        |client| {
+            client
+                .browse_user(user)
+                .map_err(|error| format!("browse: {error}"))
+        },
+        |client| client.take_browse_result(user),
+        user,
+        "листинг расшаренного",
+        timeout,
+        operation,
+    )?;
+    Ok(folder_entries(directories))
+}
+
+fn folder_listing(
+    client: &mut Client,
+    user: &str,
+    folder: &str,
+    timeout: std::time::Duration,
+    operation: &Operation<'_>,
+) -> Result<FolderEntry, String> {
+    let directories = wait_peer_listing(
+        client,
+        |client| {
+            client
+                .request_folder_contents(user, folder)
+                .map_err(|error| format!("folder-contents: {error}"))
+        },
+        |client| client.take_folder_contents(user, folder),
+        user,
+        "содержимое папки",
+        timeout,
+        operation,
+    )?;
+    // Ответ на folder-contents — запрошенная папка (возможно, кусками):
+    // файлы сливаем в одну запись с именем, каким спрашивали.
+    let mut files = Vec::new();
+    for dir in directories {
+        for file in dir.files {
+            files.push(FolderFile {
+                bitrate_kbps: file.attribute(0),
+                duration_seconds: file.attribute(1),
+                name: file.name,
+                size: file.size,
+            });
+        }
+    }
+    Ok(FolderEntry {
+        name: folder.to_owned(),
+        files,
+    })
+}
+
+/// Заказ целой папки: листинг пира + по загрузке на каждый аудиофайл.
+/// Один несостоявшийся файл не валим весь заказ — считаем и показываем.
+fn order_folder(
+    client: &mut Client,
+    state: &Arc<State>,
+    store: &Store,
+    config: &Config,
+    user: &str,
+    folder: &str,
+    operation: &Operation<'_>,
+) -> Result<FolderOrder, String> {
+    let timeout = std::time::Duration::from_secs(config.browse_timeout_seconds);
+    let listing = folder_listing(client, user, folder, timeout, operation)?;
+    let mut order = FolderOrder {
+        folder: folder.to_owned(),
+        total_files: listing.files.len(),
+        audio_files: 0,
+        ordered: 0,
+        already_active: 0,
+        failed: 0,
+        download_ids: Vec::new(),
+        last_error: None,
+    };
+    for file in &listing.files {
+        if !is_audio_file(&file.name) {
+            continue;
+        }
+        order.audio_files += 1;
+        let full_path = join_peer_path(folder, &file.name);
+        // Отчётный признак «уже шла» — read-only; авторитетный дедуп живёт
+        // внутри begin_or_reuse под одной блокировкой.
+        if state.find_active(user, &full_path).is_some() {
+            order.already_active += 1;
+            continue;
+        }
+        match start_download(
+            client, state, store, config, user, &full_path, file.size, false, operation,
+        ) {
+            Ok(id) => {
+                order.ordered += 1;
+                order.download_ids.push(id);
+            }
+            Err(error) => {
+                order.failed += 1;
+                order.last_error = Some(error);
+            }
+        }
+    }
+    if order.ordered == 0 && order.already_active == 0 && order.failed > 0 {
+        return Err(format!(
+            "ни один файл из «{folder}» не стартовал: {}",
+            order.last_error.as_deref().unwrap_or("причина не названа")
+        ));
+    }
+    Ok(order)
 }
 
 fn search(
@@ -1998,6 +2290,15 @@ fn reject_command(command: Command, reason: String) {
             let _ = reply.send(Err(reason));
         }
         Command::DownloadBestAsync { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::Browse { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::FolderContents { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::DownloadFolder { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
         Command::Cancel { reply, .. } => {
