@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -136,14 +137,17 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .or_else(|| std::env::var("SLSKRD_API_TOKEN").ok())
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
+    // Токен для ворот — отдельная Arc-копия: слой захватывает clone, а сам
+    // `token` уходит в state. Хендлерам оставлен `authorized` второй линией;
+    // сверяют через общий credential_ok, так что правила не разъезжаются.
+    let gate_token: Option<Arc<String>> = token.clone().map(Arc::new);
     let state = ApiState { engine, token };
 
     // ⛔ `truncate(..)` отсекает хвост — то есть при сортировке «лучшие первыми»
     // он режет ХУДШИХ. Перепутать направление = отдавать агенту худшие N,
     // поэтому в каждом обработчике отсечение стоит ПОСЛЕ сортировки и оставляет
     // голову. Правило для любого нового списка в API.
-    Router::new()
-        .route("/", get(crate::web::index))
+    let protected = Router::new()
         .route("/api/status", get(status))
         .route("/api/stats", get(stats))
         .route("/api/config", get(config))
@@ -161,12 +165,24 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         )
         .route("/api/users/:name/folder-order", post(user_folder_order))
         .with_state(state)
+        // Слой СТРОГО на /api: морда на "/" должна открываться без токена
+        // (токен она вводит сама из localStorage после загрузки страницы).
+        .layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let expected = gate_token.clone();
+                async move { token_gate(expected, req, next).await }
+            },
+        ));
+
+    Router::new()
+        .route("/", get(crate::web::index))
+        .merge(protected)
 }
 
-fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
-    let Some(expected) = state.token.as_deref() else {
-        return true;
-    };
+/// Проверка предъявленного секрета (Bearer или x-api-key) против ожидаемого.
+/// Общая для хендлеров (`authorized`) и ворот перед экстракторами: два места
+/// обязаны сверять ОДНОЙ функцией, иначе правила разъезжаются.
+fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
     let given = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
@@ -177,6 +193,26 @@ fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
                 .and_then(|value| value.to_str().ok())
         });
     matches!(given, Some(value) if value == expected)
+}
+
+fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
+    state
+        .token
+        .as_deref()
+        .map_or(true, |expected| credential_ok(headers, expected))
+}
+
+/// Ворота перед ВСЕМИ /api-роутами, ДО экстракторов: запрос без токена с
+/// невалидным JSON обязан получать 401, а не 422/415 от Json-экстрактора
+/// (ревью v3, №10: экстракторы axum выполняются раньше тела хендлера,
+/// где сидела прежняя проверка).
+async fn token_gate(expected: Option<Arc<String>>, req: Request, next: Next) -> Response {
+    if let Some(expected) = expected.as_deref() {
+        if !credential_ok(req.headers(), expected) {
+            return unauthorized();
+        }
+    }
+    next.run(req).await
 }
 
 /// A failed durable commit may already be visible in memory/on disk. Do not
@@ -1100,5 +1136,71 @@ mod folder_order_response_tests {
             assert_eq!(body["already_active"], already_active);
             assert_eq!(body["next"], "/api/downloads");
         }
+    }
+}
+
+/// Экстракторы axum выполняются ДО тела хендлера: без ворот на роутере запрос
+/// с кривым JSON и без токена уходил в 422/415 вместо обещанных 401/400
+/// (ревью v3 №10). Регресс проживает реальный Router с token_gate.
+#[cfg(test)]
+mod token_gate_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http;
+    use tower::ServiceExt;
+
+    fn gated(expected: Option<&str>) -> Router {
+        // Простейший роут с ТРЕБУЮЩИМ телом: сорвавшись раньше ворот, Json
+        // экстрактор вернул бы 422 вместо 401.
+        let expected = expected.map(str::to_owned).map(Arc::new);
+        Router::new()
+            .route("/j", post(|_: Json<FolderOrderRequest>| async { "ok" }))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let expected = expected.clone();
+                    async move { token_gate(expected, req, next).await }
+                },
+            ))
+    }
+
+    fn body() -> http::Request<Body> {
+        http::Request::builder()
+            .method(http::Method::POST)
+            .uri("/j")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bad_body_without_token_answers_401_before_extractor() {
+        let response = gated(Some("secret")).oneshot(body()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn wrong_bearer_is_unauthorized_valid_key_passes_gate() {
+        let mut req = body();
+        req.headers_mut()
+            .insert("authorization", "Bearer nope".parse().unwrap());
+        let response = gated(Some("secret")).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // x-api-key живёт в той же credential_ok: валидный ключ пропускает до
+        // экстрактора, и тот отвечает 422 на неполное тело — значит, прошли.
+        let mut req = body();
+        req.headers_mut()
+            .insert("x-api-key", "secret".parse().unwrap());
+        let response = gated(Some("secret")).oneshot(req).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "валидный токен обязан дойти до экстрактора тела"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_configured_token_never_blocks() {
+        let response = gated(None).oneshot(body()).await.unwrap();
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
     }
 }

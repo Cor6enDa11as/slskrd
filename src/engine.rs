@@ -1373,20 +1373,25 @@ fn order_folder(
         if !is_audio_file(&file.name) {
             continue;
         }
+        // Отмена/остановка проверяется КАЖДУЮ итерацию: без этого shutdown
+        // дожидался бы конца заказа большого альбома (ревью Qwen №8).
+        operation.check()?;
         order.audio_files += 1;
         let full_path = join_peer_path(folder, &file.name);
-        // Отчётный признак «уже шла» — read-only; авторитетный дедуп живёт
-        // внутри begin_or_reuse под одной блокировкой.
-        if state.find_active(user, &full_path).is_some() {
-            order.already_active += 1;
-            continue;
-        }
-        match start_download(
+        // Источник счётчика — АВТОРИТЕТНЫЙ исход begin_or_reuse под одной
+        // блокировкой (ревью Qwen/Gemini №4): созданное — ordered и id в
+        // download_ids; переиспользованное — только already_active. Read-only
+        // find_active перед вызовом убран: тот же предикат, что и дедуп.
+        let outcome = start_download_outcome(
             client, state, store, config, user, &full_path, file.size, false, operation,
-        ) {
-            Ok(id) => {
+        );
+        match outcome {
+            Ok(BeginOutcome::Created(id)) => {
                 order.ordered += 1;
                 order.download_ids.push(id);
+            }
+            Ok(BeginOutcome::Existing(_id)) => {
+                order.already_active += 1;
             }
             Err(error) => {
                 order.failed += 1;
@@ -1485,6 +1490,37 @@ fn start_download(
     defer: bool,
     operation: &Operation<'_>,
 ) -> Result<String, String> {
+    // Разметка создан/переиспользован схлопывается здесь: вызовам, которым
+    // нужен только id, а не происхождение записи.
+    start_download_outcome(
+        client,
+        state,
+        store,
+        config,
+        user,
+        remote_path,
+        size,
+        defer,
+        operation,
+    )
+    .map(|outcome| outcome.id().to_owned())
+}
+
+/// То же с ПОЛНЫМ исходом: заказ папки обязан отличать созданную загрузку
+/// (ordered + download_ids) от переиспользованной (already_active), а не
+/// светофорить по read-only `find_active` перед вызовом (ревью Qwen/Gemini).
+#[allow(clippy::too_many_arguments)]
+fn start_download_outcome(
+    client: &Client,
+    state: &Arc<State>,
+    store: &Store,
+    config: &Config,
+    user: &str,
+    remote_path: &str,
+    size: u64,
+    defer: bool,
+    operation: &Operation<'_>,
+) -> Result<BeginOutcome, String> {
     start_download_claimed(
         client,
         state,
@@ -1522,7 +1558,7 @@ fn start_download_claimed(
     query: Option<&str>,
     retry_parent: Option<&str>,
     operation: &Operation<'_>,
-) -> Result<String, String> {
+) -> Result<BeginOutcome, String> {
     let _admission = operation.accept()?;
     if store.health_error().is_some() {
         persist_state(state, store)?;
@@ -1587,7 +1623,7 @@ fn start_download_claimed(
             };
             match outcome {
                 // Этот файл уже качается — второй раз не стартуем.
-                BeginOutcome::Existing(id) => return Ok(id),
+                BeginOutcome::Existing(id) => return Ok(BeginOutcome::Existing(id)),
                 BeginOutcome::Created(id) => id,
             }
         }
@@ -1599,7 +1635,7 @@ fn start_download_claimed(
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
         persist_state(state, store).map_err(|error| format!("{error}; downloadId={id}"))?;
-        return Ok(id);
+        return Ok(BeginOutcome::Created(id));
     }
     if !from_queue {
         if let Some(holder_id) = state.claim_slot(&id) {
@@ -1609,7 +1645,9 @@ fn start_download_claimed(
             // очередь, а не отказ. Найдено ревью Claude.
             persist_state(state, store).map_err(|error| format!("{error}; downloadId={id}"))?;
             debug!("загрузка {id} поставлена в очередь (держит {holder_id})");
-            return Ok(id);
+            // Запись создана в begin_or_reuse выше (existing.is_none()): очередь
+            // полна, но создание состоялось — это Created, а не отказ.
+            return Ok(BeginOutcome::Created(id));
         }
     }
 
@@ -1806,7 +1844,10 @@ fn start_download_claimed(
     // Admission was committed before vendor start; the watcher owns subsequent
     // updates. A redundant save here could fail AFTER a real transfer started,
     // causing queue dispatch to treat that live transfer as a failed start.
-    Ok(id)
+    // Разметка: сюда доходят оба пути — свежая запись из begin_or_reuse и
+    // запись, выданная из очереди (existing=Some); последнему caller-у важен
+    // только id. Created корректен и для order_folder: он идёт с existing=None.
+    Ok(BeginOutcome::Created(id))
 }
 
 /// Поиск, выбор кандидата и старт загрузки — в потоке движка.
@@ -1884,7 +1925,7 @@ fn pick_and_start(
             None,
             operation,
         ) {
-            Ok(id) => id,
+            Ok(outcome) => outcome.id().to_owned(),
             Err(error) => {
                 warn!(
                     "[autopick] старт у {} отклонён: {error} — берём следующего",
@@ -2438,7 +2479,8 @@ fn retry_download_guarded(
             Some(id),
             operation,
         ) {
-            Ok(new_id) => {
+            Ok(outcome) => {
+                let new_id = outcome.id().to_owned();
                 state.update_download(id, |old| {
                     old.error = Some(format!("повторено как {new_id}"));
                 });

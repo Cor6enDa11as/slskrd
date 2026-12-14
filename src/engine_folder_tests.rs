@@ -75,6 +75,38 @@ fn is_audio_file_filters_folder_order_candidates() {
     }
 }
 
+/// None-атрибуты сериализуются «absent» (ключа нет), не «null» — контракт
+/// MCP-описания slskrd_folder_contents («either may be absent»), иначе агент
+/// не отличает «пир не объявил» от «значение есть» (ревью Qwen №11).
+#[test]
+fn folder_file_none_attributes_are_absent_in_json() {
+    use crate::state::FolderFile;
+    let none = FolderFile {
+        name: "track.flac".into(),
+        size: 1,
+        bitrate_kbps: None,
+        duration_seconds: None,
+    };
+    let json = serde_json::to_value(&none).unwrap();
+    assert!(
+        json.get("bitrate_kbps").is_none(),
+        "None-битрейт обязан отсутствовать, а не быть null: {json}"
+    );
+    assert!(
+        json.get("duration_seconds").is_none(),
+        "None-длительность обязана отсутствовать, а не быть null: {json}"
+    );
+    let some = FolderFile {
+        name: "track.mp3".into(),
+        size: 1,
+        bitrate_kbps: Some(320),
+        duration_seconds: Some(187),
+    };
+    let json = serde_json::to_value(&some).unwrap();
+    assert_eq!(json["bitrate_kbps"], 320);
+    assert_eq!(json["duration_seconds"], 187);
+}
+
 /// Дренаж прошлого ответа обязан случиться ДО отправки нового запроса:
 /// аккумулятор вендора переживает наш таймаут (TTL 10 мин), и первый же
 /// take() без дрена вернул бы запоздалый листинг прошлой операции как
