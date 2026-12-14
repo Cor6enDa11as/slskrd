@@ -307,10 +307,16 @@ dlActiveFirst.addEventListener("change", () => { lastData = ""; });
 
 function renderDownloads(items) {
   const fl = dlFilter.value, text = dlText.value.trim().toLowerCase();
-  let rows = items.filter((d) =>
+  const filtered = items.filter((d) =>
     (fl === "all" || d.status === fl) &&
     (!text || (String(d.remote_path) + " " + String(d.user)).toLowerCase().includes(text)));
+  // Свежие сверху: API отдаёт по возрастанию created_at («новейшие последними» —
+  // контракт /api/downloads и MCP), морда сортирует сама и не полагается на порядок.
+  // Тайбрейк по id — детерминированный порядок при равных created_at.
+  let rows = filtered.sort((a, b) =>
+    (b.created_at || 0) - (a.created_at || 0) || String(b.id).localeCompare(String(a.id)));
   if (dlActiveFirst.checked) {
+    // Стабильная сортировка: внутри одного ранга сохраняется «свежие сверху».
     const rank = (d) => (d.status === "running" ? 0 : d.status === "queued" ? 1 : 3);
     rows = rows.slice().sort((a, b) => rank(a) - rank(b));
   }
