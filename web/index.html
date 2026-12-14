@@ -174,10 +174,11 @@
       </select>
       <input type="text" id="dl-text" placeholder="фильтр: путь или пир">
       <label class="check"><input type="checkbox" id="dl-active-first" checked> активные сверху</label>
+      <button id="dl-del-selected" class="ghost danger" hidden>удалить выбранные (<span id="dl-pick-count">0</span>)</button>
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
-        <thead><tr><th>пир</th><th>файл</th><th>статус</th><th>прогресс</th><th></th></tr></thead>
+        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" title="выбрать все завершённые"></th><th>пир</th><th>файл</th><th>статус</th><th>прогресс</th><th></th></tr></thead>
         <tbody id="dl-rows"></tbody>
       </table>
       <div class="empty" id="dl-empty" hidden>загрузок пока нет</div>
@@ -300,6 +301,20 @@ const dlFilter = document.getElementById("dl-filter");
 const dlText = document.getElementById("dl-text");
 const dlActiveFirst = document.getElementById("dl-active-first");
 const dlRows = document.getElementById("dl-rows");
+// Выбор для пакетного удаления: id терминальных записей. Набор живёт вне
+// строк, поэтому переживает перерисовки; отметки восстанавливаются в render.
+const dlPick = new Set();
+const dlPickAll = document.getElementById("dl-pick-all");
+const dlDelSelected = document.getElementById("dl-del-selected");
+const dlPickCount = document.getElementById("dl-pick-count");
+function syncPickUi() {
+  const boxes = Array.from(dlRows.querySelectorAll("input.pick"));
+  const selected = boxes.filter((box) => dlPick.has(box.dataset.id)).length;
+  dlDelSelected.hidden = selected === 0;
+  dlPickCount.textContent = String(selected);
+  dlPickAll.checked = boxes.length > 0 && selected === boxes.length;
+  dlPickAll.indeterminate = selected > 0 && selected < boxes.length;
+}
 
 dlFilter.addEventListener("change", () => { lastData = ""; });
 dlText.addEventListener("input", () => { lastData = ""; });
@@ -388,6 +403,10 @@ function renderDownloads(items) {
     }
     tr.dataset.sig = contentSig;
     tr.dataset.prog = progSig;
+    // Отметка выбора живёт в наборе, а не в разметке: пересборка ячейки
+    // (смена сигнатуры) не должна терять галочку.
+    const box = tr.querySelector("input.pick");
+    if (box) box.checked = dlPick.has(id);
     if (moving) {
       if (!placedAny) {
         if (dlRows.firstElementChild !== tr) dlRows.insertBefore(tr, dlRows.firstChild);
@@ -397,20 +416,28 @@ function renderDownloads(items) {
       prev = tr; placedAny = true;
     }
   }
+  syncPickUi();
 }
 
 function rowCells(d) {
   const total = d.size || 0, done = d.bytes_downloaded || 0;
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   const active = d.status === "running" || d.status === "queued";
+  const terminal = !active;
   const barClass = d.status === "succeeded" ? "bar done" : d.status === "failed" ? "bar err" : "bar";
   const err = d.error ? `<div class="errline">${esc(d.error)}</div>` : "";
+  const pick = terminal
+    ? `<td class="pick"><input type="checkbox" class="pick" data-id="${esc(d.id)}"${dlPick.has(String(d.id)) ? " checked" : ""}></td>`
+    : `<td class="pick"></td>`;
+  const del = terminal
+    ? `<button class="ghost danger" data-act="delete" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">удалить</button>`
+    : "";
   const actions = active
     ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
     : d.status === "failed"
-      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">повторить</button>`
-      : "";
-  return `<td class="mono">${esc(d.user)}</td>
+      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">повторить</button> ${del}`
+      : del;
+  return `${pick}<td class="mono">${esc(d.user)}</td>
     <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
     <td><span class="pill ${esc(d.status)}">${esc(STATUS_RU[d.status] || d.status)}</span>${err}</td>
     <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
@@ -419,6 +446,54 @@ function rowCells(d) {
 }
 
 // Действия — делегирование: слушатель один, переживает перерисовки.
+async function deleteRows(ids, title) {
+  try {
+    const r = await api("/api/downloads/delete", {
+      method: "POST",
+      body: JSON.stringify({ ids, files: true }),
+    });
+    const parts = [`удалено ${(r.deleted || []).length}`];
+    if (r.files_removed) parts.push(`каталогов с диска ${r.files_removed}`);
+    if ((r.skipped_active || []).length) parts.push(`активных пропущено ${r.skipped_active.length}`);
+    if ((r.missing || []).length) parts.push(`не найдено ${r.missing.length}`);
+    if ((r.failed || []).length) parts.push(`ошибок ${r.failed.length}`);
+    toast(`${title}: ${parts.join(", ")}`, (r.failed || []).length ? "bad" : "ok");
+    ids.forEach((id) => dlPick.delete(String(id)));
+    lastData = "";
+  } catch (err) {
+    toast("не удалось удалить: " + failText(err), "bad");
+  }
+  syncPickUi();
+}
+
+dlRows.addEventListener("change", (e) => {
+  const box = e.target.closest("input.pick");
+  if (!box) return;
+  if (box.checked) dlPick.add(box.dataset.id);
+  else dlPick.delete(box.dataset.id);
+  syncPickUi();
+});
+
+dlPickAll.addEventListener("change", () => {
+  dlRows.querySelectorAll("input.pick").forEach((box) => {
+    box.checked = dlPickAll.checked;
+    if (box.checked) dlPick.add(box.dataset.id);
+    else dlPick.delete(box.dataset.id);
+  });
+  syncPickUi();
+});
+
+dlDelSelected.addEventListener("click", async () => {
+  // Берём только то, что реально отмечено в DOM: набор может содержать id
+  // отфильтрованных/исчезнувших строк, удалять их вслепую нельзя.
+  const ids = Array.from(dlRows.querySelectorAll("input.pick"))
+    .filter((box) => box.checked)
+    .map((box) => box.dataset.id);
+  if (!ids.length) return;
+  if (!confirm(`Удалить ${ids.length} записей и их каталоги с диска?`)) return;
+  await deleteRows(ids, "удаление выбранных");
+});
+
 dlRows.addEventListener("click", async (e) => {
   const btn = e.target.closest("button[data-act]");
   if (!btn) return;
@@ -432,6 +507,12 @@ dlRows.addEventListener("click", async (e) => {
       else toast("загрузка отменена", "ok");
     }
     catch (err) { toast("не удалось отменить: " + failText(err), "bad"); }
+  } else if (btn.dataset.act === "delete") {
+    // Удаление необратимо (каталог стирается), поэтому спрашиваем с именем
+    // файла: промах мышью по соседней строке иначе стирал бы чужую загрузку.
+    if (!confirm("Удалить загрузку «" + basename(btn.dataset.path || "") + "» и её каталог с диска?")) return;
+    await deleteRows([id], "удаление");
+    return;
   } else if (btn.dataset.act === "retry") {
     // Путь в окне подтверждения — та же страховка от клика мимо строки, что и
     // у отмены: повтор уводит к другому пиру, промах кончается лишней загрузкой.

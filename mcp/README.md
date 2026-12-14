@@ -20,6 +20,7 @@ download files without implementing the protocol or polling logic.
 | `slskrd_folder_contents` | Files of one folder: name, size, peer-declared bitrate/duration |
 | `slskrd_download_folder` | Queue every audio file of one folder; answers ordered/already_active/failed counters |
 | `slskrd_cancel` | Cancel a queued or running download |
+| `slskrd_delete_downloads` | Delete finished records: `ids` or `all:true` (optionally by `status`), their directories removed unless `files:false` |
 | `slskrd_retry` | Re-run a failed download by searching again and picking a different peer |
 | `slskrd_stats` | Uptime, threads, memory, queue and history counters |
 

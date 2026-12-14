@@ -10,7 +10,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::engine::Engine;
+use crate::engine::{self, Engine};
 use slskrd::state::{
     CancelRequest, DownloadRequest, FetchRequest, FolderEntry, FolderOrder, SearchHit,
     SearchRequest, SlskdDownload,
@@ -153,6 +153,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
         .route("/api/downloads/cancel", post(cancel_download_body))
+        .route("/api/downloads/delete", post(delete_downloads_batch))
         .route("/api/downloads/:id", get(get_download))
         .route("/api/downloads/:id", delete(cancel_download))
         .route("/api/downloads/:id/retry", post(retry_download))
@@ -331,23 +332,172 @@ async fn get_download(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct DeleteQuery {
+    /// Удалить и каталог загрузки (`download_dir/<id>`). По умолчанию ДА:
+    /// единственная кнопка в морде должна убирать и запись, и файлы.
+    #[serde(default)]
+    files: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+struct BatchDeleteRequest {
+    #[serde(default)]
+    ids: Vec<String>,
+    /// Удалить ВСЕ завершённые записи (агент: «почисти историю»).
+    #[serde(default)]
+    all: bool,
+    /// Для `all`: сузить до статуса (`succeeded`/`failed`/`cancelled`).
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    files: Option<bool>,
+}
+
 async fn cancel_download(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<DeleteQuery>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    cancel_outcome(&state, &id).await
+    cancel_outcome(&state, &id, query.files).await
 }
 
-/// `DELETE /api/downloads/<id>`: честный исход отмены.
-///
+/// Пакетное удаление из морды: «выбрать всё / отметить нужные». Каждый id
+/// обрабатывается независимо; исходы не смешиваются в один ok:false.
+async fn delete_downloads_batch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<BatchDeleteRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if request.ids.len() > 500 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "не больше 500 id за один запрос", "code": "bad_request"})),
+        )
+            .into_response();
+    }
+    // `all` — «удалить всё завершённое» (агент), с необязательным сужением
+    // по статусу. Активные не попадают в выборку никогда: их сначала отменяют.
+    let ids: Vec<String> = if request.all {
+        if request.ids.iter().any(|id| !id.trim().is_empty()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "all и ids взаимоисключающи", "code": "bad_request"})),
+            )
+                .into_response();
+        }
+        let wanted = request.status.as_deref().unwrap_or("");
+        if !matches!(wanted, "" | "succeeded" | "failed" | "cancelled") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "status: только succeeded/failed/cancelled", "code": "bad_request"})),
+            )
+                .into_response();
+        }
+        state
+            .engine
+            .state
+            .downloads()
+            .into_iter()
+            .filter(|record| {
+                matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
+                    && (wanted.is_empty() || record.status == wanted)
+            })
+            .map(|record| record.id)
+            .collect()
+    } else {
+        request.ids
+    };
+    let files = request.files.unwrap_or(true);
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    let mut missing = Vec::new();
+    let mut failed = Vec::new();
+    let mut files_removed = 0usize;
+    for id in &ids {
+        match state.engine.delete(id, files).await {
+            Ok(engine::DeleteOutcome::Deleted {
+                status,
+                files_removed: removed,
+            }) => {
+                if removed {
+                    files_removed += 1;
+                }
+                deleted.push(json!({"id": id, "previous_status": status}));
+            }
+            Ok(engine::DeleteOutcome::Active { status }) => {
+                skipped.push(json!({"id": id, "state": status}));
+            }
+            Ok(engine::DeleteOutcome::Missing) => missing.push(id.clone()),
+            Err(error) => {
+                if let Some(response) = persistence_failure(&error) {
+                    return response;
+                }
+                failed.push(json!({"id": id, "error": error}));
+            }
+        }
+    }
+    Json(json!({
+        "deleted": deleted,
+        "files_removed": files_removed,
+        "skipped_active": skipped,
+        "missing": missing,
+        "failed": failed,
+        "remaining": state.engine.state.downloads().len(),
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/downloads/<id>`: ОТМЕНА активной передачи. Удаление записи —
+/// отдельный явный режим `?files=true|false` (иначе случайный cancel агента
+/// стирал бы завершённую загрузку с диска).
 /// ⛔ `Ok(())` из `Engine::cancel` означал «команда поставлена», а не
 /// «передача остановлена»: на уже завершённой записи ответ был `200
 /// {"cancelled": id}`, и агент считал скачанное отменённым. Найдено ревью Qwen.
-async fn cancel_outcome(state: &ApiState, id: &str) -> Response {
+async fn cancel_outcome(state: &ApiState, id: &str, delete_files: Option<bool>) -> Response {
+    // Нет параметра `files` — старое поведение: только отмена.
+    let Some(files) = delete_files else {
+        return cancel_active(state, id).await;
+    };
+    match state.engine.delete(id, files).await {
+        Ok(engine::DeleteOutcome::Deleted {
+            status,
+            files_removed,
+        }) => Json(json!({
+            "deleted": id,
+            "outcome": "deleted",
+            "previous_status": status,
+            "files_removed": files_removed,
+            "retryable": false,
+        }))
+        .into_response(),
+        Ok(engine::DeleteOutcome::Missing) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "загрузка не найдена", "deleted": id, "code": "not_found", "retryable": false})),
+        )
+            .into_response(),
+        Ok(engine::DeleteOutcome::Active { .. }) => cancel_active(state, id).await,
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error, "deleted": id, "code": "delete_failed", "retryable": false})),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn cancel_active(state: &ApiState, id: &str) -> Response {
     match state.engine.cancel(id).await {
         Ok(()) => {
             // ⛔ Движок отвечает `Ok` и на гонку с финалом («отмена, когда
@@ -394,7 +544,7 @@ async fn cancel_download_body(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    cancel_outcome(&state, &request.id).await
+    cancel_outcome(&state, &request.id, None).await
 }
 
 async fn add_download(

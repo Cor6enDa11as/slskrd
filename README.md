@@ -91,7 +91,9 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | POST | `/api/downloads` | `{"remotePath": "korn freak on a leash", "want_lossless": true}` — auto-pick a peer |
 | GET | `/api/downloads` | all downloads |
 | GET | `/api/downloads/{id}` | one download |
-| DELETE | `/api/downloads/{id}` | cancel |
+| DELETE | `/api/downloads/{id}` | cancel an active download (finished records are refused) |
+| DELETE | `/api/downloads/{id}?files=true` | delete a finished record; `files=false` keeps the download directory |
+| POST | `/api/downloads/delete` | `{"ids": [...]}` or `{"all": true, "status": "failed"}` — batch delete records (and their directories unless `files:false`) |
 | GET | `/api/users/{name}/folders` | peer catalog: every directory of the browse listing (full tree), file counts, total bytes |
 | GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration) |
 | POST | `/api/users/{name}/folder-order` | `{"folder": "..."}` — queue every audio file of the folder |
