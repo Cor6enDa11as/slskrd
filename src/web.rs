@@ -179,6 +179,17 @@ mod tests {
             INDEX.contains("filtered.sort(newestFirst)") && INDEX.contains("rankActiveFirst"),
             "renderDownloads обязан сортировать через SORT-CORE-функции"
         );
+        // Регресс 2026-12-15: инверсия условия при создании строки
+        // (`if (!moving)`) оставляла таблицу пустой при любых данных.
+        let flat: String = INDEX.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !flat.contains("if (!moving) { tr = document.createElement(\"tr\");"),
+            "условие создания строки перевёрнуто: при moving=false таблица пустеет"
+        );
+        assert!(
+            flat.contains("if (moving) { tr = document.createElement(\"tr\");"),
+            "создание строки обязано стоять под `if (moving)`"
+        );
 
         // Поведенческая часть: регион исполняется в node на смесиfixture'ов.
         // Node без аргумента драйвера делает самопроверку сюит из этого теста.
