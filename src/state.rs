@@ -134,13 +134,18 @@ pub struct FolderEntry {
 
 /// Файл в каталоге пира. Атрибуты (битрейт/длительность) пир мог не объявить —
 /// тогда `None`, а не ноль: ноль выглядел бы как «бесплатный битрейт».
+/// В JSON None НЕ сериализуется (ключ отсутствует, «absent» — как обещает
+/// MCP-описание slskrd_folder_contents), а не `null` (ревью Qwen №11:
+/// агент не может проверять наличие поля через `in`).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FolderFile {
     pub name: String,
     pub size: u64,
     /// Код 0 — битрейт в килобитах/с (как его шлёт сеть).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
     /// Код 1 — длительность в секундах.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<u32>,
 }
 
@@ -1368,6 +1373,18 @@ impl State {
 pub enum BeginOutcome {
     Created(String),
     Existing(String),
+}
+
+impl BeginOutcome {
+    /// id в обоих исходах — для вызовов, которым нужен именно идентификатор.
+    /// Размеченный результат (Created/Existing) — для тех, кому важно,
+    /// создалась ли запись: счётчик «заказано» не должен считать reuse
+    /// (ревью Qwen/Gemini: ранее результат схлопывался в Ok(id)).
+    pub fn id(&self) -> &str {
+        match self {
+            BeginOutcome::Existing(id) | BeginOutcome::Created(id) => id,
+        }
+    }
 }
 
 /// Чем закончилась попытка отмены.

@@ -50,7 +50,7 @@ function isRetryableStatus(status: number): boolean {
 function codeForStatus(status: number): string {
   if (status === 401 || status === 403) return "unauthorized";
   if (status === 404) return "not_found";
-  if (status === 400) return "bad_request";
+  if (status === 400 || status === 415 || status === 422) return "bad_request";
   if (status === 409) return "conflict";
   if (status === 429) return "rate_limited";
   if (status >= 500) return "daemon_error";
