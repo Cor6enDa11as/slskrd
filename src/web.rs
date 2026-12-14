@@ -149,21 +149,84 @@ mod tests {
     /// /api/downloads отдаёт по возрастанию created_at («новейшие последними» —
     /// контракт MCP-инструмента downloads), поэтому морда обязана сортировать
     /// сама и не полагаться на порядок ответа API.
+    ///
+    /// Ревью показало: точные подстроки не проверяют поведение (закомментированный
+    /// компаратор оставляет тест зелёным) и ломаются от форматирования. Поведение
+    /// сортировки исполняется здесь РЕАЛЬНО в node на маркерном срезе
+    /// SORT-CORE из index.html; текстовые проверки — только структурные маркеры,
+    /// устойчивые к форматированию (ни один не содержит фрагментов выражений).
     #[test]
     fn index_page_downloads_newest_first_guard() {
+        // Чистый срез сортировки обязан существовать и исполняться.
+        let begin_marker = "/* SORT-CORE-BEGIN */";
+        let end_marker = "/* SORT-CORE-END */";
+        let begin = INDEX
+            .find(begin_marker)
+            .expect("index.html обязан определять SORT-CORE срез (начало)");
+        let end = INDEX
+            .find(end_marker)
+            .expect("index.html обязан определять SORT-CORE срез (конец)");
+        assert!(begin < end, "маркеры SORT-CORE обязаны идти в порядке");
+        let core = &INDEX[begin + begin_marker.len()..end];
+        // Тайбрейк по id — как на сервере: порядок КОДОВЫХ ТОЧЕК, не ICU-коллация
+        // (localeCompare на разных локалях может дать другой порядок UUID).
         assert!(
-            INDEX.contains("(b.created_at || 0) - (a.created_at || 0)"),
-            "таблица загрузок обязана сортироваться по created_at по убыванию: свежие записи сверху"
+            !INDEX.contains("localeCompare"),
+            "сортировка морды обязана совпадать с байт-порядком сервера: без localeCompare"
         );
+        // Морда обязана звать именно ядро, а не дублировать компаратор рядом.
         assert!(
-            INDEX.contains("String(b.id).localeCompare(String(a.id))"),
-            "при равных created_at порядок обязан быть детерминированным (тайбрейк по id)"
+            INDEX.contains("filtered.sort(newestFirst)") && INDEX.contains("rankActiveFirst"),
+            "renderDownloads обязан сортировать через SORT-CORE-функции"
         );
-        // «Активные сверху» не должно отменять новый порядок: сортировка по рангу
-        // обязана быть стабильной (slice().sort по рангу без своих тайбрейков).
-        assert!(
-            INDEX.contains("rows = rows.slice().sort((a, b) => rank(a) - rank(b));"),
-            "сортировка «активные сверху» обязана оставаться стабильной поверх «свежие сверху»"
-        );
+
+        // Поведенческая часть: регион исполняется в node на смесиfixture'ов.
+        // Node без аргумента драйвера делает самопроверку сюит из этого теста.
+        const DRIVER: &str = r#"
+function expect(cond, msg) { if (!cond) { console.error("FAIL: " + msg); process.exit(1); } }
+// По возрастанию created_at сервера → морда сверху свежие.
+let rows = [{id: "a", created_at: 1}, {id: "b", created_at: 2}];
+rows.sort(newestFirst);
+expect(rows[0].id === "b", "свежий created_at сверху");
+// Равные created_at: тайбрейк по id в ПОРЯДКЕ КОДОВЫХ ТОЧЕК по убыванию
+// (сервер сортирует пару (created_at, id) — id по возрастанию; свежие
+// сверху зеркалит в большее id первым).
+rows = [{id: "aa", created_at: 5}, {id: "ab", created_at: 5}, {id: "Ba", created_at: 5}];
+rows.sort(newestFirst);
+expect(rows[0].id === "ab" && rows[1].id === "aa" && rows[2].id === "Ba",
+  "тайбрейк id — кодовые точки по убыванию (0x42 < 0x61)");
+expect(String("B") < String("a"), "санити: кодовые точки, не коллация");
+// «Активные сверху»: ранги бегут группами, внутри группы — порядок newestFirst.
+rows = [
+  {id: "1", created_at: 9, status: "succeeded"},
+  {id: "2", created_at: 8, status: "running"},
+  {id: "3", created_at: 7, status: "succeeded"},
+  {id: "4", created_at: 6, status: "queued"},
+  {id: "5", created_at: 5, status: "running"},
+];
+rows.sort(newestFirst).sort((a, b) => rankActiveFirst(a) - rankActiveFirst(b));
+expect(rows.map((r) => r.id).join("") === "25413",
+  "активные сверху; внутри ранга — свежие сверху");
+"#;
+        let script = format!("{core}\n{DRIVER}");
+        match std::process::Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(&script)
+            .output()
+        {
+            Ok(output) => {
+                let out = String::from_utf8_lossy(&output.stdout[..]);
+                let err = String::from_utf8_lossy(&output.stderr[..]);
+                assert!(
+                    output.status.success(),
+                    "исполнение сортировки морды в node сломалось: {out}{err}"
+                );
+            }
+            // Node нет (экзотическая сборка/минимальный CI-образ): поведение не
+            // проверяем молча — структурные маркеры выше остаются смоук-гваардом.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("node не смог запуститься: {error}"),
+        }
     }
 }
