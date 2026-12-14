@@ -56,8 +56,18 @@ mod tests {
     #[test]
     fn index_page_tabs_and_actions_guards() {
         assert!(
-            INDEX.contains("data-tab=\"search\"") && INDEX.contains("data-tab=\"status\""),
-            "вкладки поиска и статуса должны существовать"
+            INDEX.contains("data-tab=\"search\""),
+            "вкладка поиска должна существовать"
+        );
+        // Вкладка «Статус» убрана владельцем: сводка живёт чипами в шапке
+        // «Загрузок», технические числа — только в /api/stats.
+        assert!(
+            !INDEX.contains("data-tab=\"status\"") && !INDEX.contains("renderStatus"),
+            "техническая вкладка «Статус» не должна вернуться"
+        );
+        assert!(
+            INDEX.contains("chip\">активных"),
+            "шапка обязана показывать сводку чипами"
         );
         assert!(
             INDEX.contains("/api/searches"),
@@ -78,10 +88,6 @@ mod tests {
         assert!(
             INDEX.contains("confirm("),
             "разрушительное действие (отмена) требует подтверждения"
-        );
-        assert!(
-            INDEX.contains("session_drops"),
-            "вкладка статуса обязана показывать счётчик разрывов сессии"
         );
         assert!(
             INDEX.contains("slskrd-token"),
@@ -120,8 +126,8 @@ mod tests {
             "503 от /api/status с телом статуса — данные о деградации, а не потеря связи"
         );
         assert!(
-            INDEX.contains("СОСТОЯНИЕ НЕ СОХРАНЯЕТСЯ"),
-            "оператор обязан видеть деградацию персистенции"
+            INDEX.contains("хранилище:"),
+            "оператор обязан видеть деградацию персистенции (чип в шапке)"
         );
         assert!(
             INDEX.contains("already_finished"),

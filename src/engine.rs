@@ -2022,6 +2022,11 @@ fn pick_and_start(
 }
 
 impl Engine {
+    /// Сколько секунд демон работает (для шапки морды и /api/status).
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
     /// Служебные числа для `/api/stats`.
     ///
     /// Потоки и память читаются из `/proc/self` — без сторонних крейтов.
