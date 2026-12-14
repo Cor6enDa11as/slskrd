@@ -454,6 +454,19 @@ impl State {
         }
     }
 
+    /// Забыть запись навсегда (явное удаление пользователем): убираем её из
+    /// истории, прогресса, remote-queue и очереди ожидания. Возвращает снятую
+    /// запись — API по ней решает, что делать с файлами.
+    pub fn forget_download(&self, id: &str) -> Option<DownloadRecord> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let record = inner.downloads.remove(id)?;
+        inner.progress.remove(id);
+        inner.remote_queued.remove(id);
+        inner.finalizing.remove(id);
+        inner.pending.retain(|(pending_id, ..)| pending_id != id);
+        Some(record)
+    }
+
     pub fn downloads(&self) -> Vec<DownloadRecord> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut all: Vec<_> = inner.downloads.values().cloned().collect();

@@ -567,6 +567,10 @@ mod resume_tests;
 #[path = "engine_folder_tests.rs"]
 mod folder_tests;
 
+#[cfg(test)]
+#[path = "engine_delete_tests.rs"]
+mod delete_tests;
+
 impl Engine {
     pub async fn start(config: Config) -> Result<Self, String> {
         // ⛔ Одна очередь на всё — долгий поиск задерживает скачивание.
@@ -2112,6 +2116,84 @@ impl Engine {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let caller = self.enqueue(&self.tx_urgent, Command::Cancel { ask, reply })?;
         caller.wait(rx).await
+    }
+}
+
+/// Исход явного удаления записи (не отмены): терминальные записи можно
+/// снять из истории и, по запросу, удалить каталог загрузки с диска.
+pub enum DeleteOutcome {
+    Deleted {
+        status: String,
+        files_removed: bool,
+    },
+    /// Запись ещё живая — удалять нельзя, сначала отмена.
+    Active {
+        status: String,
+    },
+    Missing,
+}
+
+impl Engine {
+    /// Удалить терминальную запись. Активные не трогаем: у владельца есть
+    /// отдельная операция «отменить», а удаление записи посреди передачи
+    /// осиротило бы работающую передачу.
+    ///
+    /// `remove_files` удаляет каталог `download_dir/<id>` целиком, только если
+    /// он РЕАЛЬНО лежит внутри download_dir (canonicalize + префикс): id —
+    /// компонент пути из состояния, но защита не полагается на это.
+    pub async fn delete(&self, id: &str, remove_files: bool) -> Result<DeleteOutcome, String> {
+        let Some(record) = self.state.download(id) else {
+            return Ok(DeleteOutcome::Missing);
+        };
+        if !matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled") {
+            return Ok(DeleteOutcome::Active {
+                status: record.status,
+            });
+        }
+        let mut files_removed = false;
+        if remove_files {
+            files_removed = remove_download_dir(&self.config.download_dir, id)?;
+        }
+        self.state.forget_download(id);
+        persist_state(&self.state, &self.store)?;
+        Ok(DeleteOutcome::Deleted {
+            status: record.status,
+            files_removed,
+        })
+    }
+}
+
+/// Удалить каталог одной загрузки внутри `download_root`.
+///
+/// `id` — компонент пути из состояния, но защита не полагается на это:
+/// канонизируем корень и цель и требуем префикс. Симлинк наружу, чужой путь
+/// и «..» файлов не трогают (возвращают `Ok(false)`), отсутствие каталога —
+/// тоже `Ok(false)`: запись могла быть удалена руками.
+fn remove_download_dir(download_root: &str, id: &str) -> Result<bool, String> {
+    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\']) {
+        return Err("недопустимый идентификатор загрузки".to_owned());
+    }
+    let root = std::fs::canonicalize(download_root)
+        .map_err(|error| format!("каталог загрузок {download_root}: {error}"))?;
+    match std::fs::canonicalize(root.join(id)) {
+        Ok(real) if real.starts_with(&root) && real.is_dir() => {
+            std::fs::remove_dir_all(&real)
+                .map_err(|error| format!("удалить каталог {}: {error}", real.display()))?;
+            Ok(true)
+        }
+        Ok(real) => {
+            warn!(
+                "удаление {}: каталог {} вне download_dir — файлы не тронуты",
+                id,
+                real.display()
+            );
+            Ok(false)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => {
+            warn!("удаление {}: каталог не проверен: {error}", id);
+            Ok(false)
+        }
     }
 }
 

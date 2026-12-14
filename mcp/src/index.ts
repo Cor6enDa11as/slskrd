@@ -585,6 +585,55 @@ server.registerTool(
   },
 );
 
+// ── delete records ─────────────────────────────────────────────────────────
+
+server.registerTool(
+  "slskrd_delete_downloads",
+  {
+    title: "Delete download records",
+    description:
+      "Permanently delete FINISHED download records — a specific set (`ids`) or everything at once " +
+      "(`all: true`, optionally narrowed by `status`). By default each deleted record's download " +
+      "directory is removed from disk as well (`files: false` keeps the files). " +
+      "Queued/running transfers are never deleted: cancel them first with slskrd_cancel. " +
+      "Irreversible — a deleted record cannot be retried or polled afterwards.",
+    inputSchema: {
+      ids: z
+        .array(z.string())
+        .optional()
+        .describe("Download ids to delete (from slskrd_downloads)"),
+      all: z.boolean().optional().describe("Delete every finished record"),
+      status: z
+        .enum(["succeeded", "failed", "cancelled"])
+        .optional()
+        .describe("With all:true — narrow to one status"),
+      files: z
+        .boolean()
+        .optional()
+        .describe("Also remove the download directory (default true)"),
+    },
+  },
+  async ({ ids, all, status, files }) => {
+    try {
+      if (!all && !(ids && ids.length)) {
+        return failure(new Error("give ids or all:true"));
+      }
+      const body = await api("/api/downloads/delete", {
+        method: "POST",
+        body: JSON.stringify({
+          ids: ids ?? [],
+          all: Boolean(all),
+          status,
+          files: files ?? true,
+        }),
+      });
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
 // ── retry on another peer ──────────────────────────────────────────────────
 
 server.registerTool(
