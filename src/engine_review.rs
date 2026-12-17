@@ -16,7 +16,13 @@ pub(super) fn fail_start(state: &State, store: &Store, id: &str, reason: &str) {
     let _ = persist_state(state, store);
 }
 
-pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::time::Duration) {
+pub(super) fn finish_completed(
+    state: &State,
+    id: &str,
+    dir: &str,
+    wait: std::time::Duration,
+    v0_root: &str,
+) {
     let Some(record) = state.begin_finalization(id) else {
         return;
     };
@@ -68,6 +74,21 @@ pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::ti
                 })
         }
     };
+    // v0-загрузки (заказ через `/api/v0`) принадлежат стейджингу slskd:
+    // клиент ищет файл в `<v0_root>/<destination>/<basename>`. Переезд — ДО
+    // фиксации `succeeded`, иначе клиент увидел бы «готово» без файла.
+    // Ошибка переезда — честный провал передачи, а не успех с файлом не там.
+    let outcome = match outcome {
+        Ok((file, size)) => match record.destination.as_deref() {
+            Some(destination) => {
+                crate::slskd_dest::land_in_destination(v0_root, destination, &file)
+                    .map(|landed| (landed, size))
+                    .map_err(|error| format!("v0-стейджинг: {error}"))
+            }
+            None => Ok((file, size)),
+        },
+        Err(reason) => Err(reason),
+    };
     // Commit path, bytes and terminal status together. Cancellation before
     // the claim wins; once claimed, do not interrupt file validation.
     // Duplicate Completed cannot count twice.
@@ -98,6 +119,11 @@ pub(super) fn finish_completed(state: &State, id: &str, dir: &str, wait: std::ti
     if succeeded {
         state.bump_completed();
         info!("[library] готово: {id}");
+        if record.destination.is_some() {
+            // Файл переехал в v0-стейджинг; пустая изолированная папка больше
+            // не нужна. Не пустая (мусор/частичка) — остаётся для разбора.
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
@@ -185,6 +211,7 @@ mod tests {
                 "id",
                 self.dir.to_str().unwrap(),
                 std::time::Duration::ZERO,
+                "/nonexistent-v0",
             );
         }
         fn record(&self) -> DownloadRecord {
@@ -233,6 +260,7 @@ mod tests {
             "id",
             mine.to_str().unwrap(),
             std::time::Duration::ZERO,
+            "/nonexistent-v0",
         );
         assert_eq!(f.record().status, "failed");
         assert!(f.record().local_path.is_none());
@@ -284,6 +312,7 @@ mod tests {
                     "id",
                     f.dir.to_str().unwrap(),
                     std::time::Duration::from_secs(2),
+                    "/nonexistent-v0",
                 )
             });
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -313,6 +342,7 @@ mod tests {
                 "id",
                 f.dir.to_str().unwrap(),
                 std::time::Duration::from_secs(2),
+                "/nonexistent-v0",
             );
         });
         assert_eq!(f.record().status, "succeeded");

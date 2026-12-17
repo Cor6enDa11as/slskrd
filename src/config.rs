@@ -43,6 +43,16 @@ pub struct Config {
     /// поиска; офлайн-пир ответит тишиной и упрётся в этот потолок.
     #[serde(default = "default_browse_timeout")]
     pub browse_timeout_seconds: u64,
+    /// Корень стейджинга slskd-совместимого API (`/api/v0`).
+    ///
+    /// Slskd пишет файлы в `<downloads>/<destination>/<basename>`, и клиент
+    /// (Soulbeet) ищет их именно там, на СВОЁМ смонтированном DOWNLOAD_PATH.
+    /// Поэтому v0-загрузки нельзя сваливать в `download_dir/<id>`: их надо
+    /// перекладывать в этот корень по `destination` из батча.
+    /// Пусто — используется `download_dir` (тогда клиент должен монтировать
+    /// тот же каталог).
+    #[serde(default)]
+    pub v0_download_dir: String,
 }
 
 fn default_http_bind() -> String {
@@ -98,6 +108,11 @@ impl Config {
                 "нужны username и password (в файле или SLSKRD_USERNAME/SLSKRD_PASSWORD)"
                     .to_owned(),
             );
+        }
+        // v0-стейджинг по умолчанию — тот же каталог загрузок: клиент может
+        // монтировать его как свой DOWNLOAD_PATH.
+        if config.v0_download_dir.trim().is_empty() {
+            config.v0_download_dir = config.download_dir.clone();
         }
         // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
         // трафик, но и запись на диск. На 127.0.0.1 это допустимо (локальный

@@ -5,21 +5,24 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use serde_json::json;
 
 use crate::engine::{self, Engine};
 use slskrd::state::{
-    CancelRequest, DownloadRequest, FetchRequest, FolderEntry, FolderOrder, SearchHit,
-    SearchRequest, SlskdDownload,
+    CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry, FolderOrder,
+    SearchHit, SearchRequest, SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile,
+    SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup,
 };
 
 #[derive(Clone)]
 struct ApiState {
     engine: Arc<Engine>,
     token: Option<String>,
+    /// Состояние slskd-совместимого слоя: поиски, батчи, семафор поисков.
+    v0: Arc<V0State>,
 }
 
 /// Test seam invokes the actual private handlers, never a replacement policy.
@@ -37,6 +40,7 @@ pub(crate) mod folder_test_seams {
         State(super::ApiState {
             engine,
             token: None,
+            v0: super::new_v0_state(),
         })
     }
 
@@ -85,6 +89,7 @@ pub(crate) async fn lifecycle_test_request(
     let state = State(ApiState {
         engine,
         token: None,
+        v0: new_v0_state(),
     });
     if fetch_request {
         fetch(
@@ -118,6 +123,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
         State(ApiState {
             engine,
             token: None,
+            v0: new_v0_state(),
         }),
         HeaderMap::new(),
     )
@@ -141,7 +147,14 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
     // `token` уходит в state. Хендлерам оставлен `authorized` второй линией;
     // сверяют через общий credential_ok, так что правила не разъезжаются.
     let gate_token: Option<Arc<String>> = token.clone().map(Arc::new);
-    let state = ApiState { engine, token };
+    let state = ApiState {
+        engine,
+        token,
+        v0: new_v0_state(),
+    };
+    // Известные батчи восстанавливаем из истории: `batchId` есть в записи,
+    // иначе повтор уже принятого id после рестарта проходил как новый заказ.
+    restore_batches(&state.v0, &state.engine.state.downloads());
 
     // ⛔ `truncate(..)` отсекает хвост — то есть при сортировке «лучшие первыми»
     // он режет ХУДШИХ. Перепутать направление = отдавать агенту худшие N,
@@ -165,6 +178,32 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
             get(user_folder_contents),
         )
         .route("/api/users/:name/folder-order", post(user_folder_order))
+        // slskd-совместимый слой: клиенты (Soulbeet) ходят в /api/v0/* с тем
+        // же X-API-Key; ключ и ворота — общие с нашим API.
+        .route("/api/v0/session", get(v0_session))
+        .route("/api/v0/application", get(v0_application))
+        .route("/api/v0/options", get(v0_options))
+        .route("/api/v0/files/downloads/directories", get(v0_directories))
+        .route("/api/v0/searches", post(v0_create_search))
+        .route(
+            "/api/v0/searches/:id",
+            get(v0_search_status)
+                .put(v0_stop_search)
+                .delete(v0_delete_search),
+        )
+        .route("/api/v0/searches/:id/responses", get(v0_search_responses))
+        .route("/api/v0/transfers/downloads", get(v0_list_downloads))
+        .route("/api/v0/transfers/downloads/batches", post(v0_batch))
+        .route("/api/v0/transfers/downloads/:user", get(v0_user_downloads))
+        .route(
+            "/api/v0/transfers/downloads/:user/:id",
+            get(v0_get_download).delete(v0_cancel_download),
+        )
+        .route(
+            "/api/v0/transfers/downloads/:user/:id/position",
+            get(v0_position),
+        )
+        .route("/api/v0/users/:name/status", get(v0_user_status))
         .with_state(state)
         // Слой СТРОГО на /api: морда на "/" должна открываться без токена
         // (токен она вводит сама из localStorage после загрузки страницы).
@@ -1295,6 +1334,1339 @@ mod folder_order_response_tests {
 /// Экстракторы axum выполняются ДО тела хендлера: без ворот на роутере запрос
 /// с кривым JSON и без токена уходил в 422/415 вместо обещанных 401/400
 /// (ревью v3 №10). Регресс проживает реальный Router с token_gate.
+// ── slskd-совместимый API (`/api/v0`) ──────────────────────────────────────
+//
+// Клиенты «под slskd» (Soulbeet и другие) ходят сюда и авторизуются тем же
+// `X-API-Key`, что и наш `/api/*`: ключ один, проверка одна (`credential_ok`),
+// иначе два места разъедутся.
+//
+// ⛔ Экранный формат — контракт с ЧУЖИМ кодом. Точные имена полей и статусы
+// сверены с `lib/soulbeet/src/slskd/{client.rs,models.rs}` и
+// `lib/shared/src/slskd.rs` (Soulbeet): поиск читается ТОЛЬКО после
+// `GET searches/{id}/responses`, состояния передач — флаги через запятую,
+// `/position` — голое число, батч повторно с тем же id — 409.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Сколько держать завершённый поиск, если клиент его так и не удалил.
+const SEARCH_RETENTION: Duration = Duration::from_secs(30 * 60);
+/// Сколько поисков держать одновременно (защита от роста памяти).
+const MAX_SEARCHES: usize = 64;
+/// Предел записей батчей, помним последние.
+const MAX_BATCHES: usize = 256;
+/// Предел числа файлов в ответе поиска: 20k уже мегабайты JSON.
+const MAX_SEARCH_FILES: usize = 20_000;
+
+/// Состояние слоя. Живёт в `Arc` рядом с движком.
+pub(crate) struct V0State {
+    searches: Mutex<HashMap<String, Arc<SearchEntry>>>,
+    /// ⛔ `Engine::search` синхронный и занимает единственный воркер: два
+    /// параллельных поиска не «ускорят», а выстроят очередь. Пропуск — один.
+    search_gate: tokio::sync::Semaphore,
+    batches: Mutex<HashMap<String, BatchSlot>>,
+    session_id: String,
+}
+
+pub(crate) fn new_v0_state() -> Arc<V0State> {
+    Arc::new(V0State {
+        searches: Mutex::new(HashMap::new()),
+        search_gate: tokio::sync::Semaphore::new(1),
+        batches: Mutex::new(HashMap::new()),
+        session_id: uuid::Uuid::new_v4().to_string(),
+    })
+}
+
+/// Запись батча: пока оформляется — `done: None` (повтор с тем же id → 409),
+/// после — список `(filename, download_id)`. `created` нужен для вытеснения
+/// самых старых и для TTL: брошенный клиентом батч не должен держать id вечно.
+struct BatchSlot {
+    created: u64,
+    done: Option<Vec<(String, String)>>,
+}
+
+impl BatchSlot {
+    fn is_done(&self) -> bool {
+        self.done.is_some()
+    }
+}
+
+struct SearchEntry {
+    id: String,
+    text: String,
+    created: u64,
+    started: u64,
+    cancelled: AtomicBool,
+    progress: Mutex<SearchProgress>,
+}
+
+enum SearchProgress {
+    Running,
+    Done {
+        state: &'static str,
+        responses: Vec<SlskdSearchResponse>,
+        /// ⛔ Считать `unix_now()` в `status()` нельзя: каждый опрос отдавал
+        /// новое `endedAt`, и клиент видел «поиск всё ещё заканчивается».
+        ended: u64,
+    },
+}
+
+impl SearchEntry {
+    fn new(id: String, text: String) -> Self {
+        let now = unix_now();
+        Self {
+            id,
+            text,
+            created: now,
+            started: now,
+            cancelled: AtomicBool::new(false),
+            progress: Mutex::new(SearchProgress::Running),
+        }
+    }
+
+    fn finish(&self, state: &'static str, responses: Vec<SlskdSearchResponse>) {
+        let mut progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        *progress = SearchProgress::Done {
+            state,
+            responses,
+            ended: unix_now(),
+        };
+    }
+
+    fn status(&self) -> SlskdSearch {
+        let progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        match &*progress {
+            SearchProgress::Running => SlskdSearch {
+                id: self.id.clone(),
+                search_text: self.text.clone(),
+                state: "InProgress".to_owned(),
+                is_complete: false,
+                response_count: 0,
+                file_count: 0,
+                created_at: rfc3339(self.created),
+                started_at: rfc3339(self.started),
+                ended_at: None,
+            },
+            SearchProgress::Done {
+                state,
+                responses,
+                ended,
+            } => SlskdSearch {
+                id: self.id.clone(),
+                search_text: self.text.clone(),
+                state: (*state).to_owned(),
+                is_complete: true,
+                response_count: responses.len() as u32,
+                file_count: responses.iter().map(|r| r.files.len() as u64).sum(),
+                created_at: rfc3339(self.created),
+                started_at: rfc3339(self.started),
+                ended_at: Some(rfc3339(*ended)),
+            },
+        }
+    }
+
+    fn responses(&self) -> Vec<SlskdSearchResponse> {
+        match &*self.progress.lock().unwrap_or_else(|p| p.into_inner()) {
+            SearchProgress::Done { responses, .. } => responses.clone(),
+            SearchProgress::Running => Vec::new(),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        matches!(
+            &*self.progress.lock().unwrap_or_else(|p| p.into_inner()),
+            SearchProgress::Running
+        )
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// RFC3339 в UTC: slskd отдаёт ISO-8601, а клиент хранит строку как есть.
+pub(crate) fn rfc3339(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// Дни от эпохи → (год, месяц, день). Алгоритм Hinnant, без зависимостей.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+fn extension_of(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Сгруппировать плоские хиты движка в ответы пиров, как их ждёт slskd-клиент.
+///
+/// Аудио-атрибуты движок пока не собирает (отложенный пункт), поэтому
+/// `bitRate/length/sampleRate/bitDepth` — null: клиент это допускает, а
+/// `extension` он сам достаёт из имени файла.
+pub(crate) fn group_search_responses(
+    hits: Vec<SearchHit>,
+    min_upload_speed: u32,
+) -> Vec<SlskdSearchResponse> {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, Vec<SearchHit>> = HashMap::new();
+    let mut total = 0usize;
+    for hit in hits {
+        if total >= MAX_SEARCH_FILES {
+            break;
+        }
+        if !grouped.contains_key(&hit.user) {
+            order.push(hit.user.clone());
+        }
+        grouped.entry(hit.user.clone()).or_default().push(hit);
+        total += 1;
+    }
+    order
+        .into_iter()
+        .filter_map(|user| {
+            let hits = grouped.remove(&user)?;
+            let has_free_upload_slot = hits.iter().any(|hit| hit.free_slot);
+            let speed = hits
+                .iter()
+                .filter_map(|hit| hit.speed)
+                .max()
+                .unwrap_or(0)
+                .min(i32::MAX as u64);
+            if min_upload_speed > 0 && speed < u64::from(min_upload_speed) {
+                // slskd отбрасывает пиров ниже порога; раньше параметр
+                // принимался и молча игнорировался.
+                return None;
+            }
+            let files = hits
+                .into_iter()
+                .map(|hit| SlskdSearchFile {
+                    extension: extension_of(&hit.path),
+                    filename: hit.path,
+                    size: hit.size,
+                    bit_rate: None,
+                    length: None,
+                    sample_rate: None,
+                    bit_depth: None,
+                    is_variable_bit_rate: false,
+                })
+                .collect();
+            Some(SlskdSearchResponse {
+                username: user,
+                files,
+                has_free_upload_slot,
+                upload_speed: speed as i32,
+                queue_length: 0,
+                locked_file_count: 0,
+            })
+        })
+        .collect()
+}
+
+fn record_size(record: &DownloadRecord) -> u64 {
+    if record.size > 0 {
+        record.size
+    } else {
+        record.expected_size
+    }
+}
+
+/// Проекция записи движка в transfer-документ slskd.
+pub(crate) fn slskd_transfer(record: &DownloadRecord, now: u64) -> SlskdTransferFile {
+    let size = record_size(record);
+    let terminal = matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled");
+    let percent = if size > 0 {
+        (record.bytes_downloaded as f64 / size as f64 * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    SlskdTransferFile {
+        id: record.id.clone(),
+        batch_id: record.batch_id.clone(),
+        username: record.user.clone(),
+        direction: "Download",
+        filename: record.remote_path.clone(),
+        size: size.min(i64::MAX as u64) as i64,
+        state: slskrd::state::slskd_state_name(&record.status).to_owned(),
+        requested_at: rfc3339(record.created_at),
+        enqueued_at: Some(rfc3339(record.created_at)),
+        started_at: record.started().then(|| rfc3339(record.created_at)),
+        // ⛔ `endedAt` обязателен для терминальных состояний: иначе клиент
+        // считает провал «ждущим повтора» и держит строку в Queued 30 с.
+        ended_at: terminal.then(|| rfc3339(now.max(record.created_at))),
+        bytes_transferred: record.bytes_downloaded.min(i64::MAX as u64) as i64,
+        average_speed: 0.0,
+        elapsed_time: None,
+        percent_complete: percent,
+        remaining_time: None,
+        exception: record.error.clone(),
+        attempts: 1,
+        place_in_queue: None,
+        removed: false,
+    }
+}
+
+fn remote_directory(path: &str) -> String {
+    path.rsplit_once(['\\', '/'])
+        .map(|(directory, _)| directory.to_owned())
+        .unwrap_or_default()
+}
+
+/// Сгруппировать записи по пиру и каталогу (slskd: `{username, directories}`).
+pub(crate) fn group_transfers(records: &[DownloadRecord], now: u64) -> Vec<SlskdTransferGroup> {
+    let mut users: Vec<String> = Vec::new();
+    let mut by_user: HashMap<String, Vec<SlskdTransferFile>> = HashMap::new();
+    for record in records {
+        if !by_user.contains_key(&record.user) {
+            users.push(record.user.clone());
+        }
+        by_user
+            .entry(record.user.clone())
+            .or_default()
+            .push(slskd_transfer(record, now));
+    }
+    users
+        .into_iter()
+        .filter_map(|user| {
+            let files = by_user.remove(&user)?;
+            let mut directories: Vec<SlskdTransferDirectory> = Vec::new();
+            for file in files {
+                let directory = remote_directory(&file.filename);
+                match directories
+                    .iter_mut()
+                    .find(|existing| existing.directory == directory)
+                {
+                    Some(existing) => existing.files.push(file),
+                    None => directories.push(SlskdTransferDirectory {
+                        directory,
+                        files: vec![file],
+                    }),
+                }
+            }
+            Some(SlskdTransferGroup {
+                username: user,
+                directories,
+            })
+        })
+        .collect()
+}
+
+/// Сколько помнить id батча. slskd держит записи до перезапуска, но у нас
+/// идемпотентность — защита от повторной закачки, а не вечный журнал: через
+/// сутки повтор с тем же id уже не должен считаться дублем.
+const BATCH_RETENTION: u64 = 24 * 60 * 60;
+
+/// Зарезервировать id батча. `false` — такой батч уже принят (клиент повторил
+/// запрос, потеряв ответ): по контракту slskd это 409, а не вторая закачка.
+///
+/// ⛔ Лимит действует ЖЁСТКО: если вытеснить нечего (все слоты `Running`),
+/// резервирование отказывает, а не вставляет сверх `MAX_BATCHES` (найдено
+/// ревью Qwen и ChatGPT независимо).
+fn reserve_batch(state: &V0State, id: &str) -> bool {
+    let mut batches = state.batches.lock().unwrap_or_else(|p| p.into_inner());
+    if batches.contains_key(id) {
+        return false;
+    }
+    let now = unix_now();
+    // TTL: брошенный клиентом батч не держит id вечно.
+    batches.retain(|_, slot| now.saturating_sub(slot.created) < BATCH_RETENTION);
+    while batches.len() >= MAX_BATCHES {
+        let oldest_done = batches
+            .iter()
+            .filter(|(_, slot)| slot.is_done())
+            .min_by_key(|(_, slot)| slot.created)
+            .map(|(id, _)| id.clone());
+        match oldest_done {
+            Some(oldest) => {
+                batches.remove(&oldest);
+            }
+            // Вытеснять нечего (все ещё выполняются) — отказ вместо обхода лимита.
+            None => return false,
+        }
+    }
+    batches.insert(
+        id.to_owned(),
+        BatchSlot {
+            created: now,
+            done: None,
+        },
+    );
+    true
+}
+
+fn finish_batch(state: &V0State, id: &str, transfers: Vec<(String, String)>) {
+    let mut batches = state.batches.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(slot) = batches.get_mut(id) {
+        slot.done = Some(transfers);
+        return;
+    }
+    batches.insert(
+        id.to_owned(),
+        BatchSlot {
+            created: unix_now(),
+            done: Some(transfers),
+        },
+    );
+}
+
+/// Забыть резервирование, если батч так и не оформился (паника, обрыв
+/// соединения, ранний выход): иначе id остаётся занятым до TTL, и любой повтор
+/// получает 409 при пустой истории передач.
+fn abandon_batch(state: &V0State, id: &str) {
+    let mut batches = state.batches.lock().unwrap_or_else(|p| p.into_inner());
+    if batches.get(id).is_some_and(|slot| !slot.is_done()) {
+        batches.remove(id);
+    }
+}
+
+/// Снимает незавершённое резервирование при любом раннем выходе обработчика.
+struct BatchGuard {
+    state: Arc<V0State>,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            abandon_batch(&self.state, &self.id);
+        }
+    }
+}
+
+/// Восстановить известные батчи из истории передач: `batchId` хранится в
+/// записи, поэтому после рестарта повтор ранее принятого id снова даёт 409, а
+/// `GET transfers/downloads` содержит файлы для сверки (найдено ChatGPT).
+pub(crate) fn restore_batches(state: &V0State, records: &[DownloadRecord]) {
+    let mut batches = state.batches.lock().unwrap_or_else(|p| p.into_inner());
+    for record in records {
+        let Some(batch_id) = record.batch_id.as_deref() else {
+            continue;
+        };
+        let slot = batches
+            .entry(batch_id.to_owned())
+            .or_insert_with(|| BatchSlot {
+                created: record.created_at,
+                done: Some(Vec::new()),
+            });
+        if let Some(done) = slot.done.as_mut() {
+            if !done.iter().any(|(name, _)| name == &record.remote_path) {
+                done.push((record.remote_path.clone(), record.id.clone()));
+            }
+        }
+        slot.created = slot.created.min(record.created_at);
+    }
+}
+
+async fn v0_session(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let config = state.engine.config();
+    Json(json!({
+        "id": state.v0.session_id,
+        "loggedIn": true,
+        "isLoggedIn": true,
+        "username": config.username,
+        "address": config.server_address,
+        "port": config.listen_port,
+        "avatar": null,
+        "isAdmin": true,
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+    .into_response()
+}
+
+/// `GET /api/v0/application` — клиент проверяет `server.isConnected/isLoggedIn`,
+/// иначе считает бэкенд нерабочим.
+async fn v0_application(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let config = state.engine.config();
+    Json(json!({
+        "application": { "version": env!("CARGO_PKG_VERSION") },
+        "server": {
+            "address": config.server_address,
+            "ipEndPoint": null,
+            "state": "Connected, LoggedIn",
+            "username": config.username,
+            "isConnected": true,
+            "isLoggedIn": true,
+            "isTransitioning": false,
+        },
+        "shares": {},
+        "system": { "version": env!("CARGO_PKG_VERSION") },
+    }))
+    .into_response()
+}
+
+/// `GET /api/v0/options` — Soulbeet читает `transfers.download.retry.attempts`
+/// и `directories.downloads`; меньше 1 в attempts он считает битым ответом.
+async fn v0_options(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let config = state.engine.config();
+    Json(json!({
+        "directories": {
+            "downloads": config.v0_download_dir,
+            "incomplete": config.download_dir,
+        },
+        "transfers": {
+            "download": {
+                // Повторов внутри передачи у нас нет: провал терминален, и
+                // клиент должен узнать об этом сразу, а не через 30 с.
+                "retry": { "attempts": 1 },
+                "destination": config.v0_download_dir,
+            },
+            "upload": {},
+        },
+        "network": {
+            "server": config.server_address,
+            "listenPort": config.listen_port,
+        },
+    }))
+    .into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct V0DirectoriesQuery {
+    #[serde(default)]
+    recursive: bool,
+}
+
+/// `GET /api/v0/files/downloads/directories` — листинг каталога загрузок.
+/// Soulbeet использует его для проверки, что его DOWNLOAD_PATH и каталог
+/// slskd — один и тот же том; поле `name`/`fullName` должно быть настоящим.
+async fn v0_directories(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<V0DirectoriesQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let root = state.engine.config().v0_download_dir.clone();
+    match list_directories(&root, query.recursive) {
+        Ok(entries) => Json(json!(entries)).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!(error))).into_response(),
+    }
+}
+
+fn list_directories(root: &str, recursive: bool) -> Result<Vec<serde_json::Value>, String> {
+    let root_path = std::path::Path::new(root);
+    let mut entries = Vec::new();
+    let mut queue = vec![root_path.to_path_buf()];
+    while let Some(directory) = queue.pop() {
+        let read = match std::fs::read_dir(&directory) {
+            Ok(read) => read,
+            // Пустой/ещё не созданный корень — это НЕ ошибка: клиент проверяет
+            // том до первой загрузки и вправе увидеть пустой список.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if directory == root_path => {
+                return Err(format!("{}: {error}", directory.display()))
+            }
+            Err(_) => continue,
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            // ⛔ `is_dir()` следует по симлинкам: подложенный симлинк уводил
+            // рекурсивный обход за пределы v0-корня и раскрывал чужие имена.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            entries.push(json!({
+                "name": entry.file_name().to_string_lossy(),
+                "fullName": path.to_string_lossy(),
+            }));
+            if recursive {
+                queue.push(path);
+            }
+        }
+        if !recursive {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct V0SearchRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, alias = "searchText", alias = "text", alias = "query")]
+    search_text: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    search_timeout: Option<u64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    filter_responses: Option<bool>,
+    #[serde(default)]
+    minimum_peer_upload_speed: Option<u32>,
+}
+
+/// `POST /api/v0/searches` — асинхронный поиск: сразу id, результат позже.
+///
+/// ⛔ `Engine::search` синхронный (ждёт сеть ~15 с), а slskd-клиент ждёт
+/// `isComplete=false`, затем `GET .../responses`. Поэтому поиск уходит в
+/// `tokio::spawn`, а пропуск у движка один — очередь из клиента допустима.
+async fn v0_create_search(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<V0SearchRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let text = request.search_text.trim().to_owned();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!("searchText обязателен")),
+        )
+            .into_response();
+    }
+    let id = request
+        .id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    let entry = Arc::new(SearchEntry::new(id.clone(), text));
+    {
+        let mut searches = state.v0.searches.lock().unwrap_or_else(|p| p.into_inner());
+        if searches.contains_key(&id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!("search already exists")),
+            )
+                .into_response();
+        }
+        // Чистка: законченные поиски, которые клиент так и не удалил.
+        let now = unix_now();
+        searches.retain(|_, existing| {
+            now.saturating_sub(existing.created) < SEARCH_RETENTION.as_secs()
+                || existing.is_running()
+        });
+        // ⛔ Лимит должен быть ЖЁСТКИМ: прежний код выселял максимум один
+        // завершённый поиск и при всех Running всё равно вставлял новый —
+        // защита от роста памяти не срабатывала (ревью Qwen и ChatGPT).
+        while searches.len() >= MAX_SEARCHES {
+            let oldest = searches
+                .values()
+                .filter(|entry| !entry.is_running())
+                .min_by_key(|entry| entry.created)
+                .map(|entry| entry.id.clone());
+            match oldest {
+                Some(oldest) => {
+                    searches.remove(&oldest);
+                }
+                None => {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!("too many searches in flight")),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        searches.insert(id.clone(), entry.clone());
+    }
+
+    let engine = state.engine.clone();
+    let v0 = state.v0.clone();
+    let min_speed = request.minimum_peer_upload_speed.unwrap_or(0);
+    let task_entry = entry.clone();
+    tokio::spawn(async move {
+        let entry = task_entry;
+        if entry.cancelled.load(Ordering::Acquire) {
+            entry.finish("Completed, Cancelled", Vec::new());
+            return;
+        }
+        let permit = v0.search_gate.acquire().await;
+        if entry.cancelled.load(Ordering::Acquire) {
+            drop(permit);
+            entry.finish("Completed, Cancelled", Vec::new());
+            return;
+        }
+        let outcome = engine.search(entry.text.clone()).await;
+        drop(permit);
+        let cancelled = entry.cancelled.load(Ordering::Acquire);
+        match outcome {
+            Ok(hits) => {
+                let responses = group_search_responses(hits, min_speed);
+                let state_name = if cancelled {
+                    "Completed, Cancelled"
+                } else {
+                    // slskd помечает поиск, закончившийся по тишине в сети,
+                    // как TimedOut; клиент это допускает и результатов не теряет.
+                    "Completed, TimedOut"
+                };
+                entry.finish(state_name, responses);
+            }
+            Err(error) => {
+                tracing::warn!("slskd-поиск {} завершился ошибкой: {error}", entry.id);
+                let state_name = if cancelled {
+                    "Completed, Cancelled"
+                } else {
+                    "Completed, Errored"
+                };
+                entry.finish(state_name, Vec::new());
+            }
+        }
+    });
+
+    (StatusCode::CREATED, Json(entry.status())).into_response()
+}
+
+fn v0_search_entry(state: &ApiState, id: &str) -> Option<Arc<SearchEntry>> {
+    state
+        .v0
+        .searches
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .cloned()
+}
+
+async fn v0_search_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match v0_search_entry(&state, &id) {
+        Some(entry) => Json(entry.status()).into_response(),
+        // ⛔ Клиент превращает 404 в «поиска больше нет»; JSON-ошибка тут
+        // не нужна, но и 200 с пустым статусом недопустим.
+        None => (StatusCode::NOT_FOUND, Json(json!("search not found"))).into_response(),
+    }
+}
+
+async fn v0_search_responses(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match v0_search_entry(&state, &id) {
+        Some(entry) => Json(entry.responses()).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!("search not found"))).into_response(),
+    }
+}
+
+/// `PUT /api/v0/searches/{id}` — остановить поиск. Клиент ждёт поиск
+/// завершающимся в течение грейс-периода; наш движок не прерывает сетевой
+/// вызов, поэтому помечаем отмену и отдаём результаты, когда он вернётся.
+async fn v0_stop_search(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match v0_search_entry(&state, &id) {
+        Some(entry) => {
+            entry.cancelled.store(true, Ordering::Release);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => (StatusCode::NOT_FOUND, Json(json!("search not found"))).into_response(),
+    }
+}
+
+async fn v0_delete_search(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let removed = state
+        .v0
+        .searches
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&id);
+    if let Some(entry) = removed {
+        entry.cancelled.store(true, Ordering::Release);
+    }
+    // slskd отвечает 404 на неизвестный поиск, но клиент это терпит; 204
+    // проще и не заставляет его различать «уже удалён».
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn v0_transfers(records: &[DownloadRecord]) -> Vec<SlskdTransferGroup> {
+    let now = unix_now();
+    group_transfers(records, now)
+}
+
+async fn v0_list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let mut records = state.engine.state.downloads();
+    records.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Json(v0_transfers(&records)).into_response()
+}
+
+async fn v0_user_downloads(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let mut records: Vec<DownloadRecord> = state
+        .engine
+        .state
+        .downloads()
+        .into_iter()
+        .filter(|record| record.user == user)
+        .collect();
+    if records.is_empty() {
+        // slskd: 404, когда у пира нет передач. Клиент трактует как пусто.
+        return (StatusCode::NOT_FOUND, Json(json!("user has no transfers"))).into_response();
+    }
+    records.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    Json(v0_transfers(&records)).into_response()
+}
+
+async fn v0_get_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path((_user, id)): Path<(String, String)>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.state.download(&id) {
+        Some(record) => Json(slskd_transfer(&record, unix_now())).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response(),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct V0RemoveQuery {
+    #[serde(default)]
+    remove: bool,
+}
+
+/// `DELETE /api/v0/transfers/downloads/{user}/{id}?remove=` — отмена (и
+/// удаление записи, если `remove=true`). Файл уже принятой передачи не
+/// трогаем: он в стейджинге клиента, и стирать его — его работа.
+async fn v0_cancel_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path((_user, id)): Path<(String, String)>,
+    Query(query): Query<V0RemoveQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(record) = state.engine.state.download(&id) else {
+        return (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response();
+    };
+    if matches!(record.status.as_str(), "queued" | "running") {
+        // Отмена асинхронна; ошибку движка («уже не активна») не превращаем
+        // в 500 — клиент всё равно убирает запись.
+        let _ = state.engine.cancel(&id).await;
+    }
+    if query.remove {
+        // ⛔ Снимок `record` сделан ДО `cancel().await`: передача могла успеть
+        // завершиться, и удаление файлов по старому статусу снесло бы уже
+        // принятый файл из стейджинга. Решение принимаем по свежему статусу.
+        let keep_files = state
+            .engine
+            .state
+            .download(&id)
+            .is_none_or(|fresh| fresh.status == "succeeded");
+        let _ = state.engine.delete(&id, !keep_files).await;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /api/v0/transfers/downloads/{user}/{id}/position` — место в очереди
+/// ПИРА. Наш движок его не знает (позиция приходит событием и не хранится),
+/// поэтому честный 404 = «источник не дал места»; клиент это допускает.
+async fn v0_position(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path((_user, id)): Path<(String, String)>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.state.download(&id) {
+        Some(_) => (StatusCode::NOT_FOUND, Json(json!("place in queue unknown"))).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response(),
+    }
+}
+
+/// `GET /api/v0/users/{username}/status` — онлайн ли пир.
+///
+/// ⛔ Явного признака присутствия у движка нет: он виден только по ошибкам
+/// передачи. Отвечаем `Online` (иначе Soulbeet выбросит живого пира из
+/// источников), а офлайновость проявится отказом батча с текстом причины —
+/// клиент по нему сразу пробует другого.
+async fn v0_user_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(_user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    Json(json!({ "presence": "Online" })).into_response()
+}
+
+/// `POST /api/v0/transfers/downloads/batches` (slskd 0.26+).
+///
+/// Идемпотентность держится на `id` клиента: резервируем его ДО первой
+/// закачки, повтор получает 409. Ответ — `{"batch":{"transfers":[…]},"failures":[…]}`;
+/// статус 201 (все приняты), 207 (часть), 200 (все провалились) — как slskd.
+async fn v0_batch(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<SlskdBatchRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let Some(options) = request.options else {
+        // slskd падает 500 на `"options": null`; клиенту важно не получить
+        // при этом «успешный» ответ.
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!("options is required")),
+        )
+            .into_response();
+    };
+    let destination = options.destination.unwrap_or_default();
+    if destination.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!("options.destination is required")),
+        )
+            .into_response();
+    }
+    // ⛔ Нормализованное значение раньше ВЫБРАСЫВАЛОСЬ: в движок и в запись
+    // уходил сырой путь (`Artist\Album`), а лендинг создавал `Artist/Album` —
+    // клиент искал файл по несуществующему пути. Храним ровно то, что создаём.
+    let destination = match slskrd::slskd_dest::normalize_destination(&destination) {
+        Ok(normalized) => normalized,
+        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!(error))).into_response(),
+    };
+    let user = request.username.trim().to_owned();
+    if user.is_empty() || request.files.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!("username and files are required")),
+        )
+            .into_response();
+    }
+    let batch_id = request
+        .id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !reserve_batch(&state.v0, &batch_id) {
+        return (StatusCode::CONFLICT, Json(json!("batch already exists"))).into_response();
+    }
+    // ⛔ Обработчик может быть снят (обрыв соединения, паника, отмена): без
+    // стража слот остаётся `Running`, и повтор с этим id вечно получает 409.
+    let mut guard = BatchGuard {
+        state: state.v0.clone(),
+        id: batch_id.clone(),
+        armed: true,
+    };
+
+    let mut transfers: Vec<(String, String)> = Vec::new();
+    let mut failures: Vec<serde_json::Value> = Vec::new();
+    for file in request.files {
+        if file.filename.trim().is_empty() {
+            failures.push(json!({
+                "filename": file.filename,
+                "message": "filename is required",
+            }));
+            continue;
+        }
+        match state
+            .engine
+            .download_to(
+                user.clone(),
+                file.filename.clone(),
+                file.size,
+                Some(destination.clone()),
+                Some(batch_id.clone()),
+            )
+            .await
+        {
+            Ok(id) => transfers.push((file.filename, id)),
+            Err(error) => failures.push(json!({
+                "filename": file.filename,
+                "message": error,
+            })),
+        }
+    }
+    guard.armed = false;
+    finish_batch(
+        &state.v0,
+        &batch_id,
+        transfers
+            .iter()
+            .map(|(filename, id)| (filename.clone(), id.clone()))
+            .collect(),
+    );
+
+    let status = if failures.is_empty() {
+        StatusCode::CREATED
+    } else if transfers.is_empty() {
+        StatusCode::OK
+    } else {
+        StatusCode::MULTI_STATUS
+    };
+    let transfer_list: Vec<_> = transfers
+        .iter()
+        .map(|(filename, id)| json!({ "id": id, "filename": filename }))
+        .collect();
+    (
+        status,
+        Json(json!({
+            "batch": {
+                "id": batch_id,
+                "username": user,
+                "transfers": transfer_list,
+            },
+            "failures": failures,
+        })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod v0_tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_formats_epoch_and_a_modern_stamp() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_800_000_000), "2027-01-15T08:00:00Z");
+    }
+
+    fn hit(user: &str, path: &str, size: u64, free_slot: bool, speed: u64) -> SearchHit {
+        SearchHit {
+            user: user.into(),
+            path: path.into(),
+            size,
+            free_slot,
+            speed: Some(speed),
+        }
+    }
+
+    /// Soulbeet читает `GET searches/{id}/responses` и ждёт ровно эту форму.
+    #[test]
+    fn search_responses_group_by_peer_with_slskd_fields() {
+        let responses = group_search_responses(
+            vec![
+                hit("peer_a", "music\\Korn\\01 Blind.flac", 30, true, 1_000),
+                hit("peer_b", "shared\\Korn\\01 - Blind.flac", 20, false, 500),
+                hit("peer_a", "music\\Korn\\02.flac", 10, true, 2_000),
+            ],
+            0,
+        );
+        assert_eq!(responses.len(), 2);
+        let a = &responses[0];
+        assert_eq!(a.username, "peer_a");
+        assert!(a.has_free_upload_slot);
+        assert_eq!(a.upload_speed, 2000, "максимальная скорость пира");
+        assert_eq!(a.queue_length, 0);
+        assert_eq!(a.files.len(), 2);
+        let value = serde_json::to_value(&a.files[0]).unwrap();
+        for key in [
+            "filename",
+            "size",
+            "bitRate",
+            "length",
+            "sampleRate",
+            "bitDepth",
+            "extension",
+            "isVariableBitRate",
+        ] {
+            assert!(value.get(key).is_some(), "нет поля {key}: {value}");
+        }
+        assert_eq!(value["extension"], "flac");
+        assert!(value["bitRate"].is_null());
+        assert_eq!(value["isVariableBitRate"], false);
+        let b = &responses[1];
+        assert!(!b.has_free_upload_slot);
+        assert_eq!(b.upload_speed, 500);
+    }
+
+    fn record(id: &str, status: &str, bytes: u64) -> DownloadRecord {
+        DownloadRecord {
+            id: id.into(),
+            user: "peer".into(),
+            remote_path: "music\\Album\\01 - Track.flac".into(),
+            size: 100,
+            expected_size: 100,
+            transfer_size: Some(100),
+            status: status.into(),
+            bytes_downloaded: bytes,
+            local_path: None,
+            error: (status == "failed").then(|| "peer went offline".to_owned()),
+            created_at: 1_700_000_000,
+            query: None,
+            retry_of: None,
+            retry_family: None,
+            destination: None,
+            batch_id: Some("5b1d3c2a-9e4f-4a7b-8c6d-000000000000".into()),
+        }
+    }
+
+    /// `FileEntry` в Soulbeet требует эти поля; без них запись не парсится.
+    #[test]
+    fn transfer_projection_carries_every_required_field() {
+        let value = serde_json::to_value(slskd_transfer(
+            &record("dl-1", "running", 25),
+            1_700_000_100,
+        ))
+        .unwrap();
+        for key in [
+            "id",
+            "username",
+            "direction",
+            "filename",
+            "size",
+            "state",
+            "requestedAt",
+            "bytesTransferred",
+            "percentComplete",
+            "averageSpeed",
+            "attempts",
+            "removed",
+            "batchId",
+        ] {
+            assert!(value.get(key).is_some(), "нет поля {key}: {value}");
+        }
+        assert_eq!(value["state"], "InProgress");
+        assert_eq!(value["percentComplete"], 25.0);
+        assert_eq!(value["direction"], "Download");
+        assert_eq!(value["batchId"], "5b1d3c2a-9e4f-4a7b-8c6d-000000000000");
+    }
+
+    #[test]
+    fn terminal_states_map_and_carry_an_end_time() {
+        for (status, expected) in [
+            ("succeeded", "Completed, Succeeded"),
+            ("failed", "Completed, Errored"),
+            ("cancelled", "Completed, Cancelled"),
+            ("queued", "Queued, Remotely"),
+        ] {
+            let value =
+                serde_json::to_value(slskd_transfer(&record("dl", status, 0), 1_700_000_100))
+                    .unwrap();
+            assert_eq!(value["state"], expected, "{status}");
+            if matches!(status, "succeeded" | "failed" | "cancelled") {
+                assert!(value["endedAt"].is_string(), "{status}: нужен endedAt");
+            }
+        }
+        let failed =
+            serde_json::to_value(slskd_transfer(&record("dl", "failed", 5), 1_700_000_100))
+                .unwrap();
+        assert_eq!(failed["exception"], "peer went offline");
+    }
+
+    #[test]
+    fn transfers_group_by_peer_and_directory() {
+        let mut second = record("dl-2", "succeeded", 100);
+        second.remote_path = "music\\Other\\02.flac".into();
+        let groups = group_transfers(&[record("dl-1", "running", 10), second], 1_700_000_100);
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.username, "peer");
+        assert_eq!(group.directories.len(), 2);
+        let value = serde_json::to_value(group).unwrap();
+        assert!(value["directories"][0]["files"][0]
+            .get("filename")
+            .is_some());
+    }
+
+    #[test]
+    fn batch_reservation_is_exclusive() {
+        let state = new_v0_state();
+        assert!(reserve_batch(&state, "batch-1"));
+        assert!(!reserve_batch(&state, "batch-1"), "повтор = 409");
+        finish_batch(&state, "batch-1", vec![("f.flac".into(), "dl".into())]);
+        assert!(!reserve_batch(&state, "batch-1"), "завершённый тоже занят");
+        assert!(reserve_batch(&state, "batch-2"));
+    }
+}
+
+#[cfg(test)]
+mod v0_hardening_tests {
+    use super::*;
+
+    fn hit(user: &str, speed: u64) -> SearchHit {
+        SearchHit {
+            user: user.into(),
+            path: "music\\A\\01.flac".into(),
+            size: 10,
+            free_slot: true,
+            speed: Some(speed),
+        }
+    }
+
+    /// ⛔ Лимит батчей должен отказывать, а не вставлять сверх MAX_BATCHES,
+    /// когда вытеснять нечего (все слоты ещё выполняются).
+    #[test]
+    fn batch_cap_is_hard_when_every_slot_is_running() {
+        let state = new_v0_state();
+        for n in 0..MAX_BATCHES {
+            assert!(reserve_batch(&state, &format!("b{n}")));
+        }
+        assert!(
+            !reserve_batch(&state, "overflow"),
+            "сверх лимита резервировать нельзя"
+        );
+        finish_batch(&state, "b0", Vec::new());
+        assert!(
+            reserve_batch(&state, "after-done"),
+            "завершённый слот вытесняется"
+        );
+    }
+
+    #[test]
+    fn abandoned_batch_releases_its_id() {
+        let state = new_v0_state();
+        assert!(reserve_batch(&state, "b"));
+        abandon_batch(&state, "b");
+        assert!(
+            reserve_batch(&state, "b"),
+            "обрыв обработчика не должен запирать id до TTL"
+        );
+    }
+
+    /// ⛔ Регресс: `endedAt` считался в `status()` и «уползал» на каждом опросе.
+    #[test]
+    fn ended_at_does_not_drift_between_reads() {
+        let entry = SearchEntry::new("id".into(), "q".into());
+        entry.finish("Completed, TimedOut", Vec::new());
+        let first = entry.status().ended_at;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(first, entry.status().ended_at);
+    }
+
+    #[test]
+    fn known_batches_are_restored_from_history() {
+        let state = new_v0_state();
+        let record = DownloadRecord {
+            id: "dl-1".into(),
+            user: "peer".into(),
+            remote_path: "music\\A\\01.flac".into(),
+            size: 10,
+            expected_size: 10,
+            transfer_size: Some(10),
+            status: "succeeded".into(),
+            bytes_downloaded: 10,
+            local_path: None,
+            error: None,
+            created_at: 1_700_000_000,
+            query: None,
+            retry_of: None,
+            retry_family: None,
+            destination: Some("Album [x]".into()),
+            batch_id: Some("client-batch".into()),
+        };
+        restore_batches(&state, &[record]);
+        assert!(
+            !reserve_batch(&state, "client-batch"),
+            "после рестарта повтор батча обязан давать 409"
+        );
+    }
+
+    #[test]
+    fn slow_peers_are_dropped_by_minimum_upload_speed() {
+        let responses = group_search_responses(vec![hit("slow", 10), hit("fast", 5_000)], 1_000);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].username, "fast");
+    }
+
+    /// ⛔ `is_dir()` шёл по симлинкам: подложенный симлинк уводил обход за
+    /// пределы v0-корня и раскрывал имена чужих каталогов.
+    #[cfg(unix)]
+    #[test]
+    fn directory_listing_does_not_follow_symlinks() {
+        let root = std::env::var_os("BH_AGENT_WORKSPACE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("slskrd-dirs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("Album")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
+
+        let entries = list_directories(root.to_str().unwrap(), true).unwrap();
+        let names: Vec<String> = entries
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert!(names.contains(&"Album".to_owned()));
+        assert!(
+            !names.contains(&"escape".to_owned()),
+            "симлинк не должен попадать в листинг: {names:?}"
+        );
+        for entry in &entries {
+            let full = entry["fullName"].as_str().unwrap_or_default();
+            assert!(!full.starts_with("/etc"), "обход вышел за корень: {full}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_root_lists_as_empty_not_error() {
+        let root = std::env::var_os("BH_AGENT_WORKSPACE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("slskrd-absent-{}", uuid::Uuid::new_v4()));
+        let entries = list_directories(root.to_str().unwrap(), false).unwrap();
+        assert!(entries.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod token_gate_tests {
     use super::*;

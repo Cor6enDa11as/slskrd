@@ -49,6 +49,16 @@ pub struct DownloadRecord {
     /// Replicated on surviving family members; independent of history trimming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_family: Option<RetryFamily>,
+    /// slskd-совместимый стейджинг (`/api/v0`): подкаталог `v0_download_dir`,
+    /// куда файл переезжает после успешной приёмки. Клиент (Soulbeet) ищет
+    /// файл ровно в `<его DOWNLOAD_PATH>/<destination>/<basename>`.
+    /// `None` — обычная загрузка UI/MCP, она остаётся в `download_dir/<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    /// Батч `/api/v0/transfers/downloads/batches`, которым файл заказан:
+    /// slskd-клиент группирует прогресс по `batchId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
 }
 
 /// Hard bound, including the original peer. Never evict a peer to allow retry.
@@ -616,16 +626,7 @@ pub struct SlskdDownload<'a> {
 
 impl<'a> SlskdDownload<'a> {
     pub fn of(record: &'a DownloadRecord) -> Self {
-        let state = match record.status.as_str() {
-            "queued" => "Queued, Remotely",
-            "running" => "InProgress",
-            "succeeded" => "Completed, Succeeded",
-            "failed" => "Completed, Errored",
-            // ⛔ `cancelled` не был замаплен: slskd-клиенты получали сырое
-            // `cancelled` вместо привычного `Completed, ...`. Найдено ревью Claude.
-            "cancelled" => "Completed, Cancelled",
-            other => other,
-        };
+        let state = slskd_state_name(&record.status);
         let percent = if record.size > 0 {
             (record.bytes_downloaded as f64 / record.size as f64) * 100.0
         } else {
@@ -646,6 +647,149 @@ impl<'a> SlskdDownload<'a> {
             slot_reserved: record.slot_reserved(),
         }
     }
+}
+
+// ── slskd-совместимое представление (`/api/v0`) ────────────────────────────
+//
+// ⛔ Это НЕ наш `SlskdDownload` (тот — старая проекция /api/downloads с
+// flatten-полями). slskd 0.26 отдаёт camelCase-документы другой формы, и
+// Soulbeet десериализует их строго (см. `lib/shared/src/slskd.rs` в его репе):
+// обязательны `id/username/direction/filename/size/state/requestedAt/
+// bytesTransferred/percentComplete`, состояния — флаги через запятую,
+// `removed` — bool. Смешивать две проекции нельзя.
+
+/// Состояние передачи в терминах slskd (`TransferStates` как строка флагов).
+///
+/// `Queued, Remotely` — пир держит файл в своей очереди (Soulbeet по паре
+/// Queued+Remotely понимает, что очередь у ИСТОЧНИКА, а не у нас).
+pub fn slskd_state_name(status: &str) -> &'static str {
+    match status {
+        "queued" => "Queued, Remotely",
+        "running" => "InProgress",
+        "succeeded" => "Completed, Succeeded",
+        "failed" => "Completed, Errored",
+        // ⛔ `cancelled` не был замаплен: slskd-клиенты получали сырое
+        // `cancelled` вместо привычного `Completed, ...`.
+        "cancelled" => "Completed, Cancelled",
+        _ => "None",
+    }
+}
+
+/// Один файл в ответе пира (`GET /api/v0/searches/{id}/responses`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlskdSearchFile {
+    pub filename: String,
+    pub size: u64,
+    /// slskd отдаёт null, если пир атрибут не объявил.
+    pub bit_rate: Option<u32>,
+    pub length: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u32>,
+    /// Пишется клиентом, часто пусто; у нас — из расширения имени.
+    pub extension: String,
+    pub is_variable_bit_rate: bool,
+}
+
+/// Ответ одного пира на поиск: файлы + его слот/скорость/очередь.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlskdSearchResponse {
+    pub username: String,
+    pub files: Vec<SlskdSearchFile>,
+    pub has_free_upload_slot: bool,
+    pub upload_speed: i32,
+    pub queue_length: i64,
+    pub locked_file_count: u32,
+}
+
+/// `GET /api/v0/searches/{id}`: статус поиска.
+///
+/// ⛔ Soulbeet читает ИМЕННО `isComplete`, `responseCount` и `state`; без
+/// любого из них поиск для него сломан (это не «лишние поля», это контракт).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlskdSearch {
+    pub id: String,
+    pub search_text: String,
+    pub state: String,
+    pub is_complete: bool,
+    pub response_count: u32,
+    pub file_count: u64,
+    pub created_at: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+/// Файл передачи в формате slskd.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlskdTransferFile {
+    pub id: String,
+    pub batch_id: Option<String>,
+    pub username: String,
+    pub direction: &'static str,
+    pub filename: String,
+    pub size: i64,
+    pub state: String,
+    pub requested_at: String,
+    pub enqueued_at: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub bytes_transferred: i64,
+    pub average_speed: f64,
+    pub elapsed_time: Option<String>,
+    pub percent_complete: f64,
+    pub remaining_time: Option<String>,
+    pub exception: Option<String>,
+    /// slskd ставит 1 перед первой попыткой; мы не повторяем внутри
+    /// передачи, поэтому всегда 1 (а в options отдаём retry.attempts = 1).
+    pub attempts: u32,
+    pub place_in_queue: Option<u32>,
+    pub removed: bool,
+}
+
+/// Каталог в группе передач: slskd группирует `{username, directories:[…]}`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlskdTransferDirectory {
+    pub directory: String,
+    pub files: Vec<SlskdTransferFile>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlskdTransferGroup {
+    pub username: String,
+    pub directories: Vec<SlskdTransferDirectory>,
+}
+
+/// Тело `POST /api/v0/transfers/downloads/batches` (slskd 0.26+).
+#[derive(Debug, Deserialize)]
+pub struct SlskdBatchRequest {
+    /// `id` генерирует КЛИЕНТ; повтор с тем же id обязан дать 409.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub username: String,
+    #[serde(default)]
+    pub files: Vec<SlskdBatchFile>,
+    /// ⛔ `"options": null` slskd превращает в 500 — повторяем это поведение,
+    /// чтобы клиент не ловил загадочных успехов там, где заказ не оформлен.
+    #[serde(default)]
+    pub options: Option<SlskdBatchOptions>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SlskdBatchFile {
+    pub filename: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SlskdBatchOptions {
+    #[serde(default)]
+    pub destination: Option<String>,
 }
 
 impl Default for State {
@@ -799,6 +943,8 @@ impl State {
                 query,
                 retry_of: Some(parent_id.to_owned()),
                 retry_family: Some(family),
+                destination: None,
+                batch_id: None,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_secs())
@@ -1368,6 +1514,8 @@ impl State {
                 query: None,
                 retry_of: None,
                 retry_family: None,
+                destination: None,
+                batch_id: None,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())

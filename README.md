@@ -106,6 +106,54 @@ and the ids of the downloads it created. A folder whose listing holds no audio f
 (empty listing, covers/cues only) answers `400 {"code": "no_audio_files",
 "retryable": false}` — repeating the same order will not help.
 
+## slskd-compatible API (`/api/v0`)
+
+Clients written for [slskd](https://github.com/slskd/slskd) — Soulbeet and other
+`/api/v0` consumers — can point at slskrd instead of slskd. Paths, `X-API-Key`
+authentication and JSON documents follow slskd 0.26; the key is the same
+`api_token` (or `SLSKRD_API_TOKEN`) as our own API.
+
+```toml
+# where /api/v0 batches stage their files: <v0_download_dir>/<destination>/<basename>.
+# Point it at the folder the client mounts as its downloads path (Soulbeet's
+# DOWNLOAD_PATH); empty means download_dir.
+v0_download_dir = "/srv/slskd-staging"
+```
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/v0/session` | health check + API-key validation |
+| GET | `/api/v0/application` | server state (`isConnected`, `isLoggedIn`) |
+| GET | `/api/v0/options` | `directories.downloads`, `transfers.download.retry.attempts` |
+| GET | `/api/v0/files/downloads/directories?recursive=false` | download-dir listing |
+| POST | `/api/v0/searches` | `{"searchText": "..."}` → `201 {"id": "..."}` (asynchronous) |
+| GET | `/api/v0/searches/{id}` | `isComplete`, `state`, `responseCount` |
+| GET | `/api/v0/searches/{id}/responses` | peer-grouped files (slskd shape) |
+| PUT | `/api/v0/searches/{id}` | stop the search |
+| DELETE | `/api/v0/searches/{id}` | forget the search |
+| POST | `/api/v0/transfers/downloads/batches` | idempotent batch enqueue (`id` from the client; repeat → `409`) |
+| GET | `/api/v0/transfers/downloads` | every transfer, grouped by peer and directory |
+| GET | `/api/v0/transfers/downloads/{user}` | one peer's transfers (`404` when it has none) |
+| GET | `/api/v0/transfers/downloads/{user}/{id}` | one transfer record |
+| DELETE | `/api/v0/transfers/downloads/{user}/{id}?remove=` | cancel (and remove the record) |
+| GET | `/api/v0/transfers/downloads/{user}/{id}/position` | peer queue place; `404` = unknown |
+| GET | `/api/v0/users/{username}/status` | `{"presence": "Online"}` |
+
+Behaviour that differs from a real slskd, stated plainly:
+
+- searches are backed by one engine worker, so they run one at a time; each search
+  completes with `state: "Completed, TimedOut"` when the network window closes;
+- transfers are not retried inside one transfer: a failed one ends immediately as
+  `Completed, Errored`, and `options` advertises `transfers.download.retry.attempts = 1`
+  so the client sees the failure at once and can pick another source;
+- the peer's queue position is not tracked, so the `position` endpoint answers `404`
+  ("source gave no place") instead of inventing a number;
+- `users/{username}/status` answers `Online`: presence is not tracked, and a busy or
+  offline peer shows up as a failed batch with its reason, which is what the client's
+  failover needs;
+- audio attributes in search responses (`bitRate`, `length`, `sampleRate`, `bitDepth`)
+  are `null` for now — the client tolerates that and falls back to the extension.
+
 ## Shared paths and audio metadata
 
 Shared roots with equal names receive unique numbered suffixes; natural names such as
