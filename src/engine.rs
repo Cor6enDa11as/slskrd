@@ -442,9 +442,7 @@ mod resume_discovery_tests {
     }
 
     fn test_root(label: &str) -> std::path::PathBuf {
-        let base = std::env::var_os("BH_AGENT_WORKSPACE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("target"));
+        let base = std::env::temp_dir();
         let root = base.join(format!("slskrd-resume-{label}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         root

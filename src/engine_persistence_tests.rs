@@ -7,9 +7,8 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::var_os("BH_AGENT_WORKSPACE").expect("set scratch workspace");
-        let dir = std::path::PathBuf::from(root)
-            .join(format!("persistence-engine-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir();
+        let dir = root.join(format!("persistence-engine-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("state")).unwrap();
         let mut config: Config = toml::from_str(
             "username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1",

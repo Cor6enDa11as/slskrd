@@ -2632,10 +2632,7 @@ mod v0_hardening_tests {
     #[cfg(unix)]
     #[test]
     fn directory_listing_does_not_follow_symlinks() {
-        let root = std::env::var_os("BH_AGENT_WORKSPACE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("slskrd-dirs-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("slskrd-dirs-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join("Album")).unwrap();
         std::os::unix::fs::symlink("/etc", root.join("escape")).unwrap();
 
@@ -2658,10 +2655,7 @@ mod v0_hardening_tests {
 
     #[test]
     fn missing_root_lists_as_empty_not_error() {
-        let root = std::env::var_os("BH_AGENT_WORKSPACE")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("slskrd-absent-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("slskrd-absent-{}", uuid::Uuid::new_v4()));
         let entries = list_directories(root.to_str().unwrap(), false).unwrap();
         assert!(entries.is_empty());
     }
