@@ -237,10 +237,7 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> PathBuf {
-        let root = std::env::var_os("BH_AGENT_WORKSPACE")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("slskrd-{tag}-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("slskrd-{tag}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         root
     }

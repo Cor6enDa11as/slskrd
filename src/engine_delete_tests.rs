@@ -4,9 +4,7 @@ use super::*;
 use std::fs;
 
 fn scratch(label: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("BH_AGENT_WORKSPACE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = std::env::temp_dir();
     let path = base.join(format!("slskrd-delete-{label}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).unwrap();

@@ -15,8 +15,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
-        let base = std::env::var_os("BH_AGENT_WORKSPACE").expect("BH_AGENT_WORKSPACE required");
-        let path = PathBuf::from(base).join(format!(
+        let base = std::env::temp_dir();
+        let path = base.join(format!(
             "slskrd-engine-resume-{label}-{}",
             uuid::Uuid::new_v4()
         ));

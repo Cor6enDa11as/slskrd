@@ -34,9 +34,7 @@ mod engine {
         }
         impl Fixture {
             fn new() -> Self {
-                let root = std::env::var_os("BH_AGENT_WORKSPACE")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
+                let root = std::env::temp_dir();
                 let dir = root.join(format!("http-lifecycle-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&dir).unwrap();
                 let mut config: Config = toml::from_str(

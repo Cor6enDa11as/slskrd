@@ -28,10 +28,7 @@ fn record(id: &str, status: &str) -> DownloadRecord {
 }
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
-    let dir = std::path::PathBuf::from(
-        std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests"),
-    )
-    .join(format!(
+    let dir = std::env::temp_dir().join(format!(
         "slskrd-store-{}-{name}-{:?}",
         std::process::id(),
         uuid::Uuid::new_v4()

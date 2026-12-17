@@ -1,5 +1,6 @@
 # Build
 /target/
+/vendor/
 **/*.rs.bk
 
 # Node (MCP adapter)

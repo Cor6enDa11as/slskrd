@@ -260,9 +260,8 @@ mod tests {
     use std::time::Duration;
 
     fn store() -> Store {
-        let root =
-            std::env::var_os("BH_AGENT_WORKSPACE").expect("set BH_AGENT_WORKSPACE for tests");
-        Store::new(&PathBuf::from(root).join(format!("store-{}", uuid::Uuid::new_v4())))
+        let root = std::env::temp_dir();
+        Store::new(&root.join(format!("store-{}", uuid::Uuid::new_v4())))
     }
 
     fn state(id: &str) -> State {

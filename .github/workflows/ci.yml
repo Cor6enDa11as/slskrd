@@ -29,15 +29,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            vendor/soulseek-rs-lib/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-
-
-      - name: Prepare test workspace
-        env:
-          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
-        run: mkdir -p "$BH_AGENT_WORKSPACE"
 
       - name: Check formatting of changed Rust files
         shell: bash
@@ -71,7 +65,6 @@ jobs:
       - name: Run slskrd tests
         env:
           TMPDIR: ${{ runner.temp }}
-          BH_AGENT_WORKSPACE: ${{ runner.temp }}/hermes-workspace
         run: cargo test --all-targets --locked
 
       - name: Build release binary

@@ -37,9 +37,7 @@ fn retry_is_linked_before_start_and_first_save_including_sync_failure() {
     );
     // No transport/claim/start has run. Persist through the real Store in an
     // isolated scratch directory, not the live daemon's history.
-    let root = std::env::var_os("BH_AGENT_WORKSPACE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let root = std::env::temp_dir();
     let dir = root.join(format!("slskrd-state-retry-{}", uuid::Uuid::new_v4()));
     let store = crate::store::Store::new(&dir);
     store.save_state(&state).unwrap();
