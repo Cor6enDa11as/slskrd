@@ -44,7 +44,7 @@ fn avoid_for(state: &State, query: &str) -> Vec<String> {
                 .is_some_and(|q| q.to_ascii_lowercase() == needle)
         })
         .collect();
-    candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    candidates.sort_by_key(|a| a.created_at);
     let mut peers: Vec<String> = candidates
         .into_iter()
         .rev()

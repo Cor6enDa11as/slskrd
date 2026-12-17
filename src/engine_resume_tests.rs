@@ -278,12 +278,18 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     let identity_bytes = fs::read(&manifest).unwrap();
     fs::write(&manifest, b"corrupted manifest").unwrap();
     // Even a corrected snapshot must not silently fall back to its exact .part.
-    assert!(discover_resumable_partials(&config.download_dir, &[verified.clone()]).is_empty());
+    assert!(
+        discover_resumable_partials(&config.download_dir, std::slice::from_ref(&verified))
+            .is_empty()
+    );
     let mut damaged_size = identity_bytes.clone();
     let size_index = damaged_size.len() - 40;
     damaged_size[size_index] ^= 1;
     fs::write(&manifest, damaged_size).unwrap();
-    assert!(discover_resumable_partials(&config.download_dir, &[verified.clone()]).is_empty());
+    assert!(
+        discover_resumable_partials(&config.download_dir, std::slice::from_ref(&verified))
+            .is_empty()
+    );
     fs::write(&manifest, &identity_bytes).unwrap();
     #[cfg(unix)]
     {
@@ -291,13 +297,19 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
         let saved_manifest = directory.join("manifest.saved");
         fs::rename(&manifest, &saved_manifest).unwrap();
         symlink(&saved_manifest, &manifest).unwrap();
-        assert!(discover_resumable_partials(&config.download_dir, &[verified.clone()]).is_empty());
+        assert!(
+            discover_resumable_partials(&config.download_dir, std::slice::from_ref(&verified))
+                .is_empty()
+        );
         fs::remove_file(&manifest).unwrap();
         fs::rename(&saved_manifest, &manifest).unwrap();
         let saved_partial = directory.join("partial.saved");
         fs::rename(&partial, &saved_partial).unwrap();
         symlink(&saved_partial, &partial).unwrap();
-        assert!(discover_resumable_partials(&config.download_dir, &[verified.clone()]).is_empty());
+        assert!(
+            discover_resumable_partials(&config.download_dir, std::slice::from_ref(&verified))
+                .is_empty()
+        );
         fs::remove_file(&partial).unwrap();
         fs::rename(&saved_partial, &partial).unwrap();
     }
@@ -305,7 +317,7 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
         discover_resumable_partials(&config.download_dir, &[verified]),
         vec![(id.clone(), 200, 40)]
     );
-    socket.write_all(&vec![37u8; 160]).unwrap();
+    socket.write_all(&[37u8; 160]).unwrap();
     socket.flush().unwrap();
     socket.shutdown(Shutdown::Write).unwrap();
     assert_eq!(wait_for_completed(&state, &id).status, "succeeded");
@@ -567,7 +579,7 @@ fn startup_refuses_corrupt_full_size_partial() {
         "salvage-peer",
         "music\\song.flac",
         100,
-        &vec![0u8; 100],
+        &[0u8; 100],
     );
 
     let (found, _, failed) = restore_startup_queue(&mut state, Vec::new(), root.to_str().unwrap());

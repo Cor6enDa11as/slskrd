@@ -271,9 +271,11 @@ Older partials without a manifest require the exact saved `transfer_size` identi
 Keep the download directory, including hidden identity files, together with the
 state directory when backing up or moving unfinished transfers.
 
-The durable partial-admission implementation currently supports Unix platforms;
-non-Unix transfer admission returns `Unsupported` and has not been cross-built.
-Partial contents themselves are not authenticated by the manifest checksum.
+**Platform: Unix only.** Transfer admission uses POSIX primitives (`openat`,
+`flock`, `getdents`-style directory access), so the crate refuses to compile on
+non-Unix targets with an explicit `compile_error!` instead of pretending to
+support them. Partial contents themselves are not authenticated by the manifest
+checksum.
 
 Offline loopback tests cover real dispatch and nonzero wire offsets; fault-injected
 stale snapshots exercise the corrected-size recovery boundary. These tests are

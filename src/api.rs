@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde_json::json;
@@ -18,7 +18,7 @@ use slskrd::state::{
 };
 
 #[derive(Clone)]
-struct ApiState {
+pub(crate) struct ApiState {
     engine: Arc<Engine>,
     token: Option<String>,
     /// Состояние slskd-совместимого слоя: поиски, батчи, семафор поисков.
@@ -28,6 +28,7 @@ struct ApiState {
 /// Test seam invokes the actual private handlers, never a replacement policy.
 #[cfg(test)]
 pub(crate) mod folder_test_seams {
+    #![allow(dead_code)]
     pub(crate) use super::{user_folder_contents, user_folder_order, user_folders};
     use crate::engine::Engine;
     use axum::extract::{Path, Query, State};
@@ -81,6 +82,7 @@ pub(crate) mod folder_test_seams {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn lifecycle_test_request(
     engine: Arc<Engine>,
     fetch_request: bool,
@@ -118,6 +120,7 @@ pub(crate) async fn lifecycle_test_request(
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
     status(
         State(ApiState {
@@ -131,7 +134,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-struct ListQuery {
+pub(crate) struct ListQuery {
     limit: Option<usize>,
 }
 
@@ -232,14 +235,28 @@ fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
                 .get("x-api-key")
                 .and_then(|value| value.to_str().ok())
         });
-    matches!(given, Some(value) if value == expected)
+    matches!(given, Some(value) if constant_time_eq(value.as_bytes(), expected.as_bytes()))
+}
+
+/// Сравнение секрета за постоянное время (длина не скрывается; для токенов
+/// фиксированной длины утечки нет). Обычное `==` для строк компилятор вправе
+/// превратить в ранний выход по первому различию.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
     state
         .token
         .as_deref()
-        .map_or(true, |expected| credential_ok(headers, expected))
+        .is_none_or(|expected| credential_ok(headers, expected))
 }
 
 /// Ворота перед ВСЕМИ /api-роутами, ДО экстракторов: запрос без токена с
@@ -375,7 +392,7 @@ async fn get_download(
 }
 
 #[derive(serde::Deserialize)]
-struct DeleteQuery {
+pub(crate) struct DeleteQuery {
     /// Удалить и каталог загрузки (`download_dir/<id>`). По умолчанию ДА:
     /// единственная кнопка в морде должна убирать и запись, и файлы.
     #[serde(default)]
@@ -383,7 +400,7 @@ struct DeleteQuery {
 }
 
 #[derive(serde::Deserialize)]
-struct BatchDeleteRequest {
+pub(crate) struct BatchDeleteRequest {
     #[serde(default)]
     ids: Vec<String>,
     /// Удалить ВСЕ завершённые записи (агент: «почисти историю»).
@@ -672,7 +689,7 @@ fn recent_failures_for(state: &slskrd::state::State, query: &str) -> Vec<String>
                 .is_some_and(|q| q.to_ascii_lowercase() == needle)
         })
         .collect();
-    candidates.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    candidates.sort_by_key(|a| a.created_at);
     let mut peers: Vec<String> = candidates
         .into_iter()
         .rev()
@@ -771,7 +788,7 @@ async fn search(
             // группами равных ключей: ранжируем группу и берём лучшего.
             let mut sorted = hits;
             if dedupe {
-                sorted.sort_by(|a, b| track_key(&a.path).cmp(&track_key(&b.path)));
+                sorted.sort_by_key(|a| track_key(&a.path));
             }
             let mut groups: Vec<Vec<SearchHit>> = Vec::new();
             if dedupe {
@@ -1093,12 +1110,12 @@ async fn retry_download(
 // ── папки пира (роадмап №2) ────────────────────────────────────────────────
 
 #[derive(Debug, serde::Deserialize)]
-struct FolderContentsQuery {
+pub(crate) struct FolderContentsQuery {
     folder: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct FolderOrderRequest {
+pub(crate) struct FolderOrderRequest {
     folder: String,
 }
 
@@ -1572,6 +1589,10 @@ pub(crate) fn group_search_responses(
                 files,
                 has_free_upload_slot,
                 upload_speed: speed as i32,
+                // Soulseek-rs-lib 22 не отдаёт ни позицию в очереди пира
+                // (SearchResult, types.rs:65), ни счётчик locked-файлов —
+                // оставляем 0, пока это не появится в библиотеке (нужен PR
+                // в апстрим; см. ревью, пп. 2.3 и 2.6).
                 queue_length: 0,
                 locked_file_count: 0,
             })
@@ -1847,7 +1868,7 @@ async fn v0_options(State(state): State<ApiState>, headers: HeaderMap) -> Respon
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct V0DirectoriesQuery {
+pub(crate) struct V0DirectoriesQuery {
     #[serde(default)]
     recursive: bool,
 }
@@ -1911,7 +1932,7 @@ fn list_directories(root: &str, recursive: bool) -> Result<Vec<serde_json::Value
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct V0SearchRequest {
+pub(crate) struct V0SearchRequest {
     #[serde(default)]
     id: Option<String>,
     #[serde(default, alias = "searchText", alias = "text", alias = "query")]
@@ -2179,7 +2200,7 @@ async fn v0_get_download(
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct V0RemoveQuery {
+pub(crate) struct V0RemoveQuery {
     #[serde(default)]
     remove: bool,
 }
@@ -2463,6 +2484,15 @@ mod v0_tests {
         assert_eq!(value["sampleRate"], 44_100);
         assert_eq!(value["bitDepth"], 16);
         assert_eq!(value["isVariableBitRate"], true);
+    }
+
+    #[test]
+    fn credential_comparison_is_length_and_content_exact() {
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-token "));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
     }
 
     fn record(id: &str, status: &str, bytes: u64) -> DownloadRecord {

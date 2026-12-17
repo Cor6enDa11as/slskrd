@@ -38,7 +38,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
 #[test]
 fn pending_survives_a_restart() {
     let dir = temp_dir("restart");
-    let mut state = State::default();
+    let state = State::default();
     state.put_download(record("a", "queued"));
     state.put_download(record("b", "running"));
     state.push_pending("a".into(), "peer".into(), "music/a.flac".into(), 10);
@@ -67,7 +67,7 @@ fn pending_survives_a_restart() {
 #[test]
 fn finished_downloads_are_not_restored_into_the_queue() {
     let dir = temp_dir("finished");
-    let mut state = State::default();
+    let state = State::default();
     state.put_download(record("done", "succeeded"));
     state.push_pending("done".into(), "peer".into(), "music/done.flac".into(), 10);
 

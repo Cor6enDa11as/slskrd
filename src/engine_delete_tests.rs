@@ -41,10 +41,7 @@ fn removes_only_the_directory_inside_the_download_root() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("track.flac"), b"x").unwrap();
 
-    assert_eq!(
-        remove_download_dir(root.to_str().unwrap(), id).unwrap(),
-        true
-    );
+    assert!(remove_download_dir(root.to_str().unwrap(), id).unwrap());
     assert!(!dir.exists(), "каталог загрузки обязан исчезнуть");
     let _ = fs::remove_dir_all(&root);
 }
@@ -52,10 +49,7 @@ fn removes_only_the_directory_inside_the_download_root() {
 #[test]
 fn missing_directory_is_not_an_error_but_nothing_is_removed() {
     let root = scratch("missing");
-    assert_eq!(
-        remove_download_dir(root.to_str().unwrap(), "no-such-id").unwrap(),
-        false
-    );
+    assert!(!remove_download_dir(root.to_str().unwrap(), "no-such-id").unwrap());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -79,10 +73,7 @@ fn symlink_pointing_outside_is_not_followed() {
     let id = "11111111-2222-3333-4444-555555555555";
     std::os::unix::fs::symlink(&outside, root.join(id)).unwrap();
 
-    assert_eq!(
-        remove_download_dir(root.to_str().unwrap(), id).unwrap(),
-        false
-    );
+    assert!(!remove_download_dir(root.to_str().unwrap(), id).unwrap());
     assert!(
         outside.join("keep.txt").exists(),
         "файлы вне download_dir трогать нельзя"
