@@ -1250,19 +1250,6 @@ fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) 
     }
 }
 
-/// Аудио-расширение? Один список для поиска и заказа папок: менять — только
-/// здесь (регресс `is_audio_file_filters_folder_order_candidates` фиксирует
-/// состав). `.wav` — такой же несжатый PCM, как включённые `.aiff` (ревью
-/// Qwen); `.ape`/`.wv`/`.dsf` не добавлены сознательно — в обмене редкость.
-fn is_audio_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    [
-        ".flac", ".mp3", ".m4a", ".aiff", ".aif", ".ogg", ".opus", ".wav",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
 /// Полный удалённый путь файла внутри папки пира. Soulseek-пути с
 /// бэкслешами: PathBuf на Linux их не понимает — склейка строкой, хвостовой
 /// разделитель папки не дублируем (регресс `folder_path_join` фиксирует).
@@ -1418,7 +1405,7 @@ fn order_folder(
         last_error: None,
     };
     for file in &listing.files {
-        if !is_audio_file(&file.name) {
+        if !crate::audio::is_audio(&file.name) {
             continue;
         }
         // Отмена/остановка проверяется КАЖДУЮ итерацию: без этого shutdown
@@ -1485,15 +1472,7 @@ fn search(
     for response in responses {
         for file in response.files {
             let path = file.name.clone();
-            let lower = path.to_ascii_lowercase();
-            if !lower.ends_with(".flac")
-                && !lower.ends_with(".mp3")
-                && !lower.ends_with(".m4a")
-                && !lower.ends_with(".aiff")
-                && !lower.ends_with(".aif")
-                && !lower.ends_with(".ogg")
-                && !lower.ends_with(".opus")
-            {
+            if !crate::audio::is_audio(&path) {
                 continue;
             }
             hits.push(SearchHit {
@@ -1502,6 +1481,7 @@ fn search(
                 size: file.size,
                 free_slot: response.slots > 0,
                 speed: peer_speed_bytes(response.speed),
+                attribs: crate::state::AudioAttribs::from_protocol_attribs(&file.attribs),
             });
         }
     }
@@ -1975,6 +1955,41 @@ fn start_download_claimed(
 }
 
 /// Поиск, выбор кандидата и старт загрузки — в потоке движка.
+/// Медиана известных длительностей среди кандидатов; `None`, если их меньше
+/// трёх — двух мнений для «большинства» недостаточно.
+fn median_duration(hits: &[SearchHit]) -> Option<u32> {
+    let mut durations: Vec<u32> = hits.iter().filter_map(|hit| hit.attribs.duration).collect();
+    if durations.len() < 3 {
+        return None;
+    }
+    durations.sort_unstable();
+    Some(durations[durations.len() / 2])
+}
+
+/// Оставить кандидатов, чья длительность не расходится с медианой больше чем
+/// на 10 с; кандидаты без длительности не отсеиваются. Если после фильтра
+/// ничего не осталось — вернуть исходный список.
+fn veto_duration_outliers(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    const DURATION_VETO_SECONDS: u32 = 10;
+    let Some(median) = median_duration(&hits) else {
+        return hits;
+    };
+    let filtered: Vec<SearchHit> = hits
+        .iter()
+        .filter(|hit| {
+            hit.attribs
+                .duration
+                .map_or(true, |d| d.abs_diff(median) <= DURATION_VETO_SECONDS)
+        })
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        hits
+    } else {
+        filtered
+    }
+}
+
 fn pick_and_start(
     client: &mut Client,
     state: &Arc<State>,
@@ -2005,19 +2020,19 @@ fn pick_and_start(
         b.free_slot
             .cmp(&a.free_slot)
             .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            // 16/44.1 как норма: при равных слоте и скорости обычный CD-релиз
+            // идёт раньше hi-res (24/96+), если пир не сообщил иного.
+            .then(b.attribs.is_cd_quality().cmp(&a.attribs.is_cd_quality()))
             .then(b.size.cmp(&a.size))
     });
+    // Отсекаем live/radio-версии и обрезанные файлы: если у большинства
+    // кандидатов длительность известна и согласована, чужая длительность
+    // (+10 с от медианы) — повод не тратить на них попытку.
+    usable = veto_duration_outliers(usable);
     if want_lossless {
         let lossless: Vec<_> = usable
             .iter()
-            .filter(|h| {
-                let lower = h.path.to_ascii_lowercase();
-                lower.ends_with(".flac")
-                    || lower.ends_with(".ape")
-                    || lower.ends_with(".wv")
-                    || lower.ends_with(".aiff")
-                    || lower.ends_with(".aif")
-            })
+            .filter(|h| crate::audio::is_lossless(&h.path))
             .cloned()
             .collect();
         if !lossless.is_empty() {

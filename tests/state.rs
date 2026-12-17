@@ -195,6 +195,7 @@ fn search_remembers_only_the_count() {
             size: 1,
             free_slot: true,
             speed: Some(1),
+            attribs: Default::default(),
         };
         5
     ]);
@@ -232,4 +233,32 @@ fn session_drops_count_each_disconnect() {
     assert_eq!(state.record_session_drop(), 1);
     assert_eq!(state.record_session_drop(), 2);
     assert_eq!(state.session_drops(), 2);
+}
+
+#[test]
+fn search_hit_audio_attribs_are_parsed_from_protocol_codes() {
+    use slskrd::state::AudioAttribs;
+    let mut map = std::collections::HashMap::new();
+    map.insert(0, 1411); // битрейт, кбит/с
+    map.insert(1, 245); // длительность, с
+    map.insert(2, 0); // VBR = нет
+    map.insert(4, 44100); // частота, Гц
+    map.insert(5, 16); // разрядность
+    let a = AudioAttribs::from_protocol_attribs(&map);
+    assert_eq!(a.bitrate, Some(1411));
+    assert_eq!(a.duration, Some(245));
+    assert_eq!(a.vbr, Some(false));
+    assert_eq!(a.sample_rate, Some(44100));
+    assert_eq!(a.bit_depth, Some(16));
+
+    // Нули и отсутствие ключей — «пир не сообщил», не ноль.
+    let mut zero = std::collections::HashMap::new();
+    zero.insert(0, 0);
+    zero.insert(1, 0);
+    zero.insert(4, 0);
+    let b = AudioAttribs::from_protocol_attribs(&zero);
+    assert_eq!(b, AudioAttribs::default());
+    assert_eq!(b.bitrate, None);
+    assert_eq!(b.duration, None);
+    assert_eq!(b.sample_rate, None);
 }

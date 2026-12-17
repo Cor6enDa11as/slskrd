@@ -3,6 +3,8 @@
 extern crate self as slskrd;
 #[path = "../src/api.rs"]
 mod api;
+#[path = "../src/audio.rs"]
+mod audio;
 #[path = "../src/config.rs"]
 pub mod config;
 #[path = "../src/partial_identity.rs"]
@@ -93,6 +95,7 @@ mod engine {
                 size: 8,
                 free_slot: true,
                 speed: Some(1),
+                attribs: Default::default(),
             }
         }
         async fn barrier(engine: &Engine) {

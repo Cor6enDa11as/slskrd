@@ -4,6 +4,7 @@
 //! этот проект — надстройка: конфиг, состояние, очередь и HTTP API.
 
 mod api;
+mod audio;
 mod web;
 
 use slskrd::config::Config;

@@ -68,10 +68,13 @@ fn is_audio_file_filters_folder_order_candidates() {
         "y.opus",
         "audio.wav",
     ] {
-        assert!(is_audio_file(name), "{name} должен считаться аудио");
+        assert!(
+            crate::audio::is_audio(name),
+            "{name} должен считаться аудио"
+        );
     }
     for name in ["cover.jpg", "notes.txt", "cue.cue", "playlist.m3u"] {
-        assert!(!is_audio_file(name), "{name} не аудио");
+        assert!(!crate::audio::is_audio(name), "{name} не аудио");
     }
 }
 

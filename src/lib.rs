@@ -5,6 +5,7 @@
 //! Обращаться друг к другу они должны как `crate::state`, а не `slskrd::state`:
 //! в дереве бинарника второго имени нет.
 
+pub mod audio;
 pub mod config;
 pub mod engine;
 pub mod partial_identity;
