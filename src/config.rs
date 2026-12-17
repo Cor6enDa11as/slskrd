@@ -114,6 +114,15 @@ impl Config {
         if config.v0_download_dir.trim().is_empty() {
             config.v0_download_dir = config.download_dir.clone();
         }
+        // Токен можно задать переменной окружения — так он не попадает в
+        // конфиг (важно для контейнеров: конфиг монтируется, секрет — в env).
+        if config.api_token.trim().is_empty() {
+            if let Ok(token) = std::env::var("SLSKRD_API_TOKEN") {
+                if !token.trim().is_empty() {
+                    config.api_token = token;
+                }
+            }
+        }
         // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
         // трафик, но и запись на диск. На 127.0.0.1 это допустимо (локальный
         // скрипт), на 0.0.0.0/LAN — нет. Раньше проверка молча пропускала.

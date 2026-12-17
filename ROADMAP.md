@@ -67,13 +67,12 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    интеграции сервиса.
 9. ☐ **`/metrics` (Prometheus).** Счётчики передач, разрывов сессии, очереди —
    для внешнего мониторинга.
-10. ☐ **Деплой и релизы.** Сервис разворачивается легко из репы:
-    - systemd-юнит + install-скрипт (`deploy/slskrd.service`, `deploy/install.sh`);
-    - контейнер: Dockerfile (+ compose-пример), мультиарх aarch64/amd64;
-    - релизные артефакты в GitHub Releases: статические бинарники
-      (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) + SHA256SUMS —
-      один файл, работает без установки окружения;
-    - README: три пути установки (юнит / контейнер / релизный бинарник).
+10. ✅ **Деплой и релизы** (17.12.2026):
+    - ✅ systemd-юнит + install-скрипт (`deploy/slskrd.service`, `deploy/install.sh`; не стартует, пока в конфиге плейсхолдеры; `--binary` для готового бинарника);
+    - ✅ контейнер: `Dockerfile` (multi-stage, non-root uid 10001, bookworm-slim, buildx amd64/arm64), `examples/compose.yaml` + `examples/slskrd.docker.toml` (API только на loopback хоста);
+    - ✅ релизный workflow `.github/workflows/release.yml` на тег `v*`: статические `x86_64-unknown-linux-musl` и `aarch64-unknown-linux-musl` + `SHA256SUMS` (actions-rust-cross), GitHub Release с авто-нотами;
+    - ✅ README: раздел Installation (docker / systemd / готовый бинарник / из исходников);
+    - ☐ осталось: тег v0.4.0 и проверка, что артефакты приложились; запуск compose на чистой машине.
 11. ☐ (низкий приоритет) **Чат/PM.** Вендор умеет (`channels`, `rooms`,
     `message_user`, `private_rooms`) — большая поверхность API+UI, после пп. 1–9.
 12. ☐ (низкий приоритет) **Non-Unix.** Partial admission за пределами Unix
