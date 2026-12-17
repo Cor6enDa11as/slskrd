@@ -1390,7 +1390,7 @@ struct SearchEntry {
     text: String,
     created: u64,
     started: u64,
-    cancelled: AtomicBool,
+    cancelled: std::sync::Arc<AtomicBool>,
     progress: Mutex<SearchProgress>,
 }
 
@@ -1413,7 +1413,7 @@ impl SearchEntry {
             text,
             created: now,
             started: now,
-            cancelled: AtomicBool::new(false),
+            cancelled: std::sync::Arc::new(AtomicBool::new(false)),
             progress: Mutex::new(SearchProgress::Running),
         }
     }
@@ -1916,10 +1916,10 @@ struct V0SearchRequest {
     id: Option<String>,
     #[serde(default, alias = "searchText", alias = "text", alias = "query")]
     search_text: String,
-    #[serde(default)]
-    #[allow(dead_code)]
+    /// slskd `searchTimeout`, миллисекунды. Раньше игнорировался.
+    #[serde(default, alias = "searchTimeout")]
     search_timeout: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "filterResponses")]
     #[allow(dead_code)]
     filter_responses: Option<bool>,
     #[serde(default)]
@@ -1997,6 +1997,8 @@ async fn v0_create_search(
     let engine = state.engine.clone();
     let v0 = state.v0.clone();
     let min_speed = request.minimum_peer_upload_speed.unwrap_or(0);
+    // slskd присылает `searchTimeout` в миллисекундах; 0/нет — дефолт конфига.
+    let search_timeout = request.search_timeout.filter(|ms| *ms > 0);
     let task_entry = entry.clone();
     tokio::spawn(async move {
         let entry = task_entry;
@@ -2010,7 +2012,10 @@ async fn v0_create_search(
             entry.finish("Completed, Cancelled", Vec::new());
             return;
         }
-        let outcome = engine.search(entry.text.clone()).await;
+        let timeout = search_timeout.map(std::time::Duration::from_millis);
+        let outcome = engine
+            .search_with_options(entry.text.clone(), timeout, Some(entry.cancelled.clone()))
+            .await;
         drop(permit);
         let cancelled = entry.cancelled.load(Ordering::Acquire);
         match outcome {

@@ -60,3 +60,16 @@ fn batch_from_an_empty_backlog_is_empty() {
     assert!(batch.peers.is_empty());
     assert_eq!(batch.dropped, None);
 }
+
+#[test]
+fn duplicate_peers_are_not_queued_twice_and_are_readded_after_a_batch() {
+    let mut backlog = PeerBacklog::default();
+    backlog.push("peer_a".to_owned());
+    backlog.push("peer_a".to_owned());
+    assert_eq!(backlog.queue.len(), 1);
+    let batch = backlog.take_batch(RECONNECT_PER_MINUTE);
+    assert_eq!(batch.peers, vec!["peer_a".to_owned()]);
+    // После выдачи имя снова можно поставить в очередь.
+    backlog.push("peer_a".to_owned());
+    assert_eq!(backlog.queue.len(), 1);
+}

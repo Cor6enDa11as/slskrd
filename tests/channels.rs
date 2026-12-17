@@ -11,6 +11,8 @@ fn command(name: &'static str) -> Command {
     let (reply, _rx) = tokio::sync::oneshot::channel();
     Command::Search {
         query: name.to_owned(),
+        timeout: None,
+        cancel: None,
         reply,
     }
 }
