@@ -24,6 +24,7 @@ fn record(id: &str, status: &str) -> DownloadRecord {
         destination: None,
         batch_id: None,
         created_at: 1,
+        queue_position: None,
     }
 }
 

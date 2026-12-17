@@ -43,6 +43,10 @@ pub struct DownloadRecord {
     /// Пусто у явно заданных загрузок — им автоподбор не нужен.
     #[serde(default)]
     pub query: Option<String>,
+    /// Место в очереди пира (из `Download::queue_position`), пока передача
+    /// стоит в очереди. `None` — пир места не сообщил или очередь покинута.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_position: Option<u32>,
     /// Parent download ID for bounded retry chains.
     #[serde(default)]
     pub retry_of: Option<String>,
@@ -992,6 +996,7 @@ impl State {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|duration| duration.as_secs())
                     .unwrap_or(0),
+                queue_position: None,
             },
         );
         Ok(BeginOutcome::Created(id))
@@ -1319,6 +1324,19 @@ impl State {
             .or_insert_with(std::time::Instant::now);
     }
 
+    /// Запомнить место в очереди пира для записи в статусе `running`.
+    pub fn note_remote_queue_position(&self, id: &str, position: Option<u32>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) {
+            return;
+        }
+        if let Some(record) = inner.downloads.get_mut(id) {
+            if record.status == "running" {
+                record.queue_position = position;
+            }
+        }
+    }
+
     pub fn note_progress(&self, id: &str, bytes: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.finalizing.contains(id)
@@ -1328,6 +1346,11 @@ impl State {
                 .is_some_and(|r| r.status == "running")
         {
             return;
+        }
+        if bytes > 0 {
+            if let Some(record) = inner.downloads.get_mut(id) {
+                record.queue_position = None;
+            }
         }
         // A zero-byte handshake is not proof that the remote queue was left.
         if bytes > 0 && inner.remote_queued.remove(id).is_some() {
@@ -1563,6 +1586,7 @@ impl State {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
+                queue_position: None,
             },
         );
         BeginOutcome::Created(id)
