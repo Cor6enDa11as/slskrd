@@ -438,6 +438,7 @@ mod resume_discovery_tests {
             retry_family: None,
             destination: None,
             batch_id: None,
+            queue_position: None,
         }
     }
 
@@ -1234,7 +1235,8 @@ fn run_engine(
 }
 
 fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) {
-    if !matches!(download.status, DownloadStatus::Queued) || download.queue_position.is_none() {
+    let position = download.queue_position;
+    if !matches!(download.status, DownloadStatus::Queued) || position.is_none() {
         return;
     }
     let Some(id) = std::path::Path::new(&download.download_directory)
@@ -1247,6 +1249,7 @@ fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) 
         record.user == download.username && record.remote_path == download.filename
     }) {
         state.note_remote_queued(id);
+        state.note_remote_queue_position(id, position);
     }
 }
 

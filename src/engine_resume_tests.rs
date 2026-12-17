@@ -359,6 +359,7 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
         destination: None,
         batch_id: None,
         created_at: 1,
+        queue_position: None,
     });
     saved.push_pending(
         id.into(),
@@ -461,6 +462,7 @@ fn salvage_record(
         retry_family: None,
         destination: None,
         batch_id: None,
+        queue_position: None,
     }
 }
 

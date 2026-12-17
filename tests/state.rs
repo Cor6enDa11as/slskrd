@@ -23,6 +23,7 @@ fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
         destination: None,
         batch_id: None,
         created_at,
+        queue_position: None,
     }
 }
 
@@ -261,4 +262,21 @@ fn search_hit_audio_attribs_are_parsed_from_protocol_codes() {
     assert_eq!(b.bitrate, None);
     assert_eq!(b.duration, None);
     assert_eq!(b.sample_rate, None);
+}
+
+#[test]
+fn remote_queue_position_is_stored_and_cleared_on_progress() {
+    let state = State::default();
+    state.begin_or_reuse("q1".to_owned(), "peer", "file.flac", 10);
+    assert_eq!(state.download("q1").unwrap().queue_position, None);
+    state.note_remote_queue_position("q1", Some(7));
+    assert_eq!(state.download("q1").unwrap().queue_position, None);
+    state.claim_slot("q1");
+    state.note_remote_queued("q1");
+    state.note_remote_queue_position("q1", Some(3));
+    assert_eq!(state.download("q1").unwrap().queue_position, Some(3));
+    state.note_progress("q1", 0);
+    assert_eq!(state.download("q1").unwrap().queue_position, Some(3));
+    state.note_progress("q1", 1024);
+    assert_eq!(state.download("q1").unwrap().queue_position, None);
 }

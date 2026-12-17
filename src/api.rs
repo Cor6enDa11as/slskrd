@@ -2214,19 +2214,23 @@ async fn v0_cancel_download(
 }
 
 /// `GET /api/v0/transfers/downloads/{user}/{id}/position` — место в очереди
-/// ПИРА. Наш движок его не знает (позиция приходит событием и не хранится),
-/// поэтому честный 404 = «источник не дал места»; клиент это допускает.
+/// ПИРА: место в очереди приходит событием `Queued` и хранится в записи
+/// (`DownloadRecord::queue_position`). slskd отвечает голым числом
+/// (`PlaceInQueueResponse`, целое), а на неизвестное место — 404.
 async fn v0_position(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path((_user, id)): Path<(String, String)>,
+    Path((user, id)): Path<(String, String)>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
     match state.engine.state.download(&id) {
-        Some(_) => (StatusCode::NOT_FOUND, Json(json!("place in queue unknown"))).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response(),
+        Some(record) if record.user == user => match record.queue_position {
+            Some(place) => (StatusCode::OK, Json(place)).into_response(),
+            None => (StatusCode::NOT_FOUND, Json(json!("place in queue unknown"))).into_response(),
+        },
+        _ => (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response(),
     }
 }
 
@@ -2474,6 +2478,7 @@ mod v0_tests {
             retry_family: None,
             destination: None,
             batch_id: Some("5b1d3c2a-9e4f-4a7b-8c6d-000000000000".into()),
+            queue_position: None,
         }
     }
 
@@ -2631,6 +2636,7 @@ mod v0_hardening_tests {
             retry_family: None,
             destination: Some("Album [x]".into()),
             batch_id: Some("client-batch".into()),
+            queue_position: None,
         };
         restore_batches(&state, &[record]);
         assert!(
