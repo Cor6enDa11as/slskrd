@@ -230,6 +230,7 @@ mod tests {
             size,
             free_slot: true,
             speed: Some(speed),
+            attribs: Default::default(),
         }
     }
     #[test]

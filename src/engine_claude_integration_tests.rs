@@ -195,6 +195,7 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
                     size: 8,
                     free_slot: true,
                     speed: Some(999),
+                    attribs: Default::default(),
                 },
                 SearchHit {
                     user: "live".into(),
@@ -202,6 +203,7 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
                     size: 8,
                     free_slot: true,
                     speed: Some(998),
+                    attribs: Default::default(),
                 },
                 SearchHit {
                     user: "correct".into(),
@@ -209,6 +211,7 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
                     size: 10,
                     free_slot: true,
                     speed: Some(1),
+                    attribs: Default::default(),
                 },
             ])
         }))

@@ -33,6 +33,7 @@ fn hit() -> SearchHit {
         size: 8,
         free_slot: true,
         speed: Some(1),
+        attribs: Default::default(),
     }
 }
 struct Fixture {
@@ -636,4 +637,68 @@ fn peer_speed_is_bytes_per_second_not_kilobits() {
     assert_eq!(peer_speed_bytes(0), None);
     // Values above 10 Gbit/s are garbage and stay hidden.
     assert_eq!(peer_speed_bytes(u32::MAX), None);
+}
+
+#[test]
+fn duration_outliers_are_vetoed_when_most_peers_agree() {
+    let mk = |user: &str,
+              duration: Option<u32>,
+              sample_rate: Option<u32>,
+              bit_depth: Option<u32>| SearchHit {
+        user: user.into(),
+        path: format!("{user}.flac"),
+        size: 100,
+        free_slot: true,
+        speed: Some(1_000_000),
+        attribs: crate::state::AudioAttribs {
+            duration,
+            sample_rate,
+            bit_depth,
+            ..Default::default()
+        },
+    };
+    // Три пира согласны (200 с), один — live-версия на 420 с. Медиана 200.
+    let hits = vec![
+        mk("a", Some(200), Some(44_100), Some(16)),
+        mk("b", Some(201), Some(44_100), Some(16)),
+        mk("c", Some(199), Some(44_100), Some(16)),
+        mk("live", Some(420), Some(44_100), Some(16)),
+    ];
+    let kept = veto_duration_outliers(hits);
+    assert_eq!(kept.len(), 3);
+    assert!(kept.iter().all(|h| h.user != "live"));
+
+    // Неизвестная длительность не отсеивается: «нет данных» != «другая версия».
+    let hits = vec![
+        mk("a", Some(200), None, None),
+        mk("b", Some(200), None, None),
+        mk("c", Some(200), None, None),
+        mk("unknown", None, None, None),
+        mk("cut", Some(150), None, None),
+    ];
+    let kept = veto_duration_outliers(hits);
+    assert_eq!(kept.len(), 4);
+    assert!(kept.iter().any(|h| h.user == "unknown"));
+    assert!(kept.iter().all(|h| h.user != "cut"));
+}
+
+#[test]
+fn cd_quality_is_preferred_over_hires() {
+    let attribs = crate::state::AudioAttribs::default();
+    assert!(
+        attribs.is_cd_quality(),
+        "неизвестные атрибуты = CD-качество"
+    );
+    let cd = crate::state::AudioAttribs {
+        sample_rate: Some(44_100),
+        bit_depth: Some(16),
+        ..Default::default()
+    };
+    let hires = crate::state::AudioAttribs {
+        sample_rate: Some(96_000),
+        bit_depth: Some(24),
+        ..Default::default()
+    };
+    assert!(cd.is_cd_quality());
+    assert!(!hires.is_cd_quality());
 }

@@ -15,6 +15,7 @@ fn hit(user: &str, path: &str, size: u64, free_slot: bool, speed: Option<u64>) -
         size,
         free_slot,
         speed,
+        attribs: Default::default(),
     }
 }
 

@@ -125,6 +125,47 @@ impl DownloadRecord {
     }
 }
 
+/// Аудио-атрибуты файла из ответа пира на поиск.
+///
+/// Коды атрибутов протокола Soulseek: 0 — битрейт (кбит/с), 1 — длительность
+/// (с), 2 — VBR (0/1), 4 — частота дискретизации (Гц), 5 — разрядность (бит).
+/// Ноль означает «пир не сообщил» и превращается в `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioAttribs {
+    #[serde(default)]
+    pub bitrate: Option<u32>,
+    #[serde(default)]
+    pub duration: Option<u32>,
+    #[serde(default)]
+    pub vbr: Option<bool>,
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    #[serde(default)]
+    pub bit_depth: Option<u32>,
+}
+
+impl AudioAttribs {
+    /// Разобрать `File::attribs` из ответа пира.
+    pub fn from_protocol_attribs(map: &HashMap<u32, u32>) -> Self {
+        let nonzero = |key: u32| map.get(&key).copied().filter(|value| *value > 0);
+        Self {
+            bitrate: nonzero(0),
+            duration: nonzero(1),
+            vbr: map.get(&2).map(|value| *value != 0),
+            sample_rate: nonzero(4),
+            bit_depth: nonzero(5),
+        }
+    }
+
+    /// Стандартное качество (CD): 16 бит / 44.1–48 кГц или атрибуты не заданы.
+    /// Нужно, чтобы hi-res не вытеснял обычный lossless, если его не просили.
+    pub fn is_cd_quality(&self) -> bool {
+        let depth_ok = self.bit_depth.map_or(true, |depth| depth <= 16);
+        let rate_ok = self.sample_rate.map_or(true, |rate| rate <= 48_000);
+        depth_ok && rate_ok
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchHit {
     pub user: String,
@@ -132,6 +173,8 @@ pub struct SearchHit {
     pub size: u64,
     pub free_slot: bool,
     pub speed: Option<u64>,
+    #[serde(default)]
+    pub attribs: AudioAttribs,
 }
 
 /// Один каталог из расшаренного листинга пира (`browse`) или ответа на

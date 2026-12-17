@@ -716,7 +716,7 @@ const MAX_SEARCH_LIMIT: usize = 5000;
 /// lossless выше lossy, внутри одного класса — больший файл выше
 /// (при одинаковом кодеки разница — битрейт или тайминг).
 fn quality_rank(hit: &SearchHit) -> (u8, u64) {
-    let lossless = is_lossless(&hit.path);
+    let lossless = crate::audio::is_lossless(&hit.path);
     (u8::from(lossless), hit.size)
 }
 
@@ -761,7 +761,7 @@ async fn search(
             let hits: Vec<_> = all
                 .into_iter()
                 .filter(|hit| !free_slot_only || hit.free_slot)
-                .filter(|hit| !lossless_only || is_lossless(&hit.path))
+                .filter(|hit| !lossless_only || crate::audio::is_lossless(&hit.path))
                 .collect();
             let matched = hits.len();
             // ⛔ Отсев дублей ДО сортировки = выкинутые живые пиры. Прежний
@@ -827,13 +827,6 @@ async fn search(
         )
             .into_response(),
     }
-}
-
-fn is_lossless(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    [".flac", ".ape", ".wv", ".aiff", ".aif"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
 }
 
 /// Ключ «того же трека»: имя без расширения, без ведущего номера и без
@@ -1526,9 +1519,8 @@ fn extension_of(path: &str) -> String {
 
 /// Сгруппировать плоские хиты движка в ответы пиров, как их ждёт slskd-клиент.
 ///
-/// Аудио-атрибуты движок пока не собирает (отложенный пункт), поэтому
-/// `bitRate/length/sampleRate/bitDepth` — null: клиент это допускает, а
-/// `extension` он сам достаёт из имени файла.
+/// Аудио-атрибуты (`bitRate/length/sampleRate/bitDepth/isVariableBitRate`)
+/// приходят из `File::attribs` ответа пира; отсутствующие — null/false.
 pub(crate) fn group_search_responses(
     hits: Vec<SearchHit>,
     min_upload_speed: u32,
@@ -1568,11 +1560,11 @@ pub(crate) fn group_search_responses(
                     extension: extension_of(&hit.path),
                     filename: hit.path,
                     size: hit.size,
-                    bit_rate: None,
-                    length: None,
-                    sample_rate: None,
-                    bit_depth: None,
-                    is_variable_bit_rate: false,
+                    bit_rate: hit.attribs.bitrate,
+                    length: hit.attribs.duration,
+                    sample_rate: hit.attribs.sample_rate,
+                    bit_depth: hit.attribs.bit_depth,
+                    is_variable_bit_rate: hit.attribs.vbr.unwrap_or(false),
                 })
                 .collect();
             Some(SlskdSearchResponse {
@@ -2396,6 +2388,7 @@ mod v0_tests {
             size,
             free_slot,
             speed: Some(speed),
+            attribs: Default::default(),
         }
     }
 
@@ -2436,6 +2429,31 @@ mod v0_tests {
         let b = &responses[1];
         assert!(!b.has_free_upload_slot);
         assert_eq!(b.upload_speed, 500);
+    }
+
+    #[test]
+    fn search_responses_carry_audio_attribs_from_peer() {
+        let mut rich = hit("peer_a", "music\\A\\01 - Track.flac", 30, true, 1_000);
+        rich.attribs = slskrd::state::AudioAttribs {
+            bitrate: Some(1411),
+            duration: Some(245),
+            vbr: Some(true),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+        };
+        let responses = group_search_responses(vec![rich], 0);
+        let file = &responses[0].files[0];
+        assert_eq!(file.bit_rate, Some(1411));
+        assert_eq!(file.length, Some(245));
+        assert_eq!(file.sample_rate, Some(44_100));
+        assert_eq!(file.bit_depth, Some(16));
+        assert!(file.is_variable_bit_rate);
+        let value = serde_json::to_value(file).unwrap();
+        assert_eq!(value["bitRate"], 1411);
+        assert_eq!(value["length"], 245);
+        assert_eq!(value["sampleRate"], 44_100);
+        assert_eq!(value["bitDepth"], 16);
+        assert_eq!(value["isVariableBitRate"], true);
     }
 
     fn record(id: &str, status: &str, bytes: u64) -> DownloadRecord {
@@ -2549,6 +2567,7 @@ mod v0_hardening_tests {
             size: 10,
             free_slot: true,
             speed: Some(speed),
+            attribs: Default::default(),
         }
     }
 
