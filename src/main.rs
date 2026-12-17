@@ -3,7 +3,20 @@
 //! Транспорт целиком отдан крейту `soulseek-rs-lib` (MIT, © Michel de Graaf);
 //! этот проект — надстройка: конфиг, состояние, очередь и HTTP API.
 
+#![allow(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    clippy::ptr_arg,
+    clippy::explicit_counter_loop
+)]
+
+#[cfg(not(unix))]
+compile_error!(
+    "slskrd supports Unix platforms only (Linux, macOS, BSD): transfer admission uses openat/flock"
+);
+
 mod api;
+#[allow(dead_code)]
 mod audio;
 mod web;
 

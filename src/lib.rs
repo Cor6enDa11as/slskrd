@@ -5,6 +5,18 @@
 //! Обращаться друг к другу они должны как `crate::state`, а не `slskrd::state`:
 //! в дереве бинарника второго имени нет.
 
+#![allow(
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    clippy::ptr_arg,
+    clippy::explicit_counter_loop
+)]
+
+#[cfg(not(unix))]
+compile_error!(
+    "slskrd supports Unix platforms only (Linux, macOS, BSD): transfer admission uses openat/flock"
+);
+
 pub mod audio;
 pub mod config;
 pub mod engine;

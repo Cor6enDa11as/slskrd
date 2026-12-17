@@ -1,5 +1,12 @@
 //! Source-linked offline integration harness: exercise the actual HTTP handlers
 //! and engine together without production login, sockets, or a second session.
+#![allow(
+    dead_code,
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    clippy::ptr_arg,
+    clippy::explicit_counter_loop
+)]
 extern crate self as slskrd;
 #[path = "../src/api.rs"]
 mod api;
@@ -52,7 +59,7 @@ mod engine {
             }
             fn start(
                 &self,
-                mut search: impl FnMut() -> Result<Vec<SearchHit>, String> + Send + 'static,
+                search: impl FnMut() -> Result<Vec<SearchHit>, String> + Send + 'static,
             ) -> Arc<Engine> {
                 let (tx_urgent, urgent) = mpsc::sync_channel(4);
                 let (tx_normal, normal) = mpsc::sync_channel(4);
@@ -76,7 +83,7 @@ mod engine {
                 let worker = std::thread::spawn(move || {
                     // Search is the only simulated network boundary; dispatch,
                     // admission, persistence and both HTTP handlers are real.
-                    p1_tests::set_search_hook(Box::new(move || search()));
+                    p1_tests::set_search_hook(Box::new(search));
                     run_engine(client, urgent, normal, state, store, config, control);
                 });
                 *engine.worker.lock().unwrap() = Some(worker);

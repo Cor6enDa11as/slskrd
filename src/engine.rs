@@ -124,6 +124,7 @@ pub struct Engine {
     config: Config,
     store: Store,
     cancel: CancelHandle,
+    #[allow(dead_code)]
     live: std::sync::Mutex<Vec<(String, CancelHandle)>>,
     control: Arc<WorkerControl>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1818,9 +1819,8 @@ fn start_download_claimed(
         .download(&id)
         .and_then(|record| record.transfer_size)
         .unwrap_or(size);
-    operation.check().map_err(|reason| {
-        fail_start(state, store, &id, &reason);
-        reason
+    operation.check().inspect_err(|reason| {
+        fail_start(state, store, &id, reason);
     })?;
     // ⛔ Durable admission ДО START_DOWNLOAD (как делал вендорский фикс):
     // манифест идентичности пишется и fsync-ится с отказом передачи при любой
@@ -2075,7 +2075,7 @@ fn veto_duration_outliers(hits: Vec<SearchHit>) -> Vec<SearchHit> {
         .filter(|hit| {
             hit.attribs
                 .duration
-                .map_or(true, |d| d.abs_diff(median) <= DURATION_VETO_SECONDS)
+                .is_none_or(|d| d.abs_diff(median) <= DURATION_VETO_SECONDS)
         })
         .cloned()
         .collect();

@@ -32,7 +32,7 @@ fn record(id: &str, created_at: u64) -> DownloadRecord {
 #[test]
 fn history_is_ordered_by_creation_time_not_by_uuid() {
     // Порядок id — тот, что дал бы именованный UUID-сортировщик; время — обратный.
-    let mut records = vec![
+    let mut records = [
         record("a-exists", 3_000),
         record("b-exists", 1_000),
         record("c-exists", 2_000),
@@ -65,7 +65,7 @@ fn the_window_keeps_the_newest_and_reports_what_it_hid() {
 
 #[test]
 fn equal_timestamps_do_not_panic_on_sort() {
-    let mut records = vec![record("x", 5), record("y", 5), record("z", 5)];
+    let mut records = [record("x", 5), record("y", 5), record("z", 5)];
     records.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     assert_eq!(records.len(), 3);
 }

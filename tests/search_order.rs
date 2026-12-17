@@ -6,6 +6,7 @@
 //! «nirvana smells like teen spirit» первым шёл пир со скоростью 473 МБ/с,
 //! тогда как в полном выхлопе был пир на 1.22 ГБ/с — его просто не показали.
 
+#![allow(clippy::ptr_arg)]
 use slskrd::state::SearchHit;
 
 fn hit(user: &str, path: &str, size: u64, free_slot: bool, speed: Option<u64>) -> SearchHit {

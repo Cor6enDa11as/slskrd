@@ -164,8 +164,8 @@ impl AudioAttribs {
     /// Стандартное качество (CD): 16 бит / 44.1–48 кГц или атрибуты не заданы.
     /// Нужно, чтобы hi-res не вытеснял обычный lossless, если его не просили.
     pub fn is_cd_quality(&self) -> bool {
-        let depth_ok = self.bit_depth.map_or(true, |depth| depth <= 16);
-        let rate_ok = self.sample_rate.map_or(true, |rate| rate <= 48_000);
+        let depth_ok = self.bit_depth.is_none_or(|depth| depth <= 16);
+        let rate_ok = self.sample_rate.is_none_or(|rate| rate <= 48_000);
         depth_ok && rate_ok
     }
 }
