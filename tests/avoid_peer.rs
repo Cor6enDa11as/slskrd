@@ -23,6 +23,8 @@ fn record(id: &str, user: &str, path: &str) -> DownloadRecord {
         query: None,
         retry_of: None,
         retry_family: None,
+        destination: None,
+        batch_id: None,
         created_at: 1,
     }
 }

@@ -203,6 +203,8 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
         &peer.username,
         "corrected.bin",
         100,
+        None,
+        None,
         false,
         &operation,
     )
@@ -354,6 +356,8 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
         query: None,
         retry_of: None,
         retry_family: None,
+        destination: None,
+        batch_id: None,
         created_at: 1,
     });
     saved.push_pending(
@@ -455,6 +459,8 @@ fn salvage_record(
         query: None,
         retry_of: None,
         retry_family: None,
+        destination: None,
+        batch_id: None,
     }
 }
 

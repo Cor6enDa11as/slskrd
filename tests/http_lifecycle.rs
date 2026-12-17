@@ -7,6 +7,8 @@ mod api;
 pub mod config;
 #[path = "../src/partial_identity.rs"]
 pub mod partial_identity;
+#[path = "../src/slskd_dest.rs"]
+pub mod slskd_dest;
 #[path = "../src/state.rs"]
 pub mod state;
 #[path = "../src/store.rs"]

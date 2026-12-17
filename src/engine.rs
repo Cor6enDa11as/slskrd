@@ -55,6 +55,11 @@ pub enum Command {
         user: String,
         remote_path: String,
         size: u64,
+        /// slskd-совместимый стейджинг (`/api/v0`): подкаталог v0-корня, куда
+        /// файл переезжает после приёмки. None — обычная загрузка.
+        destination: Option<String>,
+        /// Батч `/api/v0/transfers/downloads/batches` (для `batchId` в прогрессе).
+        batch_id: Option<String>,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
     /// Повторить проваленную загрузку с другим пиром.
@@ -431,6 +436,8 @@ mod resume_discovery_tests {
             query: None,
             retry_of: None,
             retry_family: None,
+            destination: None,
+            batch_id: None,
         }
     }
 
@@ -735,6 +742,20 @@ impl Engine {
         remote_path: String,
         size: u64,
     ) -> Result<String, String> {
+        self.download_to(user, remote_path, size, None, None).await
+    }
+
+    /// То же, но с slskd-совместимым стейджингом: файл после приёмки
+    /// переезжает в `<v0_download_dir>/<destination>/`, а `batch_id`
+    /// отдаётся клиенту в прогрессе (`batchId`).
+    pub async fn download_to(
+        &self,
+        user: String,
+        remote_path: String,
+        size: u64,
+        destination: Option<String>,
+        batch_id: Option<String>,
+    ) -> Result<String, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let caller = self.enqueue(
             &self.tx_urgent,
@@ -742,6 +763,8 @@ impl Engine {
                 user,
                 remote_path,
                 size,
+                destination,
+                batch_id,
                 reply,
             },
         )?;
@@ -1134,6 +1157,8 @@ fn run_engine(
                 user,
                 remote_path,
                 size,
+                destination,
+                batch_id,
                 reply,
             } => {
                 match start_download(
@@ -1144,6 +1169,8 @@ fn run_engine(
                     &user,
                     &remote_path,
                     size,
+                    destination.as_deref(),
+                    batch_id.as_deref(),
                     false,
                     &operation,
                 ) {
@@ -1406,7 +1433,7 @@ fn order_folder(
         // download_ids; переиспользованное — только already_active. Read-only
         // find_active перед вызовом убран: тот же предикат, что и дедуп.
         let outcome = start_download_outcome(
-            client, state, store, config, user, &full_path, file.size, false, operation,
+            client, state, store, config, user, &full_path, file.size, None, None, false, operation,
         );
         match outcome {
             Ok(BeginOutcome::Created(id)) => {
@@ -1502,6 +1529,7 @@ fn search(
     Ok(hits)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_download(
     client: &Client,
     state: &Arc<State>,
@@ -1510,6 +1538,8 @@ fn start_download(
     user: &str,
     remote_path: &str,
     size: u64,
+    destination: Option<&str>,
+    batch_id: Option<&str>,
     defer: bool,
     operation: &Operation<'_>,
 ) -> Result<String, String> {
@@ -1523,6 +1553,8 @@ fn start_download(
         user,
         remote_path,
         size,
+        destination,
+        batch_id,
         defer,
         operation,
     )
@@ -1541,6 +1573,8 @@ fn start_download_outcome(
     user: &str,
     remote_path: &str,
     size: u64,
+    destination: Option<&str>,
+    batch_id: Option<&str>,
     defer: bool,
     operation: &Operation<'_>,
 ) -> Result<BeginOutcome, String> {
@@ -1556,6 +1590,8 @@ fn start_download_outcome(
         None,
         None,
         None,
+        destination,
+        batch_id,
         operation,
     )
 }
@@ -1580,9 +1616,22 @@ fn start_download_claimed(
     existing: Option<String>,
     query: Option<&str>,
     retry_parent: Option<&str>,
+    destination: Option<&str>,
+    batch_id: Option<&str>,
     operation: &Operation<'_>,
 ) -> Result<BeginOutcome, String> {
     let _admission = operation.accept()?;
+    // ⛔ Повтор v0-загрузки обязан унаследовать `destination`/`batch_id`, иначе
+    // принятый файл остаётся в download_dir/<id>, а клиент ищет его в стейджинге.
+    let (destination, batch_id) = match retry_parent {
+        Some(parent) => match state.download(parent) {
+            Some(record) => (record.destination, record.batch_id),
+            None => (None, None),
+        },
+        None => (destination.map(str::to_owned), batch_id.map(str::to_owned)),
+    };
+    let destination = destination.as_deref();
+    let batch_id = batch_id.as_deref();
     if store.health_error().is_some() {
         persist_state(state, store)?;
     }
@@ -1654,6 +1703,27 @@ fn start_download_claimed(
     // Persist the search identity even when starting the candidate fails.
     if let Some(query) = query {
         state.set_query(&id, query);
+    }
+    // v0-стейджинг принадлежит ЗАПИСИ, а не запросу: переживает рестарт и
+    // виден в прогрессе. Заполняем только ПУСТЫЕ поля: у записи, поднятой из
+    // очереди или переиспользованной, свойства уже есть.
+    //
+    // ⛔ `batch_id` переиспользованной записи раньше не заполнялся вовсе, и
+    // восстановление после 409 не находило файл (`GET transfers/downloads`
+    // ищет по filename+batchId). Проставляем новый id, если своего нет.
+    if destination.is_some() || batch_id.is_some() {
+        state.update_download(&id, |record| {
+            if let Some(destination) = destination {
+                if record.destination.is_none() {
+                    record.destination = Some(destination.to_owned());
+                }
+            }
+            if let Some(batch_id) = batch_id {
+                if record.batch_id.is_none() {
+                    record.batch_id = Some(batch_id.to_owned());
+                }
+            }
+        });
     }
     if defer {
         state.push_pending(id.clone(), user.to_owned(), remote_path.to_owned(), size);
@@ -1761,6 +1831,8 @@ fn start_download_claimed(
     // Каталог стока нужен потоку watcher'а: по нему проверяется, что файл
     // действительно лёг на диск (единственное доказательство приёмки).
     let download_dir = transfer_dir;
+    // Корень v0-стейджинга: поток watcher'а переносит туда готовый файл.
+    let v0_root = config.v0_download_dir.clone();
     let store_for_updates = store.clone();
     std::thread::Builder::new()
         .name("slskrd-dl".to_owned())
@@ -1859,6 +1931,7 @@ fn start_download_claimed(
                             &id_for_updates,
                             &download_dir,
                             std::time::Duration::from_secs(15),
+                            &v0_root,
                         );
                         break;
                     }
@@ -1986,6 +2059,8 @@ fn pick_and_start(
             None,
             Some(query),
             None,
+            None,
+            None,
             operation,
         ) {
             Ok(outcome) => outcome.id().to_owned(),
@@ -2060,6 +2135,12 @@ impl Engine {
 
     pub fn public_config(&self) -> crate::config::PublicConfig<'_> {
         self.config.public()
+    }
+
+    /// Конфиг целиком — нужен slskd-совместимому слою (`/api/v0`): `options`
+    /// и листинг каталога загрузок отдают те же корни, что настроены здесь.
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
     /// Автоподбор пира: ищем файл в сети, берём лучшего по слоту и скорости.
@@ -2237,6 +2318,8 @@ fn pump_queue(
             size,
             false,
             Some(id.clone()),
+            None,
+            None,
             None,
             None,
             operation,
@@ -2623,6 +2706,8 @@ fn retry_download_guarded(
             None,
             Some(&query),
             Some(id),
+            None,
+            None,
             operation,
         ) {
             Ok(outcome) => {

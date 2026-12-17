@@ -506,6 +506,8 @@ fn expiration_and_actual_start_admission_are_atomic_under_race() {
                 "candidate",
                 "song.flac",
                 8,
+                None,
+                None,
                 false,
                 &operation,
             )
@@ -549,6 +551,8 @@ fn shutdown_at_final_start_barrier_never_calls_vendor_download() {
         "candidate",
         "song.flac",
         8,
+        None,
+        None,
         false,
         &operation,
     );

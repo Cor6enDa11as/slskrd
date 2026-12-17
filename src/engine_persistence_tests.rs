@@ -105,6 +105,8 @@ fn queued_admission_returns_storage_error_with_id_and_recovers_pair() {
         "peer",
         "song.flac",
         8,
+        None,
+        None,
         false,
         &operation,
     )
@@ -146,6 +148,8 @@ fn failed_pretransfer_commit_releases_slot_without_vendor_start() {
         "peer",
         "song.flac",
         8,
+        None,
+        None,
         false,
         &operation,
     )
