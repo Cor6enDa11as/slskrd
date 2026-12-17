@@ -625,3 +625,15 @@ async fn retry_slow_search_cannot_start_after_absolute_deadline() {
     assert_eq!(f.state.downloads().len(), 1);
     assert_eq!(f.state.download("failed").unwrap().status, "failed");
 }
+
+#[test]
+fn peer_speed_is_bytes_per_second_not_kilobits() {
+    // A typical peer: 2.5 MB/s stays 2.5 MB/s (it was multiplied by 125 before).
+    assert_eq!(peer_speed_bytes(2_500_000), Some(2_500_000));
+    // Fast peers (> 10 MB/s) are real and must not be dropped as implausible.
+    assert_eq!(peer_speed_bytes(40_000_000), Some(40_000_000));
+    // 0 means the peer did not report a speed.
+    assert_eq!(peer_speed_bytes(0), None);
+    // Values above 10 Gbit/s are garbage and stay hidden.
+    assert_eq!(peer_speed_bytes(u32::MAX), None);
+}
