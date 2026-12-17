@@ -49,6 +49,11 @@ impl Queued {
 pub enum Command {
     Search {
         query: String,
+        /// Индивидуальный бюджет поиска (slskd `searchTimeout`, мс); `None` —
+        /// `config.search_timeout_seconds`.
+        timeout: Option<std::time::Duration>,
+        /// Флаг отмены именно этого поиска (`PUT /api/v0/searches/{id}`).
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         reply: tokio::sync::oneshot::Sender<Result<Vec<SearchHit>, String>>,
     },
     Download {
@@ -730,8 +735,26 @@ impl Engine {
 
     /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
+        self.search_with_options(query, None, None).await
+    }
+
+    /// Поиск с индивидуальным таймаутом и флагом отмены (slskd-слой).
+    pub async fn search_with_options(
+        &self,
+        query: String,
+        timeout: Option<std::time::Duration>,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<SearchHit>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let caller = self.enqueue(&self.tx_normal, Command::Search { query, reply })?;
+        let caller = self.enqueue(
+            &self.tx_normal,
+            Command::Search {
+                query,
+                timeout,
+                cancel,
+                reply,
+            },
+        )?;
         caller.wait(rx).await
     }
 
@@ -1096,17 +1119,18 @@ fn run_engine(
             continue;
         }
         match queued.command {
-            Command::Search { query, reply } => {
-                let hits = match search(&mut client, &query, &config, &operation) {
+            Command::Search {
+                query,
+                timeout,
+                cancel,
+                reply,
+            } => {
+                let hits = match search(&mut client, &query, timeout, cancel, &config, &operation) {
                     Ok(hits) => {
                         {
                             let mut backlog = seen_away.lock().unwrap_or_else(|e| e.into_inner());
-                            let mut known: std::collections::HashSet<String> =
-                                backlog.queue.iter().cloned().collect();
                             for hit in &hits {
-                                if known.insert(hit.user.clone()) {
-                                    backlog.push(hit.user.clone());
-                                }
+                                backlog.push(hit.user.clone());
                             }
                         }
                         state.set_search(hits.clone());
@@ -1449,6 +1473,8 @@ fn order_folder(
 fn search(
     client: &mut Client,
     query: &str,
+    timeout_override: Option<std::time::Duration>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     config: &Config,
     operation: &Operation<'_>,
 ) -> Result<Vec<SearchHit>, String> {
@@ -1459,6 +1485,9 @@ fn search(
         return result;
     }
     let mut timeout = std::time::Duration::from_secs(config.search_timeout_seconds);
+    if let Some(requested) = timeout_override {
+        timeout = timeout.min(requested);
+    }
     if let Some(request) = operation.request {
         timeout = timeout.min(
             request
@@ -1466,9 +1495,41 @@ fn search(
                 .saturating_duration_since(std::time::Instant::now()),
         );
     }
-    let responses: Vec<SearchResult> = client
-        .search_with_cancel(query, timeout, Some(operation.control.stopping.clone()))
-        .map_err(|error| format!("search: {error}"))?;
+    // Отмена конкретного поиска (slskd `PUT stop`) должна будить ожидание
+    // сразу, а не держать движок до конца окна. Библиотека принимает один
+    // флаг, поэтому для индивидуального токена сводим его с флагом остановки
+    // движка маленьким сторожем (проверка раз в 20 мс, только на время поиска).
+    let (cancel_flag, cancel_done) = match cancel {
+        Some(extra) => {
+            let combined = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let engine_stop = operation.control.stopping.clone();
+            let (target, done_for_thread) = (combined.clone(), done.clone());
+            let spawn = std::thread::Builder::new()
+                .name("slskrd-search-cancel".to_owned())
+                .spawn(move || {
+                    use std::sync::atomic::Ordering;
+                    while !done_for_thread.load(Ordering::Acquire) {
+                        if engine_stop.load(Ordering::Acquire) || extra.load(Ordering::Acquire) {
+                            target.store(true, Ordering::Release);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                });
+            if spawn.is_err() {
+                warn!("не удалось запустить сторож отмены поиска");
+            }
+            (combined, Some(done))
+        }
+        None => (operation.control.stopping.clone(), None),
+    };
+    let responses_result = client.search_with_cancel(query, timeout, Some(cancel_flag));
+    if let Some(done) = cancel_done {
+        done.store(true, std::sync::atomic::Ordering::Release);
+    }
+    let responses: Vec<SearchResult> =
+        responses_result.map_err(|error| format!("search: {error}"))?;
     operation.check()?;
 
     let mut hits = Vec::new();
@@ -1813,12 +1874,28 @@ fn start_download_claimed(
                 record.status = "running".to_owned();
             });
             let _ = persist_state(&state_for_updates, &store_for_updates);
-            // История не растёт бесконечно: держим последние 200 записей.
-            state_for_updates.trim_history(200);
             let mut admitted_size = vendor_size;
+            // ⛔ Прогресс приходит каждые 128 КБ (`PROGRESS_INTERVAL_BYTES`
+            // библиотеки). Переписывать с fsync снимок состояния на каждое
+            // такое событие — сотни записей на один FLAC и износ носителя;
+            // при этом восстановление идёт по фактической длине `.part`,
+            // а не по счётчику. Поэтому: состояние пишется на смене статуса
+            // (старт/финиш — здесь и после цикла) и на изменении размера
+            // передачи, а прогресс и смена места в очереди — не чаще раза
+            // в 30 секунд.
+            const PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+            let mut last_persist = std::time::Instant::now();
+            let mut dirty = false;
             while let Ok(status) = updates.recv() {
+                // Структурные изменения (размер передачи, очередь) пишутся на
+                // диск сразу: по ним строится resume. Прогресс — по таймеру.
+                let mut force_persist = false;
                 match status {
-                    DownloadStatus::Queued => state_for_updates.note_remote_queued(&id_for_updates),
+                    DownloadStatus::Queued => {
+                        state_for_updates.note_remote_queued(&id_for_updates);
+                        dirty = true;
+                        force_persist = true;
+                    }
                     DownloadStatus::InProgress {
                         bytes_downloaded,
                         total_bytes,
@@ -1861,6 +1938,8 @@ fn start_download_claimed(
                         // поэтому это warn, а не silent.
                         if total_bytes > 0 && total_bytes != admitted_size {
                             admitted_size = total_bytes;
+                            dirty = true;
+                            force_persist = true;
                             if let Err(error) = crate::partial_identity::admit_transfer(
                                 &download_dir,
                                 &user_for_updates,
@@ -1873,7 +1952,16 @@ fn start_download_claimed(
                                 );
                             }
                         }
+                        let had_queue_position = state_for_updates
+                            .download(&id_for_updates)
+                            .is_some_and(|record| record.queue_position.is_some());
                         state_for_updates.note_progress(&id_for_updates, bytes_downloaded);
+                        if had_queue_position {
+                            // Байты пошли — место в очереди обнулилось: это
+                            // структурное изменение, пишем сразу.
+                            dirty = true;
+                            force_persist = true;
+                        }
                     }
                     DownloadStatus::Paused {
                         bytes_downloaded,
@@ -1933,10 +2021,15 @@ fn start_download_claimed(
                         break;
                     }
                 }
-                // История пишется после каждого шага: файл маленький,
-                // а потеря прогресса при падении демона — раздражает.
-                let _ = persist_state(&state_for_updates, &store_for_updates);
+                if dirty && (force_persist || last_persist.elapsed() >= PERSIST_INTERVAL) {
+                    let _ = persist_state(&state_for_updates, &store_for_updates);
+                    state_for_updates.trim_history(200);
+                    dirty = false;
+                    last_persist = std::time::Instant::now();
+                }
             }
+            // Терминальный исход: всегда фиксируем на диск и подрезаем историю.
+            state_for_updates.trim_history(200);
             let _ = persist_state(&state_for_updates, &store_for_updates);
         })
         .map_err(|error| {
@@ -2003,7 +2096,7 @@ fn pick_and_start(
     avoid: &[String],
     operation: &Operation<'_>,
 ) -> Result<String, String> {
-    let hits = search(client, query, config, operation)?;
+    let hits = search(client, query, None, None, config, operation)?;
     let mut usable: Vec<_> = hits
         .into_iter()
         .filter(|h| h.free_slot)
@@ -2397,6 +2490,9 @@ pub const BACKLOG_MAX: usize = 500;
 #[derive(Default)]
 pub struct PeerBacklog {
     pub queue: std::collections::VecDeque<String>,
+    /// Те же имена для проверки за O(1): раньше на каждый поиск строился
+    /// `HashSet` из всей очереди (до 500 имён) — лишняя работа в движке.
+    known: std::collections::HashSet<String>,
     /// Сколько имён выкинули в последнем пополнении (для лога).
     pub dropped: Option<usize>,
 }
@@ -2409,10 +2505,16 @@ pub struct ReconnectBatch {
 
 impl PeerBacklog {
     /// Добавить пира; при переполнении выкидываются самые старые.
+    /// Повторное имя игнорируется (уже в очереди).
     pub fn push(&mut self, user: String) {
+        if !self.known.insert(user.clone()) {
+            return;
+        }
         self.queue.push_back(user);
         while self.queue.len() > BACKLOG_MAX {
-            self.queue.pop_front();
+            if let Some(old) = self.queue.pop_front() {
+                self.known.remove(&old);
+            }
             self.dropped = Some(self.dropped.unwrap_or(0) + 1);
         }
     }
@@ -2426,7 +2528,10 @@ impl PeerBacklog {
         let mut peers = Vec::with_capacity(limit.min(self.queue.len()));
         for _ in 0..limit {
             match self.queue.pop_front() {
-                Some(user) => peers.push(user),
+                Some(user) => {
+                    self.known.remove(&user);
+                    peers.push(user);
+                }
                 None => break,
             }
         }
@@ -2690,7 +2795,7 @@ fn retry_download_guarded(
         Err(error) => return Err(error.to_string()),
     }
     let query = retry_query(&record);
-    let hits = search(client, &query, config, operation)?;
+    let hits = search(client, &query, None, None, config, operation)?;
     let tried_peers = state.retry_family_peers(id);
     let mut unique_peers = std::collections::HashSet::new();
     let candidates = retry_candidates(&record, hits)
