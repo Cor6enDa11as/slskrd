@@ -37,7 +37,61 @@ Self-hosted Soulseek clients already exist (`slskd`, `slskr`). Three things drov
 - TOML config; password and API token from the environment
 - small footprint: tens of MB resident, two tokio workers
 
-## Quick start
+## Installation
+
+Several ways to run the daemon; pick one. All of them need a config file and the
+Soulseek password in the environment (or in the config).
+
+### Docker / Compose
+
+```bash
+docker build -t slskrd:local .
+# or use the example compose file (loopback-only API port, config and secrets via .env):
+cd examples
+cp slskrd.env .env                  # set SLSKRD_PASSWORD, SLSKRD_API_TOKEN
+cp slskrd.docker.toml slskrd.toml   # set username, share_dirs, paths
+docker compose up -d --build
+```
+
+The image is multi-arch (builds for amd64 and arm64 via buildx) and runs as an
+unprivileged `slskrd` user; mount `/srv/slskrd/downloads`, `/var/lib/slskrd` and
+your shared music folder. Inside the container the API binds `0.0.0.0:5030` so
+publish the port on host loopback only and keep `SLSKRD_API_TOKEN` set.
+
+### systemd service
+
+```bash
+cargo build --release --locked
+sudo ./deploy/install.sh
+sudoedit /etc/slskrd/slskrd.toml /etc/slskrd/env   # username, paths, password
+sudo systemctl start slskrd
+```
+
+`deploy/install.sh` copies the binary to `/usr/local/bin/slskrd`, installs
+`deploy/slskrd.service` to `/etc/systemd/system/`, creates `/etc/slskrd/slskrd.toml`
+and `/etc/slskrd/env` (0600) from `examples/` if missing, and enables the unit. It
+does not start the service while the config still has placeholder values. To use a
+pre-built binary instead of a local build, pass `--binary /path/to/slskrd`.
+
+The unit sets guard rails (`MemoryMax=256M`, `TasksMax=256`, `LimitNOFILE=8192`)
+and restarts on failure. The password is read from `/etc/slskrd/env`
+(`SLSKRD_PASSWORD`), never from the unit file.
+
+### Pre-built binary
+
+[Releases](https://github.com/Cor6enDa11as/slskrd/releases) publish static
+`musl` binaries for `x86_64` and `aarch64` plus `SHA256SUMS` — one file, no
+toolchain needed:
+
+```bash
+curl -fLO https://github.com/Cor6enDa11as/slskrd/releases/latest/download/slskrd-x86_64-unknown-linux-musl
+curl -fLO https://github.com/Cor6enDa11as/slskrd/releases/latest/download/SHA256SUMS
+sha256sum -c SHA256SUMS --ignore-missing
+sudo install -m 0755 slskrd-x86_64-unknown-linux-musl /usr/local/bin/slskrd
+sudo ./deploy/install.sh --binary /usr/local/bin/slskrd   # unit + config templates
+```
+
+### From source (manual)
 
 ```toml
 # /etc/slskrd/slskrd.toml

@@ -1,0 +1,31 @@
+# Example: slskrd in a container.
+#
+#   cd examples
+#   cp slskrd.env .env          # edit SLSKRD_PASSWORD / SLSKRD_API_TOKEN
+#   cp slskrd.docker.toml slskrd.toml   # edit username / share_dirs
+#   docker compose up -d --build
+#
+# The API is published on host loopback only; put a reverse proxy in front
+# if it must be reachable from other machines.
+services:
+  slskrd:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: slskrd:local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5030:5030"
+    environment:
+      SLSKRD_PASSWORD: ${SLSKRD_PASSWORD:?set SLSKRD_PASSWORD in .env}
+      SLSKRD_API_TOKEN: ${SLSKRD_API_TOKEN:-}
+    volumes:
+      - ./slskrd.toml:/etc/slskrd/slskrd.toml:ro
+      - slskrd-state:/var/lib/slskrd
+      - slskrd-downloads:/srv/slskrd/downloads
+      # Share a host music folder read-only (adjust or drop):
+      - ${SLSKRD_MUSIC_DIR:-./music}:/srv/music:ro
+
+volumes:
+  slskrd-state:
+  slskrd-downloads:

@@ -1,0 +1,22 @@
+# Minimal slskrd configuration for running inside a container.
+#
+# The API listens on all interfaces *inside the container*, because the
+# container has its own network namespace. Publish the port on the host
+# loopback only (see examples/compose.yaml) and keep api_token set: slskrd
+# refuses to bind a non-loopback address without a token.
+#
+# Paths below are inside the container — mount them as volumes.
+
+http_bind = "0.0.0.0:5030"
+server_address = "server.slsknet.org:2416"
+listen_port = 2234
+
+username = "your-soulseek-login"
+# Password comes from SLSKRD_PASSWORD in the environment (see examples/slskrd.env).
+# API token: SLSKRD_API_TOKEN in the environment, or api_token below.
+# api_token = "long-random-string"
+
+download_dir = "/srv/slskrd/downloads"
+state_dir = "/var/lib/slskrd"
+share_dirs = ["/srv/music"]
+max_active_downloads = 3
