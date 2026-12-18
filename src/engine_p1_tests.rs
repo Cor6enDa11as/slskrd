@@ -452,6 +452,41 @@ async fn auto_pick_persists_audio_attribs_in_record() {
 }
 
 #[tokio::test]
+async fn auto_pick_skips_banned_and_failing_peers_for_reliable_history() {
+    let f = Fixture::new();
+    f.occupy();
+    f.state.set_peer_ban("banned", true, Some("test"));
+    f.state.record_peer_failure("failing", true, Some("битый"));
+    f.state.record_peer_success("reliable", 2_000_000.0, 8);
+    f.state.record_peer_success("reliable", 2_000_000.0, 8);
+    let (engine, urgent, normal, client) = f.engine(1);
+    let mut banned = hit();
+    banned.user = "banned".into();
+    banned.speed = Some(9_000_000);
+    let mut failing = hit();
+    failing.user = "failing".into();
+    failing.speed = Some(8_000_000);
+    let mut reliable = hit();
+    reliable.user = "reliable".into();
+    reliable.speed = Some(1_000_000);
+    f.spawn(
+        &engine,
+        urgent,
+        normal,
+        client,
+        Some(Box::new(move || {
+            Ok(vec![banned.clone(), failing.clone(), reliable.clone()])
+        })),
+        None,
+    );
+    let id = engine.download_best("song".into(), true).unwrap();
+    let record = f.state.download(&id).unwrap();
+    assert_eq!(record.user, "reliable");
+    assert_eq!(record.status, "queued");
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn async_caller_acceptance_waits_for_actual_result_after_deadline() {
     let deadline = Instant::now() + Duration::from_millis(20);
     let caller = Caller(Request::new(deadline));

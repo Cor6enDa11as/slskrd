@@ -4,8 +4,8 @@
 //! которые легко нарушить незаметно (и которые мы уже нарушили однажды).
 
 use slskrd::state::{
-    CancelOutcome, DownloadRecord, PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome,
-    State, DEFAULT_PRIORITY,
+    peer_rank, CancelOutcome, DownloadRecord, PauseOutcome, PeerStats, PriorityOutcome,
+    ReorderError, ResumeOutcome, State, DEFAULT_PRIORITY,
 };
 
 fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
@@ -454,4 +454,92 @@ fn retry_child_inherits_parent_priority() {
         Ok(slskrd::state::BeginOutcome::Created("child".into()))
     );
     assert_eq!(state.download("child").unwrap().priority, 8);
+}
+
+#[test]
+fn peer_reputation_records_outcomes_and_ranks_history() {
+    let state = State::default();
+    state.record_peer_success("good", 2_000_000.0, 1000);
+    state.record_peer_success("good", 1_000_000.0, 2000);
+    let good = state.peer_stats("good").unwrap();
+    assert_eq!(good.attempts, 2);
+    assert_eq!(good.succeeded, 2);
+    assert_eq!(good.failed, 0);
+    assert_eq!(good.bytes_ok, 3000);
+    assert!((good.avg_speed_bps - 1_700_000.0).abs() < 1.0);
+
+    state.record_peer_failure("bad", true, Some("повреждённый файл: обрезан"));
+    let bad = state.peer_stats("bad").unwrap();
+    assert_eq!(bad.attempts, 1);
+    assert_eq!(bad.failed, 1);
+    assert_eq!(bad.corrupt, 1);
+    assert_eq!(
+        bad.last_error.as_deref(),
+        Some("повреждённый файл: обрезан")
+    );
+
+    let snapshot = state.peer_snapshot();
+    assert!(
+        peer_rank(snapshot.get("good"), 500_000) > peer_rank(snapshot.get("bad"), 5_000_000),
+        "надёжный пир должен быть выше быстрого, но битого"
+    );
+    assert_eq!(
+        peer_rank(None, 1234),
+        1234.0,
+        "новый пир — по заявленной скорости"
+    );
+    assert!(peer_rank(snapshot.get("good"), 0) > 0.0);
+}
+
+#[test]
+fn peer_ban_keeps_stats_and_unban_restores_selection() {
+    let state = State::default();
+    state.record_peer_success("peer", 1_000_000.0, 500);
+    let banned = state.set_peer_ban("peer", true, Some("  битые файлы  "));
+    assert!(banned.banned);
+    assert_eq!(banned.ban_reason.as_deref(), Some("битые файлы"));
+    assert_eq!(banned.succeeded, 1, "бан не стирает статистику");
+    let snapshot = state.peer_snapshot();
+    assert_eq!(
+        peer_rank(snapshot.get("peer"), 9_000_000),
+        f64::NEG_INFINITY
+    );
+
+    let unbanned = state.set_peer_ban("peer", false, None);
+    assert!(!unbanned.banned);
+    assert!(unbanned.ban_reason.is_none());
+    assert_eq!(unbanned.succeeded, 1);
+    assert!(peer_rank(state.peer_snapshot().get("peer"), 1_000_000) > 0.0);
+}
+
+#[test]
+fn peer_stats_restore_from_snapshot() {
+    let state = State::default();
+    state.record_peer_failure("peer", true, Some("битый"));
+    state.set_peer_ban("peer", true, Some("причина"));
+    let saved = state.peer_snapshot();
+    let restored = State::default();
+    restored.restore_peers(saved);
+    let stats = restored.peer_stats("peer").unwrap();
+    assert_eq!(stats.corrupt, 1);
+    assert!(stats.banned);
+    assert_eq!(stats.ban_reason.as_deref(), Some("причина"));
+    assert_eq!(restored.peer_stats("missing"), None);
+}
+
+#[test]
+fn peer_stats_trim_keeps_banned_and_bounds_map() {
+    let state = State::default();
+    state.set_peer_ban("banned", true, Some("keep"));
+    for n in 0..2100 {
+        state.record_peer_failure(&format!("peer-{n}"), false, None);
+    }
+    let snapshot = state.peer_snapshot();
+    assert!(snapshot.len() <= slskrd::state::MAX_TRACKED_PEERS);
+    assert!(snapshot.contains_key("banned"));
+    assert!(snapshot.len() >= 1900);
+    // Проверка структуры на всякий случай: stats сериализуется без Option-мусора.
+    let json = serde_json::to_value(PeerStats::default()).unwrap();
+    assert_eq!(json["attempts"], 0);
+    assert!(json.get("ban_reason").is_none());
 }

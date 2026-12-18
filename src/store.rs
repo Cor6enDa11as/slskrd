@@ -1,16 +1,20 @@
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::state::DownloadRecord;
+use crate::state::{DownloadRecord, PeerStats};
 
 type Pending = (String, String, String, u64);
 
-/// One coherent generation of history and queue. Use this API when both are needed.
+/// One coherent generation of history, queue and peer reputation. Use this API
+/// when both are needed.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub downloads: Vec<DownloadRecord>,
     pub pending: Vec<Pending>,
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerStats>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -139,7 +143,11 @@ impl Store {
             }
             None => Vec::new(),
         };
-        Ok(Snapshot { downloads, pending })
+        Ok(Snapshot {
+            downloads,
+            pending,
+            peers: BTreeMap::new(),
+        })
     }
 
     pub fn load(&self) -> io::Result<Vec<DownloadRecord>> {
@@ -173,18 +181,24 @@ impl Store {
         // Capture only AFTER acquiring the writer lock to prevent stale queued saves.
         let _guard = self.save_mutex.lock().unwrap_or_else(|p| p.into_inner());
         let (mut downloads, pending) = state.persistence_snapshot();
+        let peers = state.peer_snapshot();
         downloads.sort_by(|a, b| a.id.cmp(&b.id));
-        self.report_save(self.write_snapshot(Snapshot { downloads, pending }))
+        self.report_save(self.write_snapshot(Snapshot {
+            downloads,
+            pending,
+            peers,
+        }))
     }
 
     /// Replace history without silently dropping an existing queue. Refuse corrupt input.
     pub fn save(&self, records: &[DownloadRecord]) -> io::Result<()> {
         let _guard = self.save_mutex.lock().unwrap_or_else(|p| p.into_inner());
         self.report_save((|| {
-            let pending = self.load_snapshot()?.pending;
+            let snapshot = self.load_snapshot()?;
             self.write_snapshot(Snapshot {
                 downloads: records.to_vec(),
-                pending,
+                pending: snapshot.pending,
+                peers: snapshot.peers,
             })
         })())
     }

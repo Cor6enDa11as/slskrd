@@ -61,9 +61,12 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    /api/downloads/{id}/pause|resume|priority`, `GET /api/queue`, `POST
    /api/queue/reorder`; MCP-инструменты `slskrd_pause|resume|set_priority|queue|queue_reorder`;
    кнопки приоритета/паузы/возобновления/перестановки в веб-морде.
-5. ☐ **Репутация и баны пиров.** Персистентная статистика (успех/провал/скорость/
-   битые файлы) + ban-list; автоподбор обходит забаненных и ранжирует по истории,
-   а не только по «свободный слот + скорость из ответа».
+5. ✅ **Репутация и баны пиров.** Персистентная книга `PeerStats` в `state.json`:
+   попытки/успехи/провалы/битые файлы, EMA скорости, время и последняя ошибка.
+   Пир ранжируется для автоподбора/retry по надёжности, штрафу за битые файлы
+   и истории скорости; забаненные исключаются из автоподбора, retry и поиска,
+   но остаются доступны явному `POST /api/downloads`. API:
+   `GET /api/peers`, `GET /api/peers/{user}`, `POST/DELETE /api/peers/{user}/ban`.
 6. ✅ **Метаданные файлов в записях загрузок.** `AudioAttribs`
    (bitrate/duration/vbr/sample_rate/bit_depth) сохраняются в `DownloadRecord`
    из поиска, каталога пира и повтора, переживают рестарт, видны в

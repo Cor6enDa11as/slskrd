@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 /// Приоритет новой загрузки по умолчанию (середина шкалы 0–9).
@@ -83,6 +83,80 @@ pub struct DownloadRecord {
 
 /// Hard bound, including the original peer. Never evict a peer to allow retry.
 pub const MAX_RETRY_FAMILY_PEERS: usize = 64;
+
+/// Максимум записей в книге репутации: старые неактивные вытесняются,
+/// забаненные не вытесняются никогда.
+pub const MAX_TRACKED_PEERS: usize = 2000;
+
+/// Скользящая статистика пира по завершённым передачам.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerStats {
+    /// Завершённые исходы (succeded + failed); отмены пользователем сюда не входят.
+    #[serde(default)]
+    pub attempts: u64,
+    #[serde(default)]
+    pub succeeded: u64,
+    #[serde(default)]
+    pub failed: u64,
+    #[serde(default)]
+    pub cancelled: u64,
+    /// Провалы валидации файла (размер/сигнатура/недокачка).
+    #[serde(default)]
+    pub corrupt: u64,
+    /// Экспоненциальное среднее скорости успешных передач, байт/с.
+    #[serde(default)]
+    pub avg_speed_bps: f64,
+    #[serde(default)]
+    pub bytes_ok: u64,
+    #[serde(default)]
+    pub last_success_at: u64,
+    #[serde(default)]
+    pub last_failure_at: u64,
+    #[serde(default)]
+    pub banned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ban_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Оценка пира для автоподбора/повтора: выше — лучше.
+///
+/// Новый пир без истории оценивается по заявленной скорости (прежнее
+/// поведение). История умножает скорость на надёжность и штраф за битые
+/// файлы; вес истории растёт с числом исходов. Забаненные — `-inf`.
+pub fn peer_rank(stats: Option<&PeerStats>, advertised_speed_bps: u64) -> f64 {
+    let advertised = advertised_speed_bps as f64;
+    let Some(stats) = stats else {
+        return advertised;
+    };
+    if stats.banned {
+        return f64::NEG_INFINITY;
+    }
+    let attempts = stats.succeeded.saturating_add(stats.failed);
+    let corrupt_penalty = (stats.corrupt as f64 * 0.25).min(0.75);
+    if attempts == 0 {
+        return advertised * (1.0 - corrupt_penalty).max(0.05);
+    }
+    let success_rate = (stats.succeeded as f64 + 1.0) / (attempts as f64 + 2.0);
+    let quality = (success_rate - corrupt_penalty).max(0.0);
+    let history_speed = if stats.avg_speed_bps.is_finite() && stats.avg_speed_bps > 0.0 {
+        stats.avg_speed_bps
+    } else {
+        0.0
+    };
+    let speed = if history_speed > 0.0 {
+        let weight = (attempts as f64 / (attempts as f64 + 2.0)).clamp(0.0, 0.8);
+        weight * history_speed + (1.0 - weight) * advertised
+    } else {
+        advertised
+    };
+    if speed > 0.0 {
+        speed * quality
+    } else {
+        quality
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetryFamily {
@@ -306,6 +380,8 @@ pub struct Inner {
     /// незачем — их никто не читает, а поиск отдаёт тысячи записей (утечка до 400 МБ).
     pub last_search_count: usize,
     pub last_error: Option<String>,
+    /// Репутация и баны пиров; сериализуется в state.json вместе с историей.
+    pub peers: BTreeMap<String, PeerStats>,
 }
 
 /// Общее состояние демона. Один мьютекс на всё — состояние маленькое,
@@ -1739,6 +1815,115 @@ impl State {
         record.error = Some(error);
         inner.pending.retain(|entry| entry.0 != id);
         (CancelOutcome::Cancelled, was_queued)
+    }
+}
+
+impl State {
+    /// Снимок книги репутации для персистенции/ранжирования.
+    pub fn peer_snapshot(&self) -> BTreeMap<String, PeerStats> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.peers.clone()
+    }
+
+    /// Загрузить книгу репутации после рестарта (до публикации `State`).
+    pub fn restore_peers(&self, peers: BTreeMap<String, PeerStats>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.peers = peers;
+    }
+
+    pub fn peer_stats(&self, user: &str) -> Option<PeerStats> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.peers.get(user).cloned()
+    }
+
+    /// Успешная проверенная передача: обновляет надёжность и EMA скорости.
+    pub fn record_peer_success(&self, user: &str, speed_bps: f64, bytes: u64) {
+        if user.is_empty() {
+            return;
+        }
+        let now = unix_now();
+        let speed = if speed_bps.is_finite() && speed_bps > 0.0 {
+            speed_bps
+        } else {
+            0.0
+        };
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let stats = inner.peers.entry(user.to_owned()).or_default();
+        if stats.succeeded == 0 || stats.avg_speed_bps <= 0.0 {
+            stats.avg_speed_bps = speed;
+        } else if speed > 0.0 {
+            stats.avg_speed_bps = stats.avg_speed_bps * 0.7 + speed * 0.3;
+        }
+        stats.attempts = stats.attempts.saturating_add(1);
+        stats.succeeded = stats.succeeded.saturating_add(1);
+        stats.bytes_ok = stats.bytes_ok.saturating_add(bytes);
+        stats.last_success_at = now;
+        trim_peers(&mut inner);
+    }
+
+    /// Провал передачи пира. `corrupt` — файл не прошёл проверку размера/сигнатуры.
+    pub fn record_peer_failure(&self, user: &str, corrupt: bool, error: Option<&str>) {
+        if user.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let stats = inner.peers.entry(user.to_owned()).or_default();
+        stats.attempts = stats.attempts.saturating_add(1);
+        stats.failed = stats.failed.saturating_add(1);
+        if corrupt {
+            stats.corrupt = stats.corrupt.saturating_add(1);
+        }
+        stats.last_failure_at = unix_now();
+        stats.last_error = error.map(|text| text.chars().take(300).collect());
+        trim_peers(&mut inner);
+    }
+
+    /// Забанить/разбанить пира. Бан сохраняет статистику и причину.
+    pub fn set_peer_ban(&self, user: &str, banned: bool, reason: Option<&str>) -> PeerStats {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let stats = inner.peers.entry(user.to_owned()).or_default();
+        stats.banned = banned;
+        stats.ban_reason = if banned {
+            Some(
+                reason
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("manual ban")
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let snapshot = stats.clone();
+        trim_peers(&mut inner);
+        snapshot
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn trim_peers(inner: &mut Inner) {
+    while inner.peers.len() > MAX_TRACKED_PEERS {
+        let Some(oldest) = inner
+            .peers
+            .iter()
+            .filter(|(_, stats)| !stats.banned)
+            .min_by_key(|(user, stats)| {
+                (
+                    stats.last_success_at.max(stats.last_failure_at),
+                    (*user).clone(),
+                )
+            })
+            .map(|(user, _)| user.clone())
+        else {
+            break;
+        };
+        inner.peers.remove(&oldest);
     }
 }
 

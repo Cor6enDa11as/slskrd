@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::state::{
-    AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile,
+    peer_rank, AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile,
     FolderOrder, PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit, State,
 };
 use crate::store::Store;
@@ -637,6 +637,7 @@ impl Engine {
         // Read the history/queue pair once. Any unreadable/corrupt snapshot
         // aborts startup BEFORE migration or saving can overwrite evidence.
         let snapshot = store.load_snapshot().map_err(|error| error.to_string())?;
+        state.restore_peers(snapshot.peers);
         for record in snapshot.downloads {
             state.put_download(record);
         }
@@ -914,6 +915,17 @@ impl Engine {
             }
             Err(error) => Ok(Err(error)),
         }
+    }
+
+    /// Забанить/разбанить пира и сохранить книгу репутации на диск.
+    pub async fn set_peer_ban(
+        &self,
+        user: &str,
+        banned: bool,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        self.state.set_peer_ban(user, banned, reason);
+        persist_state(&self.state, &self.store)
     }
 
     /// Close admission immediately, including while HTTP requests are draining.
@@ -2249,6 +2261,8 @@ fn start_download_claimed(
                 record.status = "running".to_owned();
             });
             let _ = persist_state(&state_for_updates, &store_for_updates);
+            let started_at = std::time::Instant::now();
+            let mut top_speed = 0.0f64;
             let mut admitted_size = vendor_size;
             // ⛔ Прогресс приходит каждые 128 КБ (`PROGRESS_INTERVAL_BYTES`
             // библиотеки). Переписывать с fsync снимок состояния на каждое
@@ -2274,8 +2288,11 @@ fn start_download_claimed(
                     DownloadStatus::InProgress {
                         bytes_downloaded,
                         total_bytes,
-                        ..
+                        speed_bytes_per_sec,
                     } => {
+                        if speed_bytes_per_sec.is_finite() && speed_bytes_per_sec > top_speed {
+                            top_speed = speed_bytes_per_sec;
+                        }
                         // ⛔ Терминальную запись не трогаем ВООБЩЕ: отмена в
                         // библиотеке асинхронна, и до события Cancelled приходят
                         // ещё InProgress. Они дописывали байты, и API показывал
@@ -2367,6 +2384,34 @@ fn start_download_claimed(
                             std::time::Duration::from_secs(15),
                             &v0_root,
                         );
+                        if let Some(record) = state_for_updates.download(&id_for_updates) {
+                            match record.status.as_str() {
+                                "succeeded" => {
+                                    let elapsed =
+                                        started_at.elapsed().as_secs_f64().max(0.001);
+                                    let fallback = record.size as f64 / elapsed;
+                                    let speed = if top_speed > 0.0 {
+                                        top_speed.max(fallback)
+                                    } else {
+                                        fallback
+                                    };
+                                    state_for_updates.record_peer_success(
+                                        &record.user,
+                                        speed,
+                                        record.size,
+                                    );
+                                }
+                                "failed" => {
+                                    let error = record.error.as_deref();
+                                    let corrupt = error
+                                        .is_some_and(|text| text.contains("повреждённый файл"));
+                                    state_for_updates.record_peer_failure(
+                                        &record.user, corrupt, error,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                         break;
                     }
                     DownloadStatus::Cancelled => {
@@ -2382,17 +2427,31 @@ fn start_download_claimed(
                     }
                     DownloadStatus::Failed(reason) => {
                         warn!("загрузка {id_for_updates} провалена: {reason:?}");
-                        state_for_updates.update_active(&id_for_updates, |record| {
+                        let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
-                            record.error = reason;
+                            record.error = reason.clone();
                         });
+                        if changed {
+                            state_for_updates.record_peer_failure(
+                                &user_for_updates,
+                                false,
+                                reason.as_deref(),
+                            );
+                        }
                         break;
                     }
                     DownloadStatus::TimedOut => {
-                        state_for_updates.update_active(&id_for_updates, |record| {
+                        let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
                             record.error = Some("таймаут".to_owned());
                         });
+                        if changed {
+                            state_for_updates.record_peer_failure(
+                                &user_for_updates,
+                                false,
+                                Some("таймаут"),
+                            );
+                        }
                         break;
                     }
                 }
@@ -2477,6 +2536,7 @@ fn pick_and_start(
     operation: &Operation<'_>,
 ) -> Result<String, String> {
     let hits = search(client, query, None, None, config, operation)?;
+    let peers = state.peer_snapshot();
     let mut usable: Vec<_> = hits
         .into_iter()
         .filter(|h| h.free_slot)
@@ -2487,6 +2547,8 @@ fn pick_and_start(
         // ТУ ЖЕ загрузку. Найдено ревью Claude («может ли новый fetch взять
         // того же пира») — да, мог.
         .filter(|h| !avoid.iter().any(|name| name == &h.user))
+        // Забаненные пиры в автоподбор не попадают вовсе.
+        .filter(|h| !peers.get(&h.user).is_some_and(|stats| stats.banned))
         .collect();
     // ⛔ Порядок ответов сетевого поиска — это порядок прихода пакетов, а не
     // качество пира: `search()` сортирует, но фильтр `free_slot` и потери при
@@ -2495,7 +2557,10 @@ fn pick_and_start(
     usable.sort_by(|a, b| {
         b.free_slot
             .cmp(&a.free_slot)
-            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            .then(
+                peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
+                    .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
+            )
             // 16/44.1 как норма: при равных слоте и скорости обычный CD-релиз
             // идёт раньше hi-res (24/96+), если пир не сообщил иного.
             .then(b.attribs.is_cd_quality().cmp(&a.attribs.is_cd_quality()))
@@ -3271,7 +3336,8 @@ fn retry_download_guarded(
     let hits = search(client, &query, None, None, config, operation)?;
     let tried_peers = state.retry_family_peers(id);
     let mut unique_peers = std::collections::HashSet::new();
-    let candidates = retry_candidates(&record, hits)
+    let peers = state.peer_snapshot();
+    let candidates = retry_candidates(&record, hits, &peers)
         .into_iter()
         .filter(|hit| !tried_peers.contains(&hit.user))
         .filter(|hit| unique_peers.insert(hit.user.clone()))
@@ -3415,6 +3481,11 @@ fn cancel_stuck(
         // Запись уже терминальная: трогать библиотеку нельзя, это не наша передача.
         return Ok(());
     }
+    state.record_peer_failure(
+        &ask.user,
+        false,
+        Some("остановлено: истёк бюджет прогресса или удалённой очереди"),
+    );
     let library_had_it = client.cancel_download(&ask.user, &ask.path);
     if !library_had_it {
         state.update_download(&ask.id, |record| {

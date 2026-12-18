@@ -718,6 +718,98 @@ server.registerTool(
   },
 );
 
+// ── peers: reputation and ban-list ─────────────────────────────────────────
+
+server.registerTool(
+  "slskrd_peers",
+  {
+    title: "Peer reputation",
+    description:
+      "Persistent peer statistics: attempts, succeeded/failed/corrupt, success_rate, average speed, " +
+      "ban state and reason. Banned peers are skipped by autopick and retry and hidden from search results. " +
+      "Sorted with banned peers first, then most active.",
+    inputSchema: {
+      limit: z.number().int().min(1).max(5000).optional().describe("Default 200"),
+      banned_only: z.boolean().optional().describe("Only banned peers"),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ limit, banned_only }) => {
+    try {
+      const params = new URLSearchParams();
+      if (limit) params.set("limit", String(limit));
+      if (banned_only) params.set("banned_only", "true");
+      const query = params.toString();
+      const body = await api(`/api/peers${query ? `?${query}` : ""}`);
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_peer_stats",
+  {
+    title: "One peer's reputation",
+    description: "Statistics and ban status of one peer by username.",
+    inputSchema: { user: z.string().describe("Peer username") },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ user }) => {
+    try {
+      const body = await api(`/api/peers/${encodeURIComponent(user)}`);
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_ban_peer",
+  {
+    title: "Ban a peer",
+    description:
+      "Ban a peer: autopick and retry will never choose them again and slskrd_search hides their files " +
+      "(an explicit slskrd_download with their username is still possible). Existing statistics are kept.",
+    inputSchema: {
+      user: z.string().describe("Peer username"),
+      reason: z.string().optional().describe("Why the peer is banned"),
+    },
+  },
+  async ({ user, reason }) => {
+    try {
+      const body = await api(`/api/peers/${encodeURIComponent(user)}/ban`, {
+        method: "POST",
+        body: JSON.stringify({ reason }),
+      });
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_unban_peer",
+  {
+    title: "Unban a peer",
+    description: "Remove a peer from the ban-list; their history stays in the reputation book.",
+    inputSchema: { user: z.string().describe("Banned peer username") },
+  },
+  async ({ user }) => {
+    try {
+      const body = await api(`/api/peers/${encodeURIComponent(user)}/ban`, {
+        method: "DELETE",
+      });
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
 // ── delete records ─────────────────────────────────────────────────────────
 
 server.registerTool(
