@@ -2,6 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// Приоритет новой загрузки по умолчанию (середина шкалы 0–9).
+pub const DEFAULT_PRIORITY: u8 = 5;
+/// Верхняя граница приоритета очереди.
+pub const MAX_PRIORITY: u8 = 9;
+
+fn default_priority() -> u8 {
+    DEFAULT_PRIORITY
+}
+
 /// Один запрос на скачивание.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadRecord {
@@ -25,8 +34,11 @@ pub struct DownloadRecord {
     /// неизвестен, `None` — старая запись без сохранённой идентичности.
     #[serde(default)]
     pub transfer_size: Option<u64>,
-    /// queued | running | succeeded | failed | cancelled
+    /// queued | running | paused | succeeded | failed | cancelled
     pub status: String,
+    /// Приоритет очереди: 0..=9, больше — раньше; равные — в порядке FIFO.
+    #[serde(default = "default_priority")]
+    pub priority: u8,
     pub bytes_downloaded: u64,
     pub local_path: Option<String>,
     pub error: Option<String>,
@@ -125,6 +137,7 @@ impl DownloadRecord {
             "queued" => "queued_local",
             "running" if self.started() => "transferring",
             "running" => "reserved",
+            "paused" => "paused",
             "succeeded" => "succeeded",
             "failed" => "failed",
             "cancelled" => "cancelled",
@@ -762,6 +775,7 @@ pub fn slskd_state_name(status: &str) -> &'static str {
     match status {
         "queued" => "Queued, Remotely",
         "running" => "InProgress",
+        "paused" => "Paused",
         "succeeded" => "Completed, Succeeded",
         "failed" => "Completed, Errored",
         // ⛔ `cancelled` не был замаплен: slskd-клиенты получали сырое
@@ -995,6 +1009,7 @@ impl State {
         }
         let query = query.map(str::to_owned).or_else(|| parent.query.clone());
         let parent_attribs = parent.attribs;
+        let parent_priority = parent.priority;
         let (mut family, members) = normalize_retry_family(&mut inner, parent_id).unwrap();
         if let Some(existing) = existing_retry_member(&inner, &family, &members)? {
             return Ok(BeginOutcome::Existing(existing));
@@ -1034,6 +1049,7 @@ impl State {
                 expected_size: size,
                 transfer_size: Some(size),
                 status: "queued".to_owned(),
+                priority: parent_priority,
                 bytes_downloaded: 0,
                 local_path: None,
                 error: None,
@@ -1082,28 +1098,47 @@ impl State {
         // истории, а терминальная запись оживёт. Пропускаем мусор в той же
         // блокировке. Найдено ревью Claude.
         loop {
-            if inner.pending.is_empty() {
-                return None;
-            }
-            let entry = inner.pending.remove(0);
-            let alive = inner
+            let stale = inner.pending.iter().position(|entry| {
+                !inner
+                    .downloads
+                    .get(&entry.0)
+                    .is_some_and(|record| record.status == "queued")
+            });
+            let Some(index) = stale else {
+                break;
+            };
+            let entry = inner.pending.remove(index);
+            // Без tracing-макроса: модуль состояния от него не зависит.
+            eprintln!(
+                "[slskrd] очередь: пропускаю запись {} — её нет или она уже не ждёт",
+                entry.0
+            );
+        }
+        if inner.pending.is_empty() {
+            return None;
+        }
+        // Выбираем наивысший приоритет; при равенстве — первый в очереди (FIFO).
+        let mut best_index = 0usize;
+        let mut best_priority = inner
+            .downloads
+            .get(&inner.pending[0].0)
+            .map_or(0, |record| record.priority);
+        for (index, entry) in inner.pending.iter().enumerate().skip(1) {
+            let priority = inner
                 .downloads
                 .get(&entry.0)
-                .is_some_and(|record| record.status == "queued");
-            if !alive {
-                // Без tracing-макроса: модуль состояния от него не зависит.
-                eprintln!(
-                    "[slskrd] очередь: пропускаю запись {} — её нет или она уже не ждёт",
-                    entry.0
-                );
-                continue;
+                .map_or(0, |record| record.priority);
+            if priority > best_priority {
+                best_index = index;
+                best_priority = priority;
             }
-            if let Some(record) = inner.downloads.get_mut(&entry.0) {
-                // Слот занят с этой секунды, даже если передача стартует позже.
-                record.status = "running".to_owned();
-            }
-            return Some(entry);
         }
+        let entry = inner.pending.remove(best_index);
+        if let Some(record) = inner.downloads.get_mut(&entry.0) {
+            // Слот занят с этой секунды, даже если передача стартует позже.
+            record.status = "running".to_owned();
+        }
+        Some(entry)
     }
 
     /// Return a popped reservation only when no transfer was started. Preserve
@@ -1625,6 +1660,7 @@ impl State {
                 expected_size: size,
                 transfer_size: Some(size),
                 status: "queued".to_owned(),
+                priority: DEFAULT_PRIORITY,
                 bytes_downloaded: 0,
                 local_path: None,
                 error: None,
@@ -1695,13 +1731,150 @@ impl State {
         let Some(record) = inner.downloads.get_mut(id) else {
             return (CancelOutcome::NotFound, false);
         };
-        if !matches!(record.status.as_str(), "running" | "queued") {
+        if !matches!(record.status.as_str(), "running" | "queued" | "paused") {
             return (CancelOutcome::AlreadyFinished, false);
         }
+        let was_paused = record.status == "paused";
         record.status = "cancelled".to_owned();
         record.error = Some(error);
-        let was_queued = inner.pending.iter().any(|entry| entry.0 == id);
+        let was_queued = inner.pending.iter().any(|entry| entry.0 == id) || was_paused;
         inner.pending.retain(|entry| entry.0 != id);
         (CancelOutcome::Cancelled, was_queued)
+    }
+}
+
+/// Исход запроса на паузу загрузки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseOutcome {
+    /// `was_running` = передачу нужно снять у пира; `false` — она ждала в очереди.
+    Paused {
+        was_running: bool,
+    },
+    AlreadyPaused,
+    AlreadyFinished,
+    NotFound,
+}
+
+/// Исход запроса на возобновление загрузки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    Resumed,
+    NotPaused,
+    NotFound,
+}
+
+/// Исход изменения приоритета.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriorityOutcome {
+    Updated(u8),
+    NotFound,
+    OutOfRange,
+}
+
+/// Почему не удалось переставить очередь.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReorderError {
+    Length { expected: usize, got: usize },
+    Duplicate(String),
+    Unknown(String),
+}
+
+impl State {
+    /// Поставить `queued`/`running` загрузку на паузу, сохранив `.part`.
+    ///
+    /// Активная передача при этом ещё не снята в библиотеке — это делает
+    /// движок по `Paused { was_running: true }`.
+    pub fn pause_download(&self, id: &str) -> PauseOutcome {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) {
+            return PauseOutcome::AlreadyFinished;
+        }
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return PauseOutcome::NotFound;
+        };
+        let outcome = match record.status.as_str() {
+            "paused" => return PauseOutcome::AlreadyPaused,
+            "queued" | "running" => {
+                let was_running = record.status == "running";
+                record.status = "paused".to_owned();
+                record.error = None;
+                PauseOutcome::Paused { was_running }
+            }
+            _ => return PauseOutcome::AlreadyFinished,
+        };
+        inner.pending.retain(|entry| entry.0 != id);
+        outcome
+    }
+
+    /// Вернуть `paused` загрузку в очередь. Докачка пойдёт тем же путём,
+    /// что и восстановление после рестарта: существующий id, тот же каталог,
+    /// тот же `transfer_size`, значит vendor подхватит `.part`.
+    pub fn resume_download(&self, id: &str) -> ResumeOutcome {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.finalizing.contains(id) {
+            return ResumeOutcome::NotPaused;
+        }
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return ResumeOutcome::NotFound;
+        };
+        if record.status != "paused" {
+            return ResumeOutcome::NotPaused;
+        }
+        record.status = "queued".to_owned();
+        record.error = None;
+        let entry = (
+            record.id.clone(),
+            record.user.clone(),
+            record.remote_path.clone(),
+            record.size,
+        );
+        if !inner.pending.iter().any(|pending| pending.0 == id) {
+            inner.pending.push(entry);
+        }
+        ResumeOutcome::Resumed
+    }
+
+    /// Задать приоритет записи (0..=9, больше — раньше).
+    pub fn set_priority(&self, id: &str, priority: u8) -> PriorityOutcome {
+        if priority > MAX_PRIORITY {
+            return PriorityOutcome::OutOfRange;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = inner.downloads.get_mut(id) else {
+            return PriorityOutcome::NotFound;
+        };
+        record.priority = priority;
+        PriorityOutcome::Updated(priority)
+    }
+
+    /// Переставить элементы очереди в заданном порядке.
+    ///
+    /// Принимаем только ПОЛНЫЙ набор текущих id (без дублей и чужих id):
+    /// частичная перестановка молча теряла бы ожидающих, а агент не заметил бы.
+    pub fn reorder_pending(&self, ids: &[String]) -> Result<Vec<String>, ReorderError> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if ids.len() != inner.pending.len() {
+            return Err(ReorderError::Length {
+                expected: inner.pending.len(),
+                got: ids.len(),
+            });
+        }
+        let mut seen = std::collections::HashSet::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                return Err(ReorderError::Duplicate(id.clone()));
+            }
+            if !inner.pending.iter().any(|entry| entry.0 == *id) {
+                return Err(ReorderError::Unknown(id.clone()));
+            }
+        }
+        let mut by_id: HashMap<String, (String, String, String, u64)> = inner
+            .pending
+            .drain(..)
+            .map(|entry| (entry.0.clone(), entry))
+            .collect();
+        let reordered: Vec<_> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+        inner.pending = reordered;
+        Ok(ids.to_vec())
     }
 }

@@ -121,6 +121,7 @@
   .pill.succeeded { color: var(--ok); background: color-mix(in srgb, var(--ok) 13%, transparent); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
   .pill.failed { color: var(--bad); background: color-mix(in srgb, var(--bad) 13%, transparent); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
   .pill.cancelled { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); border-color: color-mix(in srgb, var(--warn) 32%, transparent); }
+  .pill.paused { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
 
   .bar { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; min-width: 110px; }
   .bar > i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), #7fb6ff);
@@ -173,6 +174,7 @@
         <option value="all">all statuses</option>
         <option value="running">active</option>
         <option value="queued">queued</option>
+        <option value="paused">paused</option>
         <option value="succeeded">succeeded</option>
         <option value="failed">failed</option>
         <option value="cancelled">cancelled</option>
@@ -183,7 +185,7 @@
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
-        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" title="select all finished"></th><th>peer</th><th>file</th><th>status</th><th>progress</th><th></th></tr></thead>
+        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" title="select all finished"></th><th>peer</th><th>file</th><th>status</th><th class="num">prio</th><th>progress</th><th></th></tr></thead>
         <tbody id="dl-rows"></tbody>
       </table>
       <div class="empty" id="dl-empty" hidden>no downloads yet</div>
@@ -227,7 +229,7 @@ const fmtUptime = (s) => {
 };
 const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " ago";
 const basename = (p) => String(p || "").split(/[\\/]/).pop() || p || "—";
-const STATUS_LABEL = { running: "running", queued: "queued", succeeded: "succeeded", failed: "failed", cancelled: "cancelled" };
+const STATUS_LABEL = { running: "running", queued: "queued", paused: "paused", succeeded: "succeeded", failed: "failed", cancelled: "cancelled" };
 
 // Единая точка запроса: токен из localStorage, проверка HTTP-статуса,
 // человекочитаемая ошибка из JSON-тела, отдельное сообщение для 401.
@@ -332,7 +334,7 @@ function newestFirst(a, b) {
 // Ранг «активные сверху»; Array#sort стабилен (ES2019+) — внутри ранга
 // сохраняется «свежие сверху» от newestFirst.
 function rankActiveFirst(d) {
-  return d.status === "running" ? 0 : d.status === "queued" ? 1 : 3;
+  return d.status === "running" ? 0 : d.status === "queued" ? 1 : d.status === "paused" ? 2 : 3;
 }
 /* SORT-CORE-END */
 
@@ -370,7 +372,7 @@ function renderDownloads(items) {
   let placedAny = false;
   for (const d of rows) {
     const id = String(d.id);
-    const contentSig = [d.status, d.error || "", d.user || "", d.remote_path || "", d.created_at || 0].join("\u0001");
+    const contentSig = [d.status, d.error || "", d.user || "", d.remote_path || "", d.created_at || 0, d.priority ?? 5].join("\u0001");
     const progSig = [d.bytes_downloaded || 0, d.size || 0].join("\u0001");
     let tr = dlRows.querySelector('tr[data-id="' + CSS.escape(id) + '"]');
     if (!tr) {
@@ -419,20 +421,36 @@ function rowCells(d) {
   const total = d.size || 0, done = d.bytes_downloaded || 0;
   const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
   const active = d.status === "running" || d.status === "queued";
-  const terminal = !active;
+  const paused = d.status === "paused";
+  const terminal = !active && !paused;
   const barClass = d.status === "succeeded" ? "bar done" : d.status === "failed" ? "bar err" : "bar";
   const err = d.error ? `<div class="errline">${esc(d.error)}</div>` : "";
   const pick = terminal
     ? `<td class="pick"><input type="checkbox" class="pick" data-id="${esc(d.id)}"${dlPick.has(String(d.id)) ? " checked" : ""}></td>`
     : `<td class="pick"></td>`;
-  const actions = active
-    ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">cancel</button>`
-    : d.status === "failed"
-      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">retry</button>`
-      : "";
+  const prio = Math.max(0, Math.min(9, Number(d.priority ?? 5)));
+  const prioCell = `<td class="num mono">P${prio}
+    <button class="ghost" data-act="prio-up" data-id="${esc(d.id)}" data-priority="${prio}" title="raise priority">▲</button><button class="ghost" data-act="prio-down" data-id="${esc(d.id)}" data-priority="${prio}" title="lower priority">▼</button></td>`;
+  const id = esc(d.id), path = esc(d.remote_path || "");
+  let actions = "";
+  if (d.status === "running") {
+    actions = `<button class="ghost" data-act="pause" data-id="${id}" data-path="${path}">pause</button>` +
+      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">cancel</button>`;
+  } else if (d.status === "queued") {
+    actions = `<button class="ghost" data-act="pause" data-id="${id}" data-path="${path}">pause</button>` +
+      `<button class="ghost" data-act="queue-up" data-id="${id}" title="move earlier">↑</button>` +
+      `<button class="ghost" data-act="queue-down" data-id="${id}" title="move later">↓</button>` +
+      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">cancel</button>`;
+  } else if (paused) {
+    actions = `<button class="ghost ok" data-act="resume" data-id="${id}" data-path="${path}">resume</button>` +
+      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">cancel</button>`;
+  } else if (d.status === "failed") {
+    actions = `<button class="ghost ok" data-act="retry" data-id="${id}" data-path="${path}">retry</button>`;
+  }
   return `${pick}<td class="mono">${esc(d.user)}</td>
     <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
     <td><span class="pill ${esc(d.status)}">${esc(STATUS_LABEL[d.status] || d.status)}</span>${err}</td>
+    ${prioCell}
     <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
         <div class="pct pct-line">${pct}% · ${fmtBytes(done)} / ${fmtBytes(total)}</div></td>
     <td>${actions}</td>`;
@@ -500,6 +518,39 @@ dlRows.addEventListener("click", async (e) => {
       else toast("download cancelled", "ok");
     }
     catch (err) { toast("cancel failed: " + failText(err), "bad"); }
+  } else if (btn.dataset.act === "pause") {
+    try {
+      await api("/api/downloads/" + encodeURIComponent(id) + "/pause", { method: "POST" });
+      toast("download paused", "ok");
+    } catch (err) { toast("pause failed: " + failText(err), "bad"); }
+  } else if (btn.dataset.act === "resume") {
+    try {
+      await api("/api/downloads/" + encodeURIComponent(id) + "/resume", { method: "POST" });
+      toast("download resumed — queued", "ok");
+    } catch (err) { toast("resume failed: " + failText(err), "bad"); }
+  } else if (btn.dataset.act === "prio-up" || btn.dataset.act === "prio-down") {
+    const current = Number(btn.dataset.priority ?? 5);
+    const next = Math.max(0, Math.min(9, current + (btn.dataset.act === "prio-up" ? 1 : -1)));
+    if (next !== current) {
+      try {
+        await api("/api/downloads/" + encodeURIComponent(id) + "/priority", {
+          method: "POST", body: JSON.stringify({ priority: next }),
+        });
+        toast("priority " + next, "ok");
+      } catch (err) { toast("priority failed: " + failText(err), "bad"); }
+    }
+  } else if (btn.dataset.act === "queue-up" || btn.dataset.act === "queue-down") {
+    try {
+      const q = await api("/api/queue");
+      const ids = (q.queue || []).map((item) => String(item.id));
+      const at = ids.indexOf(String(id));
+      const to = at + (btn.dataset.act === "queue-up" ? -1 : 1);
+      if (at >= 0 && to >= 0 && to < ids.length) {
+        [ids[at], ids[to]] = [ids[to], ids[at]];
+        await api("/api/queue/reorder", { method: "POST", body: JSON.stringify({ ids }) });
+        toast("queue reordered", "ok");
+      }
+    } catch (err) { toast("reorder failed: " + failText(err), "bad"); }
   } else if (btn.dataset.act === "retry") {
     // Путь в окне подтверждения — та же страховка от клика мимо строки, что и
     // у отмены: повтор уводит к другому пиру, промах кончается лишней загрузкой.

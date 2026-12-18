@@ -15,6 +15,7 @@ fn record(id: &str, status: &str) -> DownloadRecord {
         expected_size: 42,
         transfer_size: Some(42),
         status: status.to_owned(),
+        priority: 5,
         bytes_downloaded: 0,
         local_path: None,
         error: None,

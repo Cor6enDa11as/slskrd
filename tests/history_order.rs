@@ -16,6 +16,7 @@ fn record(id: &str, created_at: u64) -> DownloadRecord {
         expected_size: 1,
         transfer_size: Some(1),
         status: "succeeded".to_owned(),
+        priority: 5,
         bytes_downloaded: 1,
         local_path: None,
         error: None,

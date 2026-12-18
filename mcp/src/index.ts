@@ -603,6 +603,121 @@ server.registerTool(
   },
 );
 
+// ── queue control: pause / resume / priority / reorder ─────────────────────
+
+server.registerTool(
+  "slskrd_queue",
+  {
+    title: "Waiting queue",
+    description:
+      "Waiting downloads in FIFO order. Each item shows id, peer, path, priority (0..9, higher runs first) " +
+      "and `position` in the pending list. Active transfers (running) are not in this list.",
+    inputSchema: {},
+    annotations: { readOnlyHint: true },
+  },
+  async () => {
+    try {
+      const body = await api("/api/queue");
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_queue_reorder",
+  {
+    title: "Reorder waiting queue",
+    description:
+      "Set the pending queue order to exactly `ids` (a full permutation of the ids from slskrd_queue). " +
+      "Order matters among equal priorities; a higher priority still jumps ahead.",
+    inputSchema: {
+      ids: z
+        .array(z.string())
+        .describe("Full list of pending download ids in the desired order"),
+    },
+  },
+  async ({ ids }) => {
+    try {
+      const body = await api("/api/queue/reorder", {
+        method: "POST",
+        body: JSON.stringify({ ids }),
+      });
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_pause",
+  {
+    title: "Pause a download",
+    description:
+      "Pause a queued or running download. A running transfer is stopped at the peer and its slot is freed; " +
+      "the downloaded partial file is kept. Resume later with slskrd_resume to continue from the same bytes.",
+    inputSchema: { id: z.string().describe("Download id") },
+  },
+  async ({ id }) => {
+    try {
+      const body = await api(`/api/downloads/${encodeURIComponent(id)}/pause`, {
+        method: "POST",
+      });
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_resume",
+  {
+    title: "Resume a paused download",
+    description:
+      "Return a paused download to the waiting queue (same id, continues the partial file). " +
+      "It starts when a slot is free according to its priority.",
+    inputSchema: { id: z.string().describe("Paused download id") },
+  },
+  async ({ id }) => {
+    try {
+      const body = await api(`/api/downloads/${encodeURIComponent(id)}/resume`, {
+        method: "POST",
+      });
+      return success({ ok: true, ...(body as Json), next_tool: "slskrd_download_status", next_args: { id } });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+server.registerTool(
+  "slskrd_set_priority",
+  {
+    title: "Set queue priority",
+    description:
+      "Set a download's queue priority from 0 (lowest) to 9 (highest); default is 5. " +
+      "Among equal priorities the waiting order is FIFO (see slskrd_queue / slskrd_queue_reorder).",
+    inputSchema: {
+      id: z.string().describe("Download id"),
+      priority: z.number().int().min(0).max(9).describe("Priority 0..9, higher starts earlier"),
+    },
+  },
+  async ({ id, priority }) => {
+    try {
+      const body = await api(`/api/downloads/${encodeURIComponent(id)}/priority`, {
+        method: "POST",
+        body: JSON.stringify({ priority }),
+      });
+      return success({ ok: true, ...(body as Json) });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
 // ── delete records ─────────────────────────────────────────────────────────
 
 server.registerTool(

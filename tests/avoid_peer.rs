@@ -17,6 +17,7 @@ fn record(id: &str, user: &str, path: &str) -> DownloadRecord {
         expected_size: 10,
         transfer_size: Some(10),
         status: "failed".to_owned(),
+        priority: 5,
         bytes_downloaded: 0,
         local_path: None,
         error: Some("The user went offline".to_owned()),
