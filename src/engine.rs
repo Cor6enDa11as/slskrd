@@ -1001,6 +1001,7 @@ fn run_engine(
     let mut last_scan = std::time::Instant::now();
     let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
+    let mut pending_peer_waits: Vec<PendingPeerWait> = Vec::new();
     loop {
         if control.check().is_err() {
             break;
@@ -1014,6 +1015,14 @@ fn run_engine(
             break;
         }
         supervise_session(&mut client, &state);
+        poll_peer_waits(
+            &mut client,
+            &mut pending_peer_waits,
+            &state,
+            &store,
+            &config,
+            &background,
+        );
         // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
         // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
         // сервис, в который ничего не приходит, не проверял простой никогда —
@@ -1145,37 +1154,97 @@ fn run_engine(
                 let _ = reply.send(hits);
             }
             Command::Browse { user, reply } => {
-                let timeout = std::time::Duration::from_secs(config.browse_timeout_seconds);
-                let _ = reply.send(browse_listing(&mut client, &user, timeout, &operation));
+                if pending_peer_waits
+                    .iter()
+                    .any(|wait| wait.user == user && matches!(wait.reply, PeerWaitReply::Browse(_)))
+                {
+                    let _ = reply.send(Err(format!(
+                        "листинг {user} уже запрошен: ответ ещё не пришёл"
+                    )));
+                } else {
+                    let _ = client.take_browse_result(&user);
+                    match client.browse_user(&user) {
+                        Ok(()) => {
+                            let timeout_secs = config.browse_timeout_seconds;
+                            pending_peer_waits.push(PendingPeerWait {
+                                user,
+                                folder: None,
+                                what: "листинг расшаренного",
+                                deadline: std::time::Instant::now()
+                                    + std::time::Duration::from_secs(timeout_secs),
+                                timeout_secs,
+                                reply: PeerWaitReply::Browse(reply),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("browse: {error}")));
+                        }
+                    }
+                }
             }
             Command::FolderContents {
                 user,
                 folder,
                 reply,
             } => {
-                let timeout = std::time::Duration::from_secs(config.browse_timeout_seconds);
-                let _ = reply.send(folder_listing(
-                    &mut client,
-                    &user,
-                    &folder,
-                    timeout,
-                    &operation,
-                ));
+                if pending_peer_waits.iter().any(|wait| {
+                    wait.user == user && wait.folder.as_deref() == Some(folder.as_str())
+                }) {
+                    let _ = reply.send(Err(format!(
+                        "содержимое папки {user}/{folder} уже запрошено: ответ ещё не пришёл"
+                    )));
+                } else {
+                    let _ = client.take_folder_contents(&user, &folder);
+                    match client.request_folder_contents(&user, &folder) {
+                        Ok(()) => {
+                            let timeout_secs = config.browse_timeout_seconds;
+                            pending_peer_waits.push(PendingPeerWait {
+                                user,
+                                folder: Some(folder),
+                                what: "содержимое папки",
+                                deadline: std::time::Instant::now()
+                                    + std::time::Duration::from_secs(timeout_secs),
+                                timeout_secs,
+                                reply: PeerWaitReply::FolderContents(reply),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("folder-contents: {error}")));
+                        }
+                    }
+                }
             }
             Command::DownloadFolder {
                 user,
                 folder,
                 reply,
             } => {
-                let _ = reply.send(order_folder(
-                    &mut client,
-                    &state,
-                    &store,
-                    &config,
-                    &user,
-                    &folder,
-                    &operation,
-                ));
+                if pending_peer_waits.iter().any(|wait| {
+                    wait.user == user && wait.folder.as_deref() == Some(folder.as_str())
+                }) {
+                    let _ = reply.send(Err(format!(
+                        "содержимое папки {user}/{folder} уже запрошено: ответ ещё не пришёл"
+                    )));
+                } else {
+                    let _ = client.take_folder_contents(&user, &folder);
+                    match client.request_folder_contents(&user, &folder) {
+                        Ok(()) => {
+                            let timeout_secs = config.browse_timeout_seconds;
+                            pending_peer_waits.push(PendingPeerWait {
+                                user,
+                                folder: Some(folder),
+                                what: "содержимое папки",
+                                deadline: std::time::Instant::now()
+                                    + std::time::Duration::from_secs(timeout_secs),
+                                timeout_secs,
+                                reply: PeerWaitReply::FolderOrder(reply),
+                            });
+                        }
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("folder-contents: {error}")));
+                        }
+                    }
+                }
             }
             Command::Download {
                 user,
@@ -1316,6 +1385,7 @@ fn folder_entries(directories: Vec<soulseek_rs::SharedDirectory>) -> Vec<FolderE
 /// этого пира. Без дрена первый же `take()` на новом запросе вернул бы
 /// запоздалый листинг прошлой операции как свежий (ревью Qwen). Здесь же один
 /// поток-актор, так что конкурирующих читателей аккумулятора нет.
+#[cfg(test)]
 fn wait_peer_listing<R, T>(
     client: &mut Client,
     request: R,
@@ -1348,50 +1418,13 @@ where
     }
 }
 
-fn browse_listing(
-    client: &mut Client,
-    user: &str,
-    timeout: std::time::Duration,
-    operation: &Operation<'_>,
-) -> Result<Vec<FolderEntry>, String> {
-    let directories = wait_peer_listing(
-        client,
-        |client| {
-            client
-                .browse_user(user)
-                .map_err(|error| format!("browse: {error}"))
-        },
-        |client| client.take_browse_result(user),
-        user,
-        "листинг расшаренного",
-        timeout,
-        operation,
-    )?;
-    Ok(folder_entries(directories))
-}
-
-fn folder_listing(
-    client: &mut Client,
-    user: &str,
+/// Собрать `FolderEntry` из ответа на folder-contents: библиотека может
+/// отдать запрошенную папку кусками — файлы сливаем в одну запись с именем,
+/// каким спрашивали.
+fn folder_entry_from_dirs(
     folder: &str,
-    timeout: std::time::Duration,
-    operation: &Operation<'_>,
-) -> Result<FolderEntry, String> {
-    let directories = wait_peer_listing(
-        client,
-        |client| {
-            client
-                .request_folder_contents(user, folder)
-                .map_err(|error| format!("folder-contents: {error}"))
-        },
-        |client| client.take_folder_contents(user, folder),
-        user,
-        "содержимое папки",
-        timeout,
-        operation,
-    )?;
-    // Ответ на folder-contents — запрошенная папка (возможно, кусками):
-    // файлы сливаем в одну запись с именем, каким спрашивали.
+    directories: Vec<soulseek_rs::SharedDirectory>,
+) -> FolderEntry {
     let mut files = Vec::new();
     for dir in directories {
         for file in dir.files {
@@ -1403,25 +1436,117 @@ fn folder_listing(
             });
         }
     }
-    Ok(FolderEntry {
+    FolderEntry {
         name: folder.to_owned(),
         files,
-    })
+    }
+}
+
+/// Ответ, который ждёт вызывающий, пока движок не занят ожиданием пира.
+enum PeerWaitReply {
+    Browse(tokio::sync::oneshot::Sender<Result<Vec<FolderEntry>, String>>),
+    FolderContents(tokio::sync::oneshot::Sender<Result<FolderEntry, String>>),
+    FolderOrder(tokio::sync::oneshot::Sender<Result<FolderOrder, String>>),
+}
+
+/// Незавершённое ожидание ответа пира (browse / folder-contents / заказ папки).
+///
+/// ⛔ Раньше такое ожидание крутилось прямо в потоке движка (`wait_peer_listing`):
+/// молчащий пир держал его до `browse_timeout_seconds` (90 с), и всё это время
+/// не исполнялись старты загрузок, отмены и поиски. Теперь команда только
+/// отправляет запрос и кладёт сюда ожидание, а движок на каждом витке цикла
+/// забирает готовые ответы и проверяет дедлайны — остальные команды идут.
+struct PendingPeerWait {
+    user: String,
+    folder: Option<String>,
+    what: &'static str,
+    deadline: std::time::Instant,
+    timeout_secs: u64,
+    reply: PeerWaitReply,
+}
+
+/// Забрать готовые ответы пиров и закрыть просроченные ожидания.
+fn poll_peer_waits(
+    client: &mut Client,
+    pending: &mut Vec<PendingPeerWait>,
+    state: &Arc<State>,
+    store: &Store,
+    config: &Config,
+    operation: &Operation<'_>,
+) {
+    enum Taken {
+        Browse(Vec<soulseek_rs::SharedDirectory>),
+        Folder(String, Vec<soulseek_rs::SharedDirectory>),
+    }
+    let mut index = 0;
+    while index < pending.len() {
+        let taken = match &pending[index].reply {
+            PeerWaitReply::Browse(_) => client
+                .take_browse_result(&pending[index].user)
+                .map(Taken::Browse),
+            PeerWaitReply::FolderContents(_) | PeerWaitReply::FolderOrder(_) => {
+                let folder = pending[index].folder.clone().unwrap_or_default();
+                client
+                    .take_folder_contents(&pending[index].user, &folder)
+                    .map(|dirs| Taken::Folder(folder, dirs))
+            }
+        };
+        if let Some(taken) = taken {
+            let wait = pending.remove(index);
+            match (wait.reply, taken) {
+                (PeerWaitReply::Browse(tx), Taken::Browse(dirs)) => {
+                    let _ = tx.send(Ok(folder_entries(dirs)));
+                }
+                (PeerWaitReply::FolderContents(tx), Taken::Folder(folder, dirs)) => {
+                    let entry = folder_entry_from_dirs(&folder, dirs);
+                    let _ = tx.send(Ok(entry));
+                }
+                (PeerWaitReply::FolderOrder(tx), Taken::Folder(folder, dirs)) => {
+                    let listing = folder_entry_from_dirs(&folder, dirs);
+                    let result = order_folder_with_listing(
+                        client, state, store, config, &wait.user, &folder, &listing, operation,
+                    );
+                    let _ = tx.send(result);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if std::time::Instant::now() >= pending[index].deadline {
+            let wait = pending.remove(index);
+            let message = format!(
+                "пир {} не ответил с {} за {} с: офлайн, большой список или не отвечает",
+                wait.user, wait.what, wait.timeout_secs
+            );
+            match wait.reply {
+                PeerWaitReply::Browse(tx) => {
+                    let _ = tx.send(Err(message));
+                }
+                PeerWaitReply::FolderContents(tx) => {
+                    let _ = tx.send(Err(message));
+                }
+                PeerWaitReply::FolderOrder(tx) => {
+                    let _ = tx.send(Err(message));
+                }
+            }
+            continue;
+        }
+        index += 1;
+    }
 }
 
 /// Заказ целой папки: листинг пира + по загрузке на каждый аудиофайл.
 /// Один несостоявшийся файл не валим весь заказ — считаем и показываем.
-fn order_folder(
+fn order_folder_with_listing(
     client: &mut Client,
     state: &Arc<State>,
     store: &Store,
     config: &Config,
     user: &str,
     folder: &str,
+    listing: &FolderEntry,
     operation: &Operation<'_>,
 ) -> Result<FolderOrder, String> {
-    let timeout = std::time::Duration::from_secs(config.browse_timeout_seconds);
-    let listing = folder_listing(client, user, folder, timeout, operation)?;
     let mut order = FolderOrder {
         folder: folder.to_owned(),
         total_files: listing.files.len(),
