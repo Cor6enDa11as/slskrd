@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{
@@ -12,10 +13,11 @@ use serde_json::json;
 
 use crate::engine::{self, Engine};
 use slskrd::state::{
-    CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry, FolderOrder,
-    PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit, SearchRequest,
-    SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile, SlskdSearchResponse,
-    SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
+    peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
+    FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
+    SearchRequest, SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile,
+    SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup,
+    DEFAULT_PRIORITY, MAX_PRIORITY,
 };
 
 #[derive(Clone)]
@@ -141,6 +143,64 @@ pub(crate) mod queue_test_seams {
 }
 
 #[cfg(test)]
+pub(crate) mod peer_test_seams {
+    #![allow(dead_code)]
+    use super::{ban_peer, get_peer, list_peers, unban_peer, BanRequest, PeersQuery};
+    use crate::engine::Engine;
+    use axum::extract::{Path, Query, State};
+    use axum::http::HeaderMap;
+    use axum::response::Response;
+    use axum::Json;
+    use std::sync::Arc;
+
+    fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
+        State(super::ApiState {
+            engine,
+            token: None,
+            v0: super::new_v0_state(),
+        })
+    }
+
+    pub(crate) async fn peers_endpoint(
+        engine: Arc<Engine>,
+        limit: Option<usize>,
+        banned_only: bool,
+    ) -> Response {
+        list_peers(
+            test_state(engine),
+            HeaderMap::new(),
+            Query(PeersQuery {
+                limit,
+                banned_only: Some(banned_only),
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn peer_endpoint(engine: Arc<Engine>, user: String) -> Response {
+        get_peer(test_state(engine), HeaderMap::new(), Path(user)).await
+    }
+
+    pub(crate) async fn ban_endpoint(
+        engine: Arc<Engine>,
+        user: String,
+        reason: Option<String>,
+    ) -> Response {
+        ban_peer(
+            test_state(engine),
+            HeaderMap::new(),
+            Path(user),
+            Json(BanRequest { reason }),
+        )
+        .await
+    }
+
+    pub(crate) async fn unban_endpoint(engine: Arc<Engine>, user: String) -> Response {
+        unban_peer(test_state(engine), HeaderMap::new(), Path(user)).await
+    }
+}
+
+#[cfg(test)]
 #[allow(dead_code)]
 pub(crate) async fn lifecycle_test_request(
     engine: Arc<Engine>,
@@ -238,6 +298,9 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/downloads/:id/priority", post(set_download_priority))
         .route("/api/queue", get(list_queue))
         .route("/api/queue/reorder", post(reorder_queue))
+        .route("/api/peers", get(list_peers))
+        .route("/api/peers/:user", get(get_peer))
+        .route("/api/peers/:user/ban", post(ban_peer).delete(unban_peer))
         .route("/api/searches", post(search))
         .route("/api/uploads", get(uploads_list).delete(uploads_cancel))
         .route("/api/metrics", get(metrics))
@@ -947,12 +1010,15 @@ fn quality_rank(hit: &SearchHit) -> (u8, u64) {
 
 /// Отсортировать подряд идущую группу одного трека по качеству.
 /// Держать `Vec` — вставка дешёвая: групп в ответе на порядок меньше, чем строк.
-fn rank_dedupe_group(group: &mut Vec<SearchHit>) {
+fn rank_dedupe_group(group: &mut Vec<SearchHit>, peers: &BTreeMap<String, PeerStats>) {
     group.sort_by(|a, b| {
         quality_rank(b)
             .cmp(&quality_rank(a))
             .then(b.free_slot.cmp(&a.free_slot))
-            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            .then(
+                peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
+                    .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
+            )
     });
 }
 
@@ -983,8 +1049,10 @@ async fn search(
     match state.engine.search(request.query).await {
         Ok(all) => {
             let total_found = all.len();
+            let peers = state.engine.state.peer_snapshot();
             let hits: Vec<_> = all
                 .into_iter()
+                .filter(|hit| !peers.get(&hit.user).is_some_and(|stats| stats.banned))
                 .filter(|hit| !free_slot_only || hit.free_slot)
                 .filter(|hit| !lossless_only || crate::audio::is_lossless(&hit.path))
                 .collect();
@@ -1009,7 +1077,7 @@ async fn search(
                     }
                 }
                 for group in &mut groups {
-                    rank_dedupe_group(group);
+                    rank_dedupe_group(group, &peers);
                 }
             } else {
                 groups.extend(sorted.into_iter().map(|hit| vec![hit]));
@@ -1023,9 +1091,10 @@ async fn search(
                 .map(|mut group| group.swap_remove(0))
                 .collect();
             best.sort_by(|a, b| {
-                b.free_slot
-                    .cmp(&a.free_slot)
-                    .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+                b.free_slot.cmp(&a.free_slot).then(
+                    peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
+                        .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
+                )
             });
             if best.len() > limit {
                 best.truncate(limit);
@@ -1596,6 +1665,173 @@ async fn set_download_priority(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": error, "id": id, "code": "priority_failed", "retryable": true })),
+            )
+                .into_response()
+        }
+    }
+}
+
+// ── репутация и баны пиров ─────────────────────────────────────────────────
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct PeersQuery {
+    limit: Option<usize>,
+    banned_only: Option<bool>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct BanRequest {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn peer_json(user: &str, stats: &PeerStats) -> serde_json::Value {
+    let attempts = stats.succeeded.saturating_add(stats.failed);
+    json!({
+        "user": user,
+        "attempts": stats.attempts,
+        "succeeded": stats.succeeded,
+        "failed": stats.failed,
+        "cancelled": stats.cancelled,
+        "corrupt": stats.corrupt,
+        "success_rate": (attempts > 0).then(|| stats.succeeded as f64 / attempts as f64),
+        "avg_speed_bps": stats.avg_speed_bps,
+        "bytes_ok": stats.bytes_ok,
+        "last_success_at": stats.last_success_at,
+        "last_failure_at": stats.last_failure_at,
+        "banned": stats.banned,
+        "ban_reason": stats.ban_reason,
+        "last_error": stats.last_error,
+    })
+}
+
+/// `GET /api/peers?limit=&banned_only=` — книга репутации.
+async fn list_peers(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<PeersQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let all = state.engine.state.peer_snapshot();
+    let total = all.len();
+    let banned_total = all.values().filter(|stats| stats.banned).count();
+    let mut rows: Vec<_> = all
+        .into_iter()
+        .filter(|(_, stats)| !query.banned_only.unwrap_or(false) || stats.banned)
+        .collect();
+    rows.sort_by(|(user_a, a), (user_b, b)| {
+        b.banned
+            .cmp(&a.banned)
+            .then(b.attempts.cmp(&a.attempts))
+            .then(user_a.cmp(user_b))
+    });
+    let limit = query.limit.unwrap_or(200).clamp(1, 5000);
+    let truncated = rows.len() > limit;
+    rows.truncate(limit);
+    let returned = rows.len();
+    let peers: Vec<_> = rows
+        .iter()
+        .map(|(user, stats)| peer_json(user, stats))
+        .collect();
+    Json(json!({
+        "peers": peers,
+        "returned": returned,
+        "total": total,
+        "banned": banned_total,
+        "truncated": truncated,
+    }))
+    .into_response()
+}
+
+/// `GET /api/peers/:user` — статистика одного пира.
+async fn get_peer(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.state.peer_stats(&user) {
+        Some(stats) => Json(peer_json(&user, &stats)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "user": user,
+                "error": "пир не найден в книге репутации",
+                "code": "not_found",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/peers/:user/ban` — забанить пира (статистика сохраняется).
+async fn ban_peer(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+    Json(request): Json<BanRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state
+        .engine
+        .set_peer_ban(&user, true, request.reason.as_deref())
+        .await
+    {
+        Ok(()) => {
+            let stats = state.engine.state.peer_stats(&user).unwrap_or_default();
+            Json(json!({ "ok": true, "peer": peer_json(&user, &stats) })).into_response()
+        }
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "user": user,
+                    "error": error,
+                    "code": "peer_ban_failed",
+                    "retryable": true,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `DELETE /api/peers/:user/ban` — разбанить пира.
+async fn unban_peer(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.set_peer_ban(&user, false, None).await {
+        Ok(()) => {
+            let stats = state.engine.state.peer_stats(&user).unwrap_or_default();
+            Json(json!({ "ok": true, "peer": peer_json(&user, &stats) })).into_response()
+        }
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "user": user,
+                    "error": error,
+                    "code": "peer_unban_failed",
+                    "retryable": true,
+                })),
             )
                 .into_response()
         }

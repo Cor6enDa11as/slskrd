@@ -152,6 +152,10 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | POST | `/api/downloads/{id}/priority` | `{"priority": 5}` — queue priority 0..=9 (higher starts earlier, default 5) |
 | GET | `/api/queue` | waiting queue in order (id, peer, path, priority, position) |
 | POST | `/api/queue/reorder` | `{"ids": [...]}` — full permutation of waiting ids (FIFO inside one priority) |
+| GET | `/api/peers` | peer reputation book (`?limit=200&banned_only=true`); autopick ranks by success rate, corrupt count and average speed |
+| GET | `/api/peers/{user}` | one peer's statistics and ban status |
+| POST | `/api/peers/{user}/ban` | `{"reason": "..."}` — ban a peer (keeps stats; skipped by autopick/retry, hidden in search) |
+| DELETE | `/api/peers/{user}/ban` | unban a peer |
 | POST | `/api/downloads/delete` | `{"ids": [...]}` or `{"all": true, "status": "failed"}` — batch delete records (and their directories unless `files:false`) |
 | GET | `/api/users/{name}/folders` | peer catalog: every directory of the browse listing (full tree), file counts, total bytes |
 | GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration/vbr/sample rate/bit depth) |

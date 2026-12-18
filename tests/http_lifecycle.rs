@@ -322,6 +322,83 @@ mod engine {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn peer_endpoints_list_get_ban_unban_and_persist() {
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(vec![hit()]));
+            f.state.record_peer_success("good", 1_000_000.0, 100);
+            f.state
+                .record_peer_failure("bad", true, Some("повреждённый файл"));
+            async fn body(response: axum::response::Response) -> serde_json::Value {
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                serde_json::from_slice(&bytes).unwrap()
+            }
+
+            let response =
+                crate::api::peer_test_seams::peers_endpoint(engine.clone(), None, false).await;
+            assert_eq!(response.status(), 200);
+            let json = body(response).await;
+            assert_eq!(json["total"], 2);
+            assert_eq!(json["banned"], 0);
+            let bad = json["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["user"] == "bad")
+                .unwrap();
+            assert_eq!(bad["corrupt"], 1);
+            assert_eq!(bad["failed"], 1);
+            assert_eq!(bad["banned"], false);
+
+            let response = crate::api::peer_test_seams::ban_endpoint(
+                engine.clone(),
+                "bad".into(),
+                Some("битые файлы".into()),
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let json = body(response).await;
+            assert_eq!(json["peer"]["banned"], true);
+            assert_eq!(json["peer"]["ban_reason"], "битые файлы");
+            assert_eq!(json["peer"]["corrupt"], 1);
+
+            let response =
+                crate::api::peer_test_seams::peer_endpoint(engine.clone(), "bad".into()).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(body(response).await["banned"], true);
+            let response =
+                crate::api::peer_test_seams::peers_endpoint(engine.clone(), None, true).await;
+            let json = body(response).await;
+            assert_eq!(json["returned"], 1);
+            assert_eq!(json["peers"][0]["user"], "bad");
+
+            // Бан должен быть сохранён в state.json (книга репутации).
+            let saved = crate::store::Store::new(&std::path::PathBuf::from(&f.config.state_dir))
+                .load_snapshot()
+                .unwrap();
+            assert!(saved.peers.get("bad").unwrap().banned);
+            assert_eq!(
+                saved.peers.get("bad").unwrap().ban_reason.as_deref(),
+                Some("битые файлы")
+            );
+
+            let response =
+                crate::api::peer_test_seams::unban_endpoint(engine.clone(), "bad".into()).await;
+            assert_eq!(response.status(), 200);
+            let json = body(response).await;
+            assert_eq!(json["peer"]["banned"], false);
+            assert!(json["peer"]["ban_reason"].is_null());
+            assert_eq!(json["peer"]["corrupt"], 1);
+
+            let response =
+                crate::api::peer_test_seams::peer_endpoint(engine.clone(), "ghost".into()).await;
+            assert_eq!(response.status(), 404);
+            assert_eq!(body(response).await["code"], "not_found");
+            engine.shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn offline_peer_folder_endpoints_degrade_with_retryable_503() {
             /// Контракт одного деград-эндпоинта: 503, код, retryable.
             async fn expect_degrade(response: axum::response::Response, expected_code: &str) {

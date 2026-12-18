@@ -1,6 +1,7 @@
 //! Small, network-free policies extracted for regression testing.
 use super::*;
-use crate::state::DownloadRecord;
+use crate::state::{peer_rank, DownloadRecord, PeerStats};
+use std::collections::BTreeMap;
 
 pub(super) fn transfer_directory(root: &str, id: &str) -> std::path::PathBuf {
     std::path::Path::new(root).join(id)
@@ -168,7 +169,11 @@ fn retry_track_key(path: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) -> Vec<SearchHit> {
+pub(super) fn retry_candidates(
+    record: &DownloadRecord,
+    hits: Vec<SearchHit>,
+    peers: &BTreeMap<String, PeerStats>,
+) -> Vec<SearchHit> {
     // Preserve the original format. Do not silently downgrade a failed FLAC.
     let ext = extension(&record.remote_path);
     let expected = record.expected_size;
@@ -177,6 +182,7 @@ pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) ->
     let mut candidates: Vec<_> = hits
         .into_iter()
         .filter(|h| h.free_slot && h.user != record.user)
+        .filter(|h| !peers.get(&h.user).is_some_and(|stats| stats.banned))
         .filter(|h| !ext.is_empty() && extension(&h.path) == ext)
         .filter(|h| !identity.is_empty() && retry_track_key(&h.path) == identity)
         // Медианная длительность из записи — фильтр против live/обрезанных
@@ -193,7 +199,10 @@ pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) ->
         let exact = |h: &SearchHit| expected > 0 && h.size == expected;
         exact(b)
             .cmp(&exact(a))
-            .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            .then(
+                peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
+                    .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
+            )
             .then(b.attribs.is_cd_quality().cmp(&a.attribs.is_cd_quality()))
     });
     candidates
@@ -380,6 +389,7 @@ mod tests {
                 hit("slow", "song.FLAC", 8, 1),
                 hit("best", "song.flac", 8, 10),
             ],
+            &BTreeMap::new(),
         );
         assert_eq!(
             candidates
@@ -404,7 +414,7 @@ mod tests {
         hires.attribs.duration = Some(199);
         hires.attribs.sample_rate = Some(96_000);
         hires.attribs.bit_depth = Some(24);
-        let candidates = retry_candidates(&parent, vec![live, hires, cd]);
+        let candidates = retry_candidates(&parent, vec![live, hires, cd], &BTreeMap::new());
         assert!(candidates.iter().all(|h| h.user != "live"));
         assert_eq!(
             candidates
@@ -412,6 +422,56 @@ mod tests {
                 .map(|h| h.user.as_str())
                 .collect::<Vec<_>>(),
             vec!["cd", "hires"]
+        );
+    }
+    #[test]
+    fn retry_candidates_skip_banned_and_rank_by_reputation() {
+        let f = Fixture::new();
+        let r = f.record();
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            "banned".to_owned(),
+            PeerStats {
+                succeeded: 10,
+                banned: true,
+                ..Default::default()
+            },
+        );
+        peers.insert(
+            "bad".to_owned(),
+            PeerStats {
+                attempts: 10,
+                succeeded: 1,
+                failed: 9,
+                avg_speed_bps: 1_000_000.0,
+                ..Default::default()
+            },
+        );
+        peers.insert(
+            "good".to_owned(),
+            PeerStats {
+                attempts: 10,
+                succeeded: 10,
+                avg_speed_bps: 1_000_000.0,
+                ..Default::default()
+            },
+        );
+        let candidates = retry_candidates(
+            &r,
+            vec![
+                hit("banned", "song.flac", 8, 5_000),
+                hit("bad", "song.flac", 8, 5_000),
+                hit("good", "song.flac", 8, 1_000),
+            ],
+            &peers,
+        );
+        assert!(candidates.iter().all(|h| h.user != "banned"));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|h| h.user.as_str())
+                .collect::<Vec<_>>(),
+            vec!["good", "bad"]
         );
     }
     #[test]

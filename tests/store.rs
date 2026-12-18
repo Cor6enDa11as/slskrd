@@ -178,6 +178,45 @@ fn save_state_preserves_both_collections_and_clears_them_when_empty() {
 }
 
 #[test]
+fn peer_reputation_round_trips_and_survives_history_save() {
+    let dir = temp_dir("peers");
+    let store = Store::new(&dir);
+    let state = State::default();
+    state.record_peer_success("good", 1_500_000.0, 4096);
+    state.record_peer_failure("bad", true, Some("повреждённый файл"));
+    state.set_peer_ban("bad", true, Some("битые файлы"));
+    store.save_state(&state).unwrap();
+
+    let snapshot = Store::new(&dir).load_snapshot().unwrap();
+    let good = snapshot.peers.get("good").unwrap();
+    assert_eq!(good.succeeded, 1);
+    assert_eq!(good.bytes_ok, 4096);
+    assert!((good.avg_speed_bps - 1_500_000.0).abs() < 1.0);
+    let bad = snapshot.peers.get("bad").unwrap();
+    assert_eq!(bad.corrupt, 1);
+    assert!(bad.banned);
+    assert_eq!(bad.ban_reason.as_deref(), Some("битые файлы"));
+
+    // save(&records) заменяет историю, но книгу репутации не должен терять.
+    store.save(&[record("new", "succeeded")]).unwrap();
+    let snapshot = Store::new(&dir).load_snapshot().unwrap();
+    assert!(snapshot.peers.contains_key("bad"));
+    assert!(snapshot.peers.contains_key("good"));
+}
+
+#[test]
+fn legacy_state_without_peers_loads_with_empty_book() {
+    let dir = temp_dir("no-peers");
+    std::fs::write(
+        dir.join("state.json"),
+        r#"{"version":1,"downloads":[],"pending":[]}"#,
+    )
+    .unwrap();
+    let snapshot = Store::new(&dir).load_snapshot().unwrap();
+    assert!(snapshot.peers.is_empty());
+}
+
+#[test]
 fn missing_pending_is_empty_but_corrupt_pending_is_an_error() {
     let dir = temp_dir("bad-pending");
     let store = Store::new(&dir);
