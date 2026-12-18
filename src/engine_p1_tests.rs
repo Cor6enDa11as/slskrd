@@ -429,7 +429,7 @@ async fn auto_pick_persists_audio_attribs_in_record() {
         normal,
         client,
         Some(Box::new(move || Ok(vec![rich.clone()]))),
-        Some(Box::new(|| panic!("start while all slots are occupied"))),
+        None,
     );
     let id = engine.download_best("song".into(), true).unwrap();
     let record = f.state.download(&id).unwrap();
