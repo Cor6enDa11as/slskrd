@@ -182,8 +182,8 @@ fn discover_resumable_partials(
     download_root: &str,
     records: &[DownloadRecord],
 ) -> Vec<(String, u64, u64)> {
-    // Configuration is trusted; allow an administrator's root alias (e.g.
-    // /root on DietPi). Below this boundary every transfer component is checked.
+    // Configuration is trusted; an administrator may point it at a root
+    // directory. Below this boundary every transfer component is checked.
     let Ok(download_root) = std::fs::canonicalize(download_root) else {
         return Vec::new();
     };

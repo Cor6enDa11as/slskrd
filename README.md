@@ -127,10 +127,6 @@ The shipped unit applies guard rails (`MemoryMax=256M`, `TasksMax=256`,
 `LimitNOFILE=8192`) and restarts on failure. The password and API token are read from
 `/etc/slskrd/env`, not stored in the unit file.
 
-> **Note for the test host:** the unit installed on the DietPi box was updated manually
-> and currently has `TasksMax=4158`, not the `256` in the repository example; this
-> matters during the temporary peer-thread spike described below.
-
 ### Build from source
 
 ```bash
