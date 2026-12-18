@@ -428,6 +428,22 @@ fn pause_queued_removes_pending_and_cancel_paused_is_allowed() {
 }
 
 #[test]
+fn paused_record_is_reused_instead_of_duplicating_same_peer_file() {
+    let state = State::default();
+    state.begin_or_reuse("a".into(), "peer", "song.flac", 8);
+    assert_eq!(
+        state.pause_download("a"),
+        PauseOutcome::Paused { was_running: false }
+    );
+    assert_eq!(
+        state.begin_or_reuse("b".into(), "peer", "song.flac", 8),
+        slskrd::state::BeginOutcome::Existing("a".into())
+    );
+    assert_eq!(state.find_active("peer", "song.flac").as_deref(), Some("a"));
+    assert!(state.download("b").is_none());
+}
+
+#[test]
 fn retry_child_inherits_parent_priority() {
     let state = State::default();
     state.begin_or_reuse("parent".into(), "peer-a", "song.flac", 8);
