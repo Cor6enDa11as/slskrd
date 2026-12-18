@@ -22,6 +22,8 @@ pub mod slskd_dest;
 pub mod state;
 #[path = "../src/store.rs"]
 pub mod store;
+#[path = "../src/track.rs"]
+pub mod track;
 // The index page is unrelated to command admission or HTTP drain.
 mod web {
     pub async fn index() -> &'static str {
@@ -72,7 +74,7 @@ mod engine {
                     store: Store::new(&std::path::PathBuf::from(&self.config.state_dir)),
                     cancel: client.cancel_handle(),
                     client: None,
-                    live: Default::default(),
+                    live_searches: Default::default(),
                     control: Arc::new(WorkerControl::default()),
                     worker: Default::default(),
                     started_at: Instant::now(),
@@ -630,6 +632,41 @@ mod engine {
             // Загрузки не должны были появиться: декрад-запрос ничего не начал,
             // кроме предзаведённой записи фикстуры.
             assert_eq!(f.state.downloads().len(), 1);
+            engine.shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn metrics_name_matches_gauge_type_without_counter_suffix() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(vec![hit()]));
+            let app = crate::api::router(engine.clone(), None);
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/metrics")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(
+                text.contains("# TYPE slskrd_downloads_by_status gauge"),
+                "{text}"
+            );
+            assert!(
+                text.contains("slskrd_downloads_by_status{status=\"running\"}"),
+                "{text}"
+            );
+            assert!(!text.contains("slskrd_downloads_total"), "{text}");
             engine.shutdown().await.unwrap();
         }
 

@@ -24,3 +24,4 @@ pub mod partial_identity;
 pub mod slskd_dest;
 pub mod state;
 pub mod store;
+pub mod track;

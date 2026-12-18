@@ -92,7 +92,7 @@ impl Fixture {
                 store: self.store.clone(),
                 cancel: client.cancel_handle(),
                 client: None,
-                live: Default::default(),
+                live_searches: Default::default(),
                 control: Arc::new(WorkerControl::default()),
                 worker: Default::default(),
                 started_at: Instant::now(),
@@ -755,7 +755,7 @@ fn duration_outliers_are_vetoed_when_most_peers_agree() {
               sample_rate: Option<u32>,
               bit_depth: Option<u32>| SearchHit {
         user: user.into(),
-        path: format!("{user}.flac"),
+        path: "shared/song.flac".into(),
         size: 100,
         free_slot: true,
         speed: Some(1_000_000),
@@ -792,6 +792,43 @@ fn duration_outliers_are_vetoed_when_most_peers_agree() {
 }
 
 #[test]
+fn duration_outliers_are_vetoed_within_each_track_not_across_a_broad_query() {
+    let mk = |user: &str, path: &str, duration: u32| SearchHit {
+        user: user.into(),
+        path: path.into(),
+        size: 100,
+        free_slot: true,
+        speed: Some(1_000_000),
+        attribs: crate::state::AudioAttribs {
+            duration: Some(duration),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            ..Default::default()
+        },
+    };
+    // Широкий запрос «Korn»: два разных трека с разной длительностью.
+    // Общая медиана (≈300 с) отсеяла бы оба; внутри трека каждый остаётся.
+    let hits = vec![
+        mk("a1", "shared\\Korn\\01 - Blind.flac", 200),
+        mk("a2", "shared\\Korn\\01 - Blind.flac", 201),
+        mk("a3", "shared\\Korn\\01 - Blind.flac", 199),
+        mk("b1", "shared\\Korn\\02 - Clown.flac", 420),
+        mk("b2", "shared\\Korn\\02 - Clown.flac", 421),
+        mk("b3", "shared\\Korn\\02 - Clown.flac", 419),
+        mk("live", "shared\\Korn\\01 - Blind.flac", 500),
+    ];
+    let kept = veto_duration_outliers(hits);
+    assert_eq!(
+        kept.len(),
+        6,
+        "both tracks survive, only the outlier is gone"
+    );
+    assert!(kept.iter().all(|h| h.user != "live"));
+    assert!(kept.iter().any(|h| h.user == "a1"));
+    assert!(kept.iter().any(|h| h.user == "b1"));
+}
+
+#[test]
 fn cd_quality_is_preferred_over_hires() {
     let attribs = crate::state::AudioAttribs::default();
     assert!(
@@ -810,6 +847,66 @@ fn cd_quality_is_preferred_over_hires() {
     };
     assert!(cd.is_cd_quality());
     assert!(!hires.is_cd_quality());
+}
+
+fn webhook_receiver() -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut request = String::new();
+                    let mut body_len: Option<usize> = None;
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let read = match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(read) => read,
+                            Err(_) => break,
+                        };
+                        request.push_str(&String::from_utf8_lossy(&buf[..read]));
+                        if let Some((head, body)) = request.split_once("\r\n\r\n") {
+                            let len = *body_len.get_or_insert_with(|| {
+                                head.lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        if name.eq_ignore_ascii_case("content-length") {
+                                            value.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0)
+                            });
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = tx.send(request);
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (format!("http://{addr}/hook"), rx, receiver)
 }
 
 #[test]
@@ -907,6 +1004,51 @@ fn queued_start_failure_sends_failed_webhook_and_marks_record_failed() {
     assert!(request.contains("\"id\":\"queued-fail\""), "{request}");
 }
 
+#[test]
+fn cancelling_queued_or_paused_download_sends_cancelled_webhook() {
+    for paused in [false, true] {
+        let (url, rx, receiver) = webhook_receiver();
+        let mut f = Fixture::new();
+        f.config.webhook_urls = vec![url];
+        let id = if paused {
+            "paused-cancel"
+        } else {
+            "queued-cancel"
+        };
+        f.state.begin_or_reuse(id.into(), "peer", "song.flac", 8);
+        if paused {
+            assert!(matches!(
+                f.state.pause_download(id),
+                PauseOutcome::Paused { was_running: false }
+            ));
+        } else {
+            f.state
+                .push_pending(id.into(), "peer".into(), "song.flac".into(), 8);
+        }
+        let ask = DeferredCancel {
+            user: "peer".into(),
+            path: "song.flac".into(),
+            id: id.into(),
+            was_queued: !paused,
+        };
+        let client = f.client();
+        cancel_download(&client, &f.state, &f.store, &f.config, &ask).expect("cancel must succeed");
+        assert_eq!(f.state.download(id).unwrap().status, "cancelled");
+        let request = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queued/paused cancel must deliver a cancelled webhook");
+        receiver.join().unwrap();
+        assert!(
+            request.contains("\"status\":\"cancelled\""),
+            "paused={paused}: {request}"
+        );
+        assert!(
+            request.contains(&format!("\"id\":\"{id}\"")),
+            "paused={paused}: {request}"
+        );
+    }
+}
+
 fn live_shared_for_test() -> LiveSearchShared {
     LiveSearchShared {
         query: "song".into(),
@@ -986,6 +1128,38 @@ fn live_search_final_result_is_not_duplicated_by_a_late_poller() {
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     assert_eq!(error.as_deref(), Some("search: no session"));
+}
+
+#[test]
+fn live_searches_are_bounded_and_release_slots_on_drop() {
+    let f = Fixture::new();
+    let (mut engine, _urgent, _normal, _client) = f.engine(4);
+    engine.client = Some(Arc::new(std::sync::RwLock::new(f.client())));
+    let timeout = Some(Duration::from_millis(10));
+    let mut live = Vec::new();
+    for _ in 0..MAX_LIVE_SEARCHES {
+        live.push(
+            engine
+                .start_live_search("song".into(), timeout)
+                .expect("slot below the limit"),
+        );
+    }
+    assert!(matches!(
+        engine.start_live_search("song".into(), timeout),
+        Err(LiveSearchStartError::TooMany { limit }) if limit == MAX_LIVE_SEARCHES
+    ));
+    live.pop();
+    let one = engine
+        .start_live_search("song".into(), timeout)
+        .expect("dropped SSE handle must release its slot");
+    drop(one);
+    drop(live);
+    assert_eq!(
+        engine
+            .live_searches
+            .load(std::sync::atomic::Ordering::Acquire),
+        0
+    );
 }
 
 #[test]

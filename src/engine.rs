@@ -152,8 +152,9 @@ pub struct Engine {
     /// Общий клиент для воркера и фоновых живых поисков (SSE). Тесты,
     /// поднимающие движок вручную без сети, оставляют `None`.
     client: Option<Arc<std::sync::RwLock<Client>>>,
-    #[allow(dead_code)]
-    live: std::sync::Mutex<Vec<(String, CancelHandle)>>,
+    /// Сколько живых SSE-поисков сейчас держат слот (потолок —
+    /// `MAX_LIVE_SEARCHES`), чтобы поток запросов не плодил фоновые потоки.
+    live_searches: Arc<std::sync::atomic::AtomicUsize>,
     control: Arc<WorkerControl>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Момент старта — для аптайма в `/api/stats`.
@@ -756,7 +757,7 @@ impl Engine {
             store,
             cancel,
             client: Some(client),
-            live: std::sync::Mutex::new(Vec::new()),
+            live_searches: Default::default(),
             control,
             worker: std::sync::Mutex::new(Some(worker)),
             started_at: std::time::Instant::now(),
@@ -779,18 +780,36 @@ impl Engine {
         &self,
         query: String,
         timeout: Option<std::time::Duration>,
-    ) -> Result<LiveSearch, String> {
+    ) -> Result<LiveSearch, LiveSearchStartError> {
         let Some(client) = self.client.clone() else {
-            return Err("живой поиск недоступен: клиент движка не инициализирован".to_owned());
+            return Err(LiveSearchStartError::Unavailable(
+                "живой поиск недоступен: клиент движка не инициализирован".to_owned(),
+            ));
         };
         let mut budget = std::time::Duration::from_secs(self.config.search_timeout_seconds);
         if let Some(requested) = timeout {
             budget = budget.min(requested);
         }
         if budget.is_zero() {
-            return Err("timeout_seconds должен быть больше нуля".to_owned());
+            return Err(LiveSearchStartError::Unavailable(
+                "timeout_seconds должен быть больше нуля".to_owned(),
+            ));
         }
-        let live = LiveSearch::new(query);
+        if self
+            .live_searches
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |active| (active < MAX_LIVE_SEARCHES).then_some(active + 1),
+            )
+            .is_err()
+        {
+            return Err(LiveSearchStartError::TooMany {
+                limit: MAX_LIVE_SEARCHES,
+            });
+        }
+        let mut live = LiveSearch::new(query);
+        live.slot = Some(self.live_searches.clone());
         let shared = live.shared();
         let poll_client = client.clone();
         let poll_shared = shared.clone();
@@ -799,7 +818,9 @@ impl Engine {
             .spawn(move || live_search_poll(poll_client, poll_shared));
         if poller.is_err() {
             live.cancel();
-            return Err("не удалось запустить поток опроса живого поиска".to_owned());
+            return Err(LiveSearchStartError::Unavailable(
+                "не удалось запустить поток опроса живого поиска".to_owned(),
+            ));
         }
         let run_shared = shared.clone();
         let runner = std::thread::Builder::new()
@@ -834,7 +855,9 @@ impl Engine {
             shared
                 .done
                 .store(true, std::sync::atomic::Ordering::Release);
-            return Err("не удалось запустить поток живого поиска".to_owned());
+            return Err(LiveSearchStartError::Unavailable(
+                "не удалось запустить поток живого поиска".to_owned(),
+            ));
         }
         Ok(live)
     }
@@ -1549,7 +1572,7 @@ fn run_engine(
             Command::Cancel { ask, reply } => {
                 let result = operation
                     .accept()
-                    .and_then(|_guard| cancel_download(client, &state, &store, &ask));
+                    .and_then(|_guard| cancel_download(client, &state, &store, &config, &ask));
                 let _ = reply.send(result);
             }
             Command::Pause { id, reply } => {
@@ -2019,6 +2042,16 @@ fn response_hits(response: SearchResult) -> Vec<SearchHit> {
     hits
 }
 
+/// Максимум одновременно активных живых SSE-поисков.
+pub const MAX_LIVE_SEARCHES: usize = 4;
+
+/// Почему не удалось начать живой SSE-поиск.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveSearchStartError {
+    TooMany { limit: usize },
+    Unavailable(String),
+}
+
 /// Общее состояние фонового живого поиска (SSE): потоки поиска/опроса
 /// обновляют, HTTP-поток читает снимки.
 #[derive(Clone)]
@@ -2033,6 +2066,8 @@ struct LiveSearchShared {
 /// Ручка живого поиска. При выпадении SSE-потока (drop) отменяет поиск.
 pub struct LiveSearch {
     shared: LiveSearchShared,
+    /// Слот счётчика активных живых поисков; `None` у тестовых ручек.
+    slot: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl LiveSearch {
@@ -2045,6 +2080,7 @@ impl LiveSearch {
                 error: Arc::new(std::sync::Mutex::new(None)),
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
+            slot: None,
         }
     }
 
@@ -2080,6 +2116,9 @@ impl LiveSearch {
 impl Drop for LiveSearch {
     fn drop(&mut self) {
         self.cancel();
+        if let Some(slot) = self.slot.take() {
+            slot.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2527,6 +2566,7 @@ fn start_download_claimed(
             let started_at = std::time::Instant::now();
             let mut top_speed = 0.0f64;
             let mut admitted_size = vendor_size;
+            let mut cancelled_by_watcher = false;
             // ⛔ Прогресс приходит каждые 128 КБ (`PROGRESS_INTERVAL_BYTES`
             // библиотеки). Переписывать с fsync снимок состояния на каждое
             // такое событие — сотни записей на один FLAC и износ носителя;
@@ -2678,7 +2718,7 @@ fn start_download_claimed(
                         break;
                     }
                     DownloadStatus::Cancelled => {
-                        state_for_updates.update_active(&id_for_updates, |record| {
+                        let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             // Терминальный исход, поставленный раньше (например
                             // «остановлено: нет прогресса»), не переписываем.
                             if record.status == "queued" || record.status == "running" {
@@ -2686,6 +2726,12 @@ fn start_download_claimed(
                                 record.error = Some("отменено".to_owned());
                             }
                         });
+                        // Пользовательская отмена уже отправила webhook из
+                        // cancel_download; watcher уведомляет только о
+                        // самостоятельной отмене со стороны библиотеки/пира.
+                        if changed {
+                            cancelled_by_watcher = true;
+                        }
                         break;
                     }
                     DownloadStatus::Failed(reason) => {
@@ -2729,7 +2775,12 @@ fn start_download_claimed(
             state_for_updates.trim_history(200);
             let _ = persist_state(&state_for_updates, &store_for_updates);
             if let Some(record) = state_for_updates.download(&id_for_updates) {
-                if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled") {
+                let terminal = match record.status.as_str() {
+                    "succeeded" | "failed" => true,
+                    "cancelled" => cancelled_by_watcher,
+                    _ => false,
+                };
+                if terminal {
                     dispatch_webhooks(&webhook_urls, &record);
                 }
             }
@@ -2752,31 +2803,47 @@ fn start_download_claimed(
     Ok(BeginOutcome::Created(id))
 }
 
-/// Медиана известных длительностей среди кандидатов; `None`, если их меньше
-/// трёх — двух мнений для «большинства» недостаточно.
-fn median_duration(hits: &[SearchHit]) -> Option<u32> {
-    let mut durations: Vec<u32> = hits.iter().filter_map(|hit| hit.attribs.duration).collect();
-    if durations.len() < 3 {
-        return None;
-    }
-    durations.sort_unstable();
-    Some(durations[durations.len() / 2])
-}
-
 /// Оставить кандидатов, чья длительность не расходится с медианой больше чем
-/// на 10 с; кандидаты без длительности не отсеиваются. Если после фильтра
-/// ничего не осталось — вернуть исходный список.
+/// на 10 с; кандидаты без длительности не отсеиваются. Медиана считается
+/// ВНУТРИ одного трека: на широком запросе вроде «Korn» выдача содержит разные
+/// песни, и общая медиана выкидывала бы целые треки, у которых просто другая
+/// длительность. Если после фильтра ничего не осталось — вернуть исходный
+/// список.
 fn veto_duration_outliers(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    use std::collections::HashMap;
+
     const DURATION_VETO_SECONDS: u32 = 10;
-    let Some(median) = median_duration(&hits) else {
+    let mut durations_by_track: HashMap<String, Vec<u32>> = HashMap::new();
+    for hit in &hits {
+        if let Some(duration) = hit.attribs.duration {
+            durations_by_track
+                .entry(crate::track::track_key(&hit.path))
+                .or_default()
+                .push(duration);
+        }
+    }
+    let medians: HashMap<String, u32> = durations_by_track
+        .into_iter()
+        .filter_map(|(key, mut durations)| {
+            if durations.len() < 3 {
+                return None;
+            }
+            durations.sort_unstable();
+            Some((key, durations[durations.len() / 2]))
+        })
+        .collect();
+    if medians.is_empty() {
         return hits;
-    };
+    }
     let filtered: Vec<SearchHit> = hits
         .iter()
         .filter(|hit| {
+            let Some(median) = medians.get(&crate::track::track_key(&hit.path)) else {
+                return true;
+            };
             hit.attribs
                 .duration
-                .is_none_or(|d| d.abs_diff(median) <= DURATION_VETO_SECONDS)
+                .is_none_or(|duration| duration.abs_diff(*median) <= DURATION_VETO_SECONDS)
         })
         .cloned()
         .collect();
@@ -3458,6 +3525,7 @@ fn cancel_download(
     client: &Client,
     state: &Arc<State>,
     store: &Store,
+    config: &Config,
     ask: &DeferredCancel,
 ) -> Result<(), String> {
     // ⛔ Сначала АТОМАРНО отбираем запись, и только потом трогаем библиотеку.
@@ -3492,6 +3560,9 @@ fn cancel_download(
         record.error = Some(label.to_owned());
     });
     persist_state(state, store)?;
+    if let Some(record) = state.download(&ask.id) {
+        dispatch_webhooks(&config.webhook_urls, &record);
+    }
     Ok(())
 }
 
