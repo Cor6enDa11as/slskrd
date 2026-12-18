@@ -813,23 +813,29 @@ impl Engine {
                         Some(run_shared.cancel.clone()),
                     )
                 };
-                match result {
-                    Ok(responses) => {
-                        let hits = responses
-                            .into_iter()
-                            .flat_map(response_hits)
-                            .collect::<Vec<_>>();
-                        let mut slot = run_shared.hits.lock().unwrap_or_else(|p| p.into_inner());
-                        *slot = hits;
-                    }
+                let final_hits = result.map(|responses| {
+                    responses
+                        .into_iter()
+                        .flat_map(response_hits)
+                        .collect::<Vec<_>>()
+                });
+                // ⛔ Итог и `done` публикуются под замком `hits`: поток опроса
+                // дописывает свежие ответы под тем же замком и только пока
+                // `done` не выставлен. Иначе он мог дописать уже учтённые
+                // ответы ПОСЛЕ финального списка — дубли в событии `done`.
+                let mut slot = run_shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+                match final_hits {
+                    Ok(hits) => *slot = hits,
                     Err(error) => {
-                        let mut slot = run_shared.error.lock().unwrap_or_else(|p| p.into_inner());
-                        *slot = Some(format!("search: {error}"));
+                        let mut failure =
+                            run_shared.error.lock().unwrap_or_else(|p| p.into_inner());
+                        *failure = Some(format!("search: {error}"));
                     }
                 }
                 run_shared
                     .done
                     .store(true, std::sync::atomic::Ordering::Release);
+                drop(slot);
             });
         if runner.is_err() {
             shared
@@ -2114,6 +2120,10 @@ fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchSh
                 .collect::<Vec<_>>();
             if !fresh.is_empty() {
                 let mut hits = shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+                // Финальный список уже на месте (см. runner): дописывать нечего.
+                if shared.done.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
                 hits.extend(fresh);
             }
             seen = count;
@@ -2728,7 +2738,6 @@ fn start_download_claimed(
     Ok(BeginOutcome::Created(id))
 }
 
-/// Поиск, выбор кандидата и старт загрузки — в потоке движка.
 /// Медиана известных длительностей среди кандидатов; `None`, если их меньше
 /// трёх — двух мнений для «большинства» недостаточно.
 fn median_duration(hits: &[SearchHit]) -> Option<u32> {
@@ -2764,6 +2773,7 @@ fn veto_duration_outliers(hits: Vec<SearchHit>) -> Vec<SearchHit> {
     }
 }
 
+/// Поиск, выбор кандидата и старт загрузки — в потоке движка.
 fn pick_and_start(
     client: &Client,
     state: &Arc<State>,
@@ -3120,6 +3130,15 @@ fn pump_queue(
                     break;
                 }
                 fail_start(state, store, &id, &error);
+                // ⛔ Watcher для этой записи так и не запустился, а webhook
+                // шлёт только он. Без этого загрузка из очереди, которую пир
+                // отклонил на старте (частый исход в Soulseek), завершалась
+                // для подписчика молча.
+                if let Some(record) = state.download(&id) {
+                    if record.status == "failed" {
+                        dispatch_webhooks(&config.webhook_urls, &record);
+                    }
+                }
             }
         }
     }
@@ -3221,9 +3240,28 @@ fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
     } else {
         format!("{host_port}:80")
     };
-    let mut stream =
-        std::net::TcpStream::connect(&address).map_err(|error| format!("connect: {error}"))?;
-    let timeout = Some(std::time::Duration::from_secs(5));
+    // ⛔ `TcpStream::connect` без таймаута ждёт недоступный хост минутами
+    // (повторы SYN ядра), и потоки webhook'ов копятся. Ждём не больше 5 с
+    // на каждый адрес, как и на запись/чтение.
+    let connect_timeout = std::time::Duration::from_secs(5);
+    let mut last_error = None;
+    let mut connected = None;
+    for socket_address in std::net::ToSocketAddrs::to_socket_addrs(address.as_str())
+        .map_err(|error| format!("resolve: {error}"))?
+    {
+        match std::net::TcpStream::connect_timeout(&socket_address, connect_timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let mut stream = connected.ok_or_else(|| match last_error {
+        Some(error) => format!("connect: {error}"),
+        None => "connect: адрес не найден".to_owned(),
+    })?;
+    let timeout = Some(connect_timeout);
     let _ = stream.set_write_timeout(timeout);
     let _ = stream.set_read_timeout(timeout);
     let head = format!(
