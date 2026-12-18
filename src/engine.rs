@@ -110,6 +110,18 @@ pub enum Command {
         folder: String,
         reply: tokio::sync::oneshot::Sender<Result<FolderOrder, String>>,
     },
+    /// Текущие аплоады (отдача файлов пирам): активные, завершённые и
+    /// ожидающие слота — порядок задаёт библиотека.
+    Uploads {
+        reply: tokio::sync::oneshot::Sender<Result<Vec<soulseek_rs::types::UploadInfo>, String>>,
+    },
+    /// Отменить отдачу файла (или, с `remove = true`, забыть завершённую запись).
+    CancelUpload {
+        user: String,
+        filename: String,
+        remove: bool,
+        reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
+    },
     Shutdown {
         reply: tokio::sync::oneshot::Sender<()>,
     },
@@ -893,6 +905,33 @@ impl Engine {
         caller.wait(rx).await
     }
 
+    /// Список аплоадов текущей сессии.
+    pub async fn uploads(&self) -> Result<Vec<soulseek_rs::types::UploadInfo>, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::Uploads { reply })?;
+        caller.wait(rx).await
+    }
+
+    /// Отменить отдачу файла или забыть завершённую запись.
+    pub async fn cancel_upload(
+        &self,
+        user: String,
+        filename: String,
+        remove: bool,
+    ) -> Result<bool, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(
+            &self.tx_urgent,
+            Command::CancelUpload {
+                user,
+                filename,
+                remove,
+                reply,
+            },
+        )?;
+        caller.wait(rx).await
+    }
+
     pub async fn shutdown(&self) -> Result<(), String> {
         self.shutdown_until(tokio::time::Instant::now() + COMMAND_MAX_WAIT)
             .await
@@ -1321,6 +1360,22 @@ fn run_engine(
                     .accept()
                     .and_then(|_guard| cancel_download(&client, &state, &store, &ask));
                 let _ = reply.send(result);
+            }
+            Command::Uploads { reply } => {
+                let _ = reply.send(Ok(client.uploads()));
+            }
+            Command::CancelUpload {
+                user,
+                filename,
+                remove,
+                reply,
+            } => {
+                let changed = if remove {
+                    client.remove_upload(&user, &filename)
+                } else {
+                    client.cancel_upload(&user, &filename)
+                };
+                let _ = reply.send(Ok(changed));
             }
             Command::Shutdown { .. } => unreachable!("handled before stale checks"),
         }
@@ -2822,6 +2877,12 @@ fn reject_command(command: Command, reason: String) {
             let _ = reply.send(Err(reason));
         }
         Command::Retry { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::Uploads { reply } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::CancelUpload { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
         Command::Shutdown { .. } => {} // never acknowledge a rejected shutdown as completed

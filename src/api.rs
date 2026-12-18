@@ -174,6 +174,8 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/downloads/:id", delete(cancel_download))
         .route("/api/downloads/:id/retry", post(retry_download))
         .route("/api/searches", post(search))
+        .route("/api/uploads", get(uploads_list).delete(uploads_cancel))
+        .route("/api/metrics", get(metrics))
         .route("/api/fetch", post(fetch))
         .route("/api/users/:name/folders", get(user_folders))
         .route(
@@ -295,6 +297,142 @@ fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({"error": "требуется токен API"})),
+    )
+        .into_response()
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct UploadQuery {
+    username: String,
+    filename: String,
+    #[serde(default)]
+    remove: bool,
+}
+
+fn upload_status_fields(
+    info: &soulseek_rs::types::UploadInfo,
+) -> (&'static str, Option<u32>, Option<&str>) {
+    use soulseek_rs::types::UploadStatus;
+    match &info.status {
+        UploadStatus::Queued(place) => ("queued", Some(*place), None),
+        UploadStatus::InProgress => ("in_progress", None, None),
+        UploadStatus::Completed => ("completed", None, None),
+        UploadStatus::Cancelled => ("cancelled", None, None),
+        UploadStatus::Failed(reason) => ("failed", None, Some(reason.as_str())),
+    }
+}
+
+/// `GET /api/uploads` — кто сейчас качает у нас (и кто ждёт слота).
+async fn uploads_list(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.uploads().await {
+        Ok(list) => {
+            let uploads: Vec<_> = list
+                .iter()
+                .map(|info| {
+                    let (status, queue_position, error) = upload_status_fields(info);
+                    json!({
+                        "username": info.username,
+                        "filename": info.filename,
+                        "size": info.size,
+                        "bytes_sent": info.bytes_sent,
+                        "status": status,
+                        "queue_position": queue_position,
+                        "error": error,
+                        "speed_bytes_per_sec": info.speed_bytes_per_sec,
+                    })
+                })
+                .collect();
+            Json(json!({"uploads": uploads})).into_response()
+        }
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error, "code": "uploads_unavailable", "retryable": true})),
+        )
+            .into_response(),
+    }
+}
+
+/// `DELETE /api/uploads?username=&filename=&remove=` — остановить отдачу
+/// (`remove=false`) или забыть завершённую запись (`remove=true`).
+async fn uploads_cancel(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state
+        .engine
+        .cancel_upload(query.username.clone(), query.filename.clone(), query.remove)
+        .await
+    {
+        Ok(true) => {
+            Json(json!({"cancelled": !query.remove, "removed": query.remove})).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "upload not found", "code": "not_found", "retryable": false})),
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": error, "code": "uploads_unavailable", "retryable": true})),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/metrics` — минимальный Prometheus text экспозишн без зависимостей.
+async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let downloads = state.engine.state.downloads();
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for record in &downloads {
+        *counts.entry(record.status.clone()).or_default() += 1;
+    }
+    let mut text = String::new();
+    let mut gauge = |name: &str, value: String| {
+        text.push_str(&format!("# TYPE {name} gauge\n{name} {value}\n"));
+    };
+    gauge(
+        "slskrd_uptime_seconds",
+        state.engine.uptime_seconds().to_string(),
+    );
+    gauge(
+        "slskrd_active_downloads",
+        state.engine.state.active_count().to_string(),
+    );
+    gauge(
+        "slskrd_max_active_downloads",
+        state.engine.state.max_active().to_string(),
+    );
+    gauge(
+        "slskrd_pending_downloads",
+        state.engine.state.pending_len().to_string(),
+    );
+    gauge("slskrd_history_total", downloads.len().to_string());
+    gauge(
+        "slskrd_degraded",
+        u8::from(state.engine.persistence_error().is_some()).to_string(),
+    );
+    text.push_str("# TYPE slskrd_downloads_total gauge\n");
+    for (status, n) in counts {
+        text.push_str(&format!(
+            "slskrd_downloads_total{{status=\"{status}\"}} {n}\n"
+        ));
+    }
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
     )
         .into_response()
 }
