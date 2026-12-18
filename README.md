@@ -140,7 +140,8 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 |--------|------|---------|
 | GET | `/api/status` | version, active downloads, last error |
 | GET | `/api/config` | config without secrets |
-| POST | `/api/searches` | `{"query": "..."}` → matching files |
+| POST | `/api/searches` | `{"query": "..."}` → matching files (blocking until the search window ends) |
+| GET | `/api/searches/stream?query=...` | Server-Sent Events: `event: results` (`complete:false`) as peers answer, then `event: done` (`complete:true`) or `event: error`; same `limit`/`dedupe`/`lossless_only`/`free_slot_only`/`timeout_seconds` filters |
 | POST | `/api/downloads` | `{"user": "...", "remotePath": "...", "size": 0, "attribs": {...}}` |
 | POST | `/api/downloads` | `{"remotePath": "korn freak on a leash", "want_lossless": true}` — auto-pick a peer |
 | GET | `/api/downloads` | all downloads (each record carries `attribs`: bitrate/duration/vbr/sample_rate/bit_depth from the peer when known) |

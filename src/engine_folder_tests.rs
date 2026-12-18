@@ -141,7 +141,7 @@ fn folder_file_none_attributes_are_absent_in_json() {
 /// свежий (ревью Qwen).
 #[test]
 fn wait_peer_listing_drains_before_request() {
-    let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
+    let client = Client::with_settings(ClientSettings::new("offline", "unused"));
     let control = WorkerControl::default();
     let operation = Operation {
         control: &control,
@@ -150,7 +150,7 @@ fn wait_peer_listing_drains_before_request() {
     let drains = std::cell::Cell::new(0usize);
     let seen_at_request = std::cell::Cell::new(None::<usize>);
     let result = wait_peer_listing(
-        &mut client,
+        &client,
         |_c| {
             seen_at_request.set(Some(drains.get()));
             Err("стоп".into())
@@ -177,7 +177,7 @@ fn wait_peer_listing_drains_before_request() {
 /// результат приходит только из новой пары «запрос → take».
 #[test]
 fn wait_peer_listing_discards_drained_stale_answer() {
-    let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
+    let client = Client::with_settings(ClientSettings::new("offline", "unused"));
     let control = WorkerControl::default();
     let operation = Operation {
         control: &control,
@@ -195,7 +195,7 @@ fn wait_peer_listing_discards_drained_stale_answer() {
         }]),
     ]);
     let result = wait_peer_listing(
-        &mut client,
+        &client,
         |_| Ok(()),
         |_c| scripted.borrow_mut().remove(0),
         "peer",

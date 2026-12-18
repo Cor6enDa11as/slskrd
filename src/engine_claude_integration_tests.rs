@@ -84,8 +84,8 @@ fn retry_sync_failures_are_linked_persisted_and_duplicate_peers_do_not_eat_budge
             Ok(hits)
         }))
     });
-    let mut client = f.client();
-    let result = retry_download(&mut client, &f.state, &f.store, &f.config, "parent");
+    let client = f.client();
+    let result = retry_download(&client, &f.state, &f.store, &f.config, "parent");
     SEARCH.with(|hook| *hook.borrow_mut() = None);
     assert!(result.is_err());
     assert!(client.get_all_downloads().is_empty());
@@ -126,8 +126,8 @@ fn retry_reused_foreign_id_keeps_ancestry_and_query() {
     f.store.save_state(&f.state).unwrap();
     let before = serde_json::to_value(f.state.download("foreign").unwrap()).unwrap();
     SEARCH.with(|hook| *hook.borrow_mut() = Some(Box::new(|| Ok(vec![hit()]))));
-    let mut client = f.client();
-    let id = retry_download(&mut client, &f.state, &f.store, &f.config, "parent").unwrap();
+    let client = f.client();
+    let id = retry_download(&client, &f.state, &f.store, &f.config, "parent").unwrap();
     SEARCH.with(|hook| *hook.borrow_mut() = None);
     assert_eq!(id, "foreign");
     assert_eq!(
@@ -146,15 +146,15 @@ fn retry_old_parent_returns_active_family_member_without_new_attempt() {
     f.state
         .update_download("parent", |r| r.status = "failed".into());
     SEARCH.with(|hook| *hook.borrow_mut() = Some(Box::new(|| Ok(vec![hit()]))));
-    let mut client = f.client();
-    let child = retry_download(&mut client, &f.state, &f.store, &f.config, "parent").unwrap();
+    let client = f.client();
+    let child = retry_download(&client, &f.state, &f.store, &f.config, "parent").unwrap();
     let count = f.state.downloads().len();
     // Reuse must precede searching/filtering even when every hit would be
     // an already attempted peer (or the network search is unavailable).
     SEARCH.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(|| panic!("search on accepted retry family")))
     });
-    let reused = retry_download(&mut client, &f.state, &f.store, &f.config, "parent").unwrap();
+    let reused = retry_download(&client, &f.state, &f.store, &f.config, "parent").unwrap();
     assert_eq!(reused, child);
     assert_eq!(f.state.downloads().len(), count);
     assert_eq!(f.state.pending_snapshot().len(), 1);
@@ -165,13 +165,13 @@ fn retry_old_parent_returns_active_family_member_without_new_attempt() {
         r.created_at = 1;
     });
     assert_eq!(
-        retry_download(&mut client, &f.state, &f.store, &f.config, "parent").unwrap(),
+        retry_download(&client, &f.state, &f.store, &f.config, "parent").unwrap(),
         child
     );
     f.state.update_download("parent", |r| r.created_at = 100);
     f.state.trim_history(2);
     assert!(f.state.download(&child).is_none());
-    let error = retry_download(&mut client, &f.state, &f.store, &f.config, "parent").unwrap_err();
+    let error = retry_download(&client, &f.state, &f.store, &f.config, "parent").unwrap_err();
     SEARCH.with(|hook| *hook.borrow_mut() = None);
     assert!(error.contains("семейство уже завершено успешно"));
     assert_eq!(f.state.downloads().len(), 2);
@@ -216,8 +216,8 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
             ])
         }))
     });
-    let mut client = f.client();
-    let id = retry_download(&mut client, &f.state, &f.store, &f.config, "original").unwrap();
+    let client = f.client();
+    let id = retry_download(&client, &f.state, &f.store, &f.config, "original").unwrap();
     SEARCH.with(|hook| *hook.borrow_mut() = None);
     let record = f.state.download(&id).unwrap();
     assert_eq!(record.user, "correct");
