@@ -2045,6 +2045,7 @@ fn start_download_claimed(
     let download_dir = transfer_dir;
     // Корень v0-стейджинга: поток watcher'а переносит туда готовый файл.
     let v0_root = config.v0_download_dir.clone();
+    let webhook_urls = config.webhook_urls.clone();
     let store_for_updates = store.clone();
     std::thread::Builder::new()
         .name("slskrd-dl".to_owned())
@@ -2211,6 +2212,11 @@ fn start_download_claimed(
             // Терминальный исход: всегда фиксируем на диск и подрезаем историю.
             state_for_updates.trim_history(200);
             let _ = persist_state(&state_for_updates, &store_for_updates);
+            if let Some(record) = state_for_updates.download(&id_for_updates) {
+                if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled") {
+                    dispatch_webhooks(&webhook_urls, &record);
+                }
+            }
         })
         .map_err(|error| {
             // No watcher means nobody can account for this transfer: stop it
@@ -2663,6 +2669,85 @@ pub const RECONNECT_PER_MINUTE: usize = 60;
 /// минуту — без потолка он рос бы неограниченно. Старые имена всё равно
 /// протухли: их акторы уже отпущены или уйдут сами.
 pub const BACKLOG_MAX: usize = 500;
+
+/// Отправить webhook-уведомление о терминальном исходе загрузки.
+///
+/// Поддерживается `http://` (без TLS) — для HTTPS поставьте перед приёмником
+/// локальный прокси или проксирующий endpoint. Каждый вызов идёт в отдельном
+/// потоке, чтобы недоступный приёмник не задерживал движок.
+fn dispatch_webhooks(urls: &[String], record: &DownloadRecord) {
+    if urls.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "event": "download_finished",
+        "status": record.status,
+        "id": record.id,
+        "user": record.user,
+        "remote_path": record.remote_path,
+        "bytes_downloaded": record.bytes_downloaded,
+        "size": record.size,
+        "local_path": record.local_path,
+        "error": record.error,
+    })
+    .to_string();
+    for url in urls {
+        let url = url.clone();
+        let payload = payload.clone();
+        let _ = std::thread::Builder::new()
+            .name("slskrd-webhook".to_owned())
+            .spawn(move || {
+                if let Err(error) = post_json_http(&url, payload.as_bytes()) {
+                    warn!("webhook {url}: {error}");
+                }
+            });
+    }
+}
+
+fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "только http:// webhook-и поддерживаются".to_owned())?;
+    let (host_port, path) = match rest.split_once('/') {
+        Some((host, tail)) => (host, format!("/{tail}")),
+        None => (rest, "/".to_owned()),
+    };
+    if host_port.is_empty() {
+        return Err("пустой хост".to_owned());
+    }
+    let address = if host_port.contains(':') {
+        host_port.to_owned()
+    } else {
+        format!("{host_port}:80")
+    };
+    let mut stream =
+        std::net::TcpStream::connect(&address).map_err(|error| format!("connect: {error}"))?;
+    let timeout = Some(std::time::Duration::from_secs(5));
+    let _ = stream.set_write_timeout(timeout);
+    let _ = stream.set_read_timeout(timeout);
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|error| format!("write: {error}"))?;
+    let mut status_line = [0u8; 64];
+    let read = stream.read(&mut status_line).unwrap_or(0);
+    let text = String::from_utf8_lossy(&status_line[..read]);
+    let code = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        Err(format!("HTTP {code}"))
+    }
+}
 
 /// Список пиров, которых надо переспросить, чтобы отпустить их потоки.
 ///
