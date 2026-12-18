@@ -1,6 +1,6 @@
 [package]
 name = "slskrd"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 rust-version = "1.91"
 description = "A small Soulseek daemon with an HTTP API, built on soulseek-rs-lib"
