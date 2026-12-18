@@ -31,6 +31,7 @@ fn remote_queue_snapshot_requires_confirmed_position_and_matching_transfer() {
         status: DownloadStatus::Queued,
         sender,
         queue_position: None,
+        attribs: crate::state::AudioAttribs::default(),
         metadata: Default::default(),
     };
     observe_remote_queue(&state, &download);

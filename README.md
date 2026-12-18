@@ -141,15 +141,15 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | GET | `/api/status` | version, active downloads, last error |
 | GET | `/api/config` | config without secrets |
 | POST | `/api/searches` | `{"query": "..."}` → matching files |
-| POST | `/api/downloads` | `{"user": "...", "remotePath": "...", "size": 0}` |
+| POST | `/api/downloads` | `{"user": "...", "remotePath": "...", "size": 0, "attribs": {...}}` |
 | POST | `/api/downloads` | `{"remotePath": "korn freak on a leash", "want_lossless": true}` — auto-pick a peer |
-| GET | `/api/downloads` | all downloads |
+| GET | `/api/downloads` | all downloads (each record carries `attribs`: bitrate/duration/vbr/sample_rate/bit_depth from the peer when known) |
 | GET | `/api/downloads/{id}` | one download |
 | DELETE | `/api/downloads/{id}` | cancel an active download (finished records are refused) |
 | DELETE | `/api/downloads/{id}?files=true` | delete a finished record; `files=false` keeps the download directory |
 | POST | `/api/downloads/delete` | `{"ids": [...]}` or `{"all": true, "status": "failed"}` — batch delete records (and their directories unless `files:false`) |
 | GET | `/api/users/{name}/folders` | peer catalog: every directory of the browse listing (full tree), file counts, total bytes |
-| GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration) |
+| GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration/vbr/sample rate/bit depth) |
 | POST | `/api/users/{name}/folder-order` | `{"folder": "..."}` — queue every audio file of the folder |
 
 Browse-family calls wait for the peer until `browse_timeout_seconds` (default 90) and

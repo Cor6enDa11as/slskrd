@@ -13,8 +13,8 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::state::{
-    BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile, FolderOrder, SearchHit,
-    State,
+    AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile,
+    FolderOrder, SearchHit, State,
 };
 use crate::store::Store;
 
@@ -65,6 +65,8 @@ pub enum Command {
         destination: Option<String>,
         /// Батч `/api/v0/transfers/downloads/batches` (для `batchId` в прогрессе).
         batch_id: Option<String>,
+        /// Метаданные выбранного кандидата (если клиент их знает).
+        attribs: AudioAttribs,
         reply: tokio::sync::oneshot::Sender<Result<String, String>>,
     },
     /// Повторить проваленную загрузку с другим пиром.
@@ -457,6 +459,7 @@ mod resume_discovery_tests {
             destination: None,
             batch_id: None,
             queue_position: None,
+            attribs: crate::state::AudioAttribs::default(),
         }
     }
 
@@ -777,7 +780,20 @@ impl Engine {
         remote_path: String,
         size: u64,
     ) -> Result<String, String> {
-        self.download_to(user, remote_path, size, None, None).await
+        self.download_to_attribs(user, remote_path, size, None, None, AudioAttribs::default())
+            .await
+    }
+
+    /// То же, но с метаданными выбранного файла (из поиска/каталога).
+    pub async fn download_with_attribs(
+        &self,
+        user: String,
+        remote_path: String,
+        size: u64,
+        attribs: AudioAttribs,
+    ) -> Result<String, String> {
+        self.download_to_attribs(user, remote_path, size, None, None, attribs)
+            .await
     }
 
     /// То же, но с slskd-совместимым стейджингом: файл после приёмки
@@ -791,6 +807,26 @@ impl Engine {
         destination: Option<String>,
         batch_id: Option<String>,
     ) -> Result<String, String> {
+        self.download_to_attribs(
+            user,
+            remote_path,
+            size,
+            destination,
+            batch_id,
+            AudioAttribs::default(),
+        )
+        .await
+    }
+
+    async fn download_to_attribs(
+        &self,
+        user: String,
+        remote_path: String,
+        size: u64,
+        destination: Option<String>,
+        batch_id: Option<String>,
+        attribs: AudioAttribs,
+    ) -> Result<String, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let caller = self.enqueue(
             &self.tx_urgent,
@@ -800,6 +836,7 @@ impl Engine {
                 size,
                 destination,
                 batch_id,
+                attribs,
                 reply,
             },
         )?;
@@ -1291,6 +1328,7 @@ fn run_engine(
                 size,
                 destination,
                 batch_id,
+                attribs,
                 reply,
             } => {
                 match start_download(
@@ -1301,6 +1339,7 @@ fn run_engine(
                     &user,
                     &remote_path,
                     size,
+                    attribs,
                     destination.as_deref(),
                     batch_id.as_deref(),
                     false,
@@ -1411,22 +1450,30 @@ fn join_peer_path(folder: &str, file: &str) -> String {
 }
 
 /// Vendor-каталоги → DTO наружу. Атрибуты кодов: 0 битрейт (кбит/с),
-/// 1 длительность (с) — прочие нас не интересуют.
+/// 1 длительность (с), 2 VBR, 4 частота (Гц), 5 разрядность (бит).
+fn folder_file_from_entry(file: soulseek_rs::SharedFileEntry) -> FolderFile {
+    let mut attributes = std::collections::HashMap::new();
+    for (code, value) in &file.attributes {
+        attributes.insert(*code, *value);
+    }
+    let attribs = AudioAttribs::from_protocol_attribs(&attributes);
+    FolderFile {
+        name: file.name,
+        size: file.size,
+        bitrate_kbps: attribs.bitrate,
+        duration_seconds: attribs.duration,
+        vbr: attribs.vbr,
+        sample_rate_hz: attribs.sample_rate,
+        bit_depth: attribs.bit_depth,
+    }
+}
+
 fn folder_entries(directories: Vec<soulseek_rs::SharedDirectory>) -> Vec<FolderEntry> {
     directories
         .into_iter()
         .map(|dir| FolderEntry {
             name: dir.name,
-            files: dir
-                .files
-                .into_iter()
-                .map(|file| FolderFile {
-                    bitrate_kbps: file.attribute(0),
-                    duration_seconds: file.attribute(1),
-                    name: file.name,
-                    size: file.size,
-                })
-                .collect(),
+            files: dir.files.into_iter().map(folder_file_from_entry).collect(),
         })
         .collect()
 }
@@ -1483,12 +1530,7 @@ fn folder_entry_from_dirs(
     let mut files = Vec::new();
     for dir in directories {
         for file in dir.files {
-            files.push(FolderFile {
-                bitrate_kbps: file.attribute(0),
-                duration_seconds: file.attribute(1),
-                name: file.name,
-                size: file.size,
-            });
+            files.push(folder_file_from_entry(file));
         }
     }
     FolderEntry {
@@ -1626,7 +1668,18 @@ fn order_folder_with_listing(
         // download_ids; переиспользованное — только already_active. Read-only
         // find_active перед вызовом убран: тот же предикат, что и дедуп.
         let outcome = start_download_outcome(
-            client, state, store, config, user, &full_path, file.size, None, None, false, operation,
+            client,
+            state,
+            store,
+            config,
+            user,
+            &full_path,
+            file.size,
+            file.audio_attribs(),
+            None,
+            None,
+            false,
+            operation,
         );
         match outcome {
             Ok(BeginOutcome::Created(id)) => {
@@ -1751,6 +1804,7 @@ fn start_download(
     user: &str,
     remote_path: &str,
     size: u64,
+    attribs: AudioAttribs,
     destination: Option<&str>,
     batch_id: Option<&str>,
     defer: bool,
@@ -1766,6 +1820,7 @@ fn start_download(
         user,
         remote_path,
         size,
+        attribs,
         destination,
         batch_id,
         defer,
@@ -1786,6 +1841,7 @@ fn start_download_outcome(
     user: &str,
     remote_path: &str,
     size: u64,
+    attribs: AudioAttribs,
     destination: Option<&str>,
     batch_id: Option<&str>,
     defer: bool,
@@ -1799,6 +1855,7 @@ fn start_download_outcome(
         user,
         remote_path,
         size,
+        attribs,
         defer,
         None,
         None,
@@ -1825,6 +1882,7 @@ fn start_download_claimed(
     user: &str,
     remote_path: &str,
     size: u64,
+    attribs: AudioAttribs,
     defer: bool,
     existing: Option<String>,
     query: Option<&str>,
@@ -1924,7 +1982,7 @@ fn start_download_claimed(
     // ⛔ `batch_id` переиспользованной записи раньше не заполнялся вовсе, и
     // восстановление после 409 не находило файл (`GET transfers/downloads`
     // ищет по filename+batchId). Проставляем новый id, если своего нет.
-    if destination.is_some() || batch_id.is_some() {
+    if destination.is_some() || batch_id.is_some() || !attribs.is_empty() {
         state.update_download(&id, |record| {
             if let Some(destination) = destination {
                 if record.destination.is_none() {
@@ -1936,6 +1994,7 @@ fn start_download_claimed(
                     record.batch_id = Some(batch_id.to_owned());
                 }
             }
+            record.attribs.fill_missing(&attribs);
         });
     }
     if defer {
@@ -2340,6 +2399,7 @@ fn pick_and_start(
             &candidate.user,
             &candidate.path,
             candidate.size,
+            candidate.attribs,
             false,
             None,
             Some(query),
@@ -2601,6 +2661,7 @@ fn pump_queue(
             &user,
             &remote_path,
             size,
+            AudioAttribs::default(),
             false,
             Some(id.clone()),
             None,
@@ -3084,6 +3145,7 @@ fn retry_download_guarded(
             &candidate.user,
             &candidate.path,
             candidate.size,
+            candidate.attribs,
             false,
             None,
             Some(&query),

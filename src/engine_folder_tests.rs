@@ -35,7 +35,7 @@ fn folder_entries_maps_attributes_by_code() {
             SharedFileEntry {
                 name: "1-01 Blind.flac".into(),
                 size: 32_373_872,
-                attributes: vec![(1, 268), (0, 1028)],
+                attributes: vec![(1, 268), (0, 1028), (2, 0), (4, 44_100), (5, 16)],
             },
             SharedFileEntry {
                 name: "cover.jpg".into(),
@@ -52,8 +52,24 @@ fn folder_entries_maps_attributes_by_code() {
     assert_eq!(folder.files[0].size, 32_373_872);
     assert_eq!(folder.files[0].bitrate_kbps, Some(1028));
     assert_eq!(folder.files[0].duration_seconds, Some(268));
+    assert_eq!(folder.files[0].vbr, Some(false));
+    assert_eq!(folder.files[0].sample_rate_hz, Some(44_100));
+    assert_eq!(folder.files[0].bit_depth, Some(16));
+    assert_eq!(
+        folder.files[0].audio_attribs(),
+        crate::state::AudioAttribs {
+            bitrate: Some(1028),
+            duration: Some(268),
+            vbr: Some(false),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+        }
+    );
     assert_eq!(folder.files[1].bitrate_kbps, None);
     assert_eq!(folder.files[1].duration_seconds, None);
+    assert_eq!(folder.files[1].vbr, None);
+    assert_eq!(folder.files[1].sample_rate_hz, None);
+    assert_eq!(folder.files[1].bit_depth, None);
 }
 
 /// Не-аудиофайлы папки в заказ не идут: счётчик `total_files` считает всё,
@@ -89,6 +105,9 @@ fn folder_file_none_attributes_are_absent_in_json() {
         size: 1,
         bitrate_kbps: None,
         duration_seconds: None,
+        vbr: None,
+        sample_rate_hz: None,
+        bit_depth: None,
     };
     let json = serde_json::to_value(&none).unwrap();
     assert!(
@@ -104,10 +123,16 @@ fn folder_file_none_attributes_are_absent_in_json() {
         size: 1,
         bitrate_kbps: Some(320),
         duration_seconds: Some(187),
+        vbr: Some(true),
+        sample_rate_hz: Some(44_100),
+        bit_depth: Some(16),
     };
     let json = serde_json::to_value(&some).unwrap();
     assert_eq!(json["bitrate_kbps"], 320);
     assert_eq!(json["duration_seconds"], 187);
+    assert_eq!(json["vbr"], true);
+    assert_eq!(json["sample_rate_hz"], 44_100);
+    assert_eq!(json["bit_depth"], 16);
 }
 
 /// Дренаж прошлого ответа обязан случиться ДО отправки нового запроса:
