@@ -160,6 +160,7 @@
   <nav class="tabs" aria-label="sections">
     <button data-tab="downloads" class="active">Downloads</button>
     <button data-tab="search">Search</button>
+    <button data-tab="peers">Peers</button>
   </nav>
   <button class="theme-btn" id="theme-btn" title="theme">◐</button>
 </header>
@@ -208,6 +209,21 @@
         <tbody id="search-rows"></tbody>
       </table>
       <div class="empty" id="search-empty" hidden>no results</div>
+    </div>
+  </section>
+
+  <!-- ПИРЫ: репутация и баны -->
+  <section id="tab-peers" class="tab-page" hidden>
+    <div class="toolbar">
+      <label class="check"><input type="checkbox" id="peers-banned-only"> banned only</label>
+      <span class="meta" id="peers-note">loading…</span>
+    </div>
+    <div class="panel" style="padding:0 16px;">
+      <table>
+        <thead><tr><th>peer</th><th class="num">attempts</th><th class="num">ok</th><th class="num">fail</th><th class="num">corrupt</th><th class="num">success</th><th class="num">avg speed</th><th>state</th><th></th></tr></thead>
+        <tbody id="peer-rows"></tbody>
+      </table>
+      <div class="empty" id="peers-empty" hidden>no peers recorded yet</div>
     </div>
   </section>
 </main>
@@ -266,7 +282,7 @@ document.getElementById("theme-btn").addEventListener("click", () => {
 // ---------- вкладки ----------
 let activeTab = null;
 function showTab(name) {
-  if (!["downloads", "search"].includes(name)) name = "downloads";
+  if (!["downloads", "search", "peers"].includes(name)) name = "downloads";
   if (activeTab === name) return; // повторный вызов (эхо от установки hash) — без новых запросов
   activeTab = name;
   document.querySelectorAll(".tab-page").forEach((s) => s.hidden = s.id !== "tab-" + name);
@@ -275,6 +291,7 @@ function showTab(name) {
   if (location.hash !== "#" + name) location.hash = name;
   lastData = ""; // свежая перерисовка после смены вкладки
   if (name === "search") document.getElementById("search-query").focus();
+  if (name === "peers") loadPeers();
 }
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 // Навигация мышью: у кнопок нет встроенных действий, hashchange от клика не срабатывает.
@@ -629,6 +646,54 @@ searchBest.addEventListener("click", async () => {
     showTab("downloads");
   } catch (err) { toast("auto-pick failed: " + failText(err), "bad"); }
   finally { searchBest.disabled = false; }
+});
+
+// ---------- пиры: репутация и баны ----------
+const peersBannedOnly = document.getElementById("peers-banned-only");
+const peersNote = document.getElementById("peers-note");
+const peerRows = document.getElementById("peer-rows");
+
+async function loadPeers() {
+  try {
+    const r = await api("/api/peers?limit=500" + (peersBannedOnly.checked ? "&banned_only=true" : ""));
+    peersNote.textContent = `${r.returned} of ${r.total} peers · ${r.banned} banned` + (r.truncated ? " · truncated" : "");
+    peerRows.innerHTML = (r.peers || []).map((p) => {
+      const rate = p.success_rate == null ? "—" : Math.round(p.success_rate * 100) + "%";
+      const action = p.banned
+        ? `<button class="ghost ok" data-peer-act="unban" data-user="${esc(p.user)}">unban</button>`
+        : `<button class="ghost danger" data-peer-act="ban" data-user="${esc(p.user)}">ban</button>`;
+      const state = p.banned ? `banned: ${esc(p.ban_reason || "")}` : "ok";
+      return `<tr><td class="mono">${esc(p.user)}</td>
+        <td class="num">${p.attempts ?? 0}</td><td class="num">${p.succeeded ?? 0}</td>
+        <td class="num">${p.failed ?? 0}</td><td class="num">${p.corrupt ?? 0}</td>
+        <td class="num">${rate}</td><td class="num">${fmtSpeed(p.avg_speed_bps)}</td>
+        <td>${state}</td><td>${action}</td></tr>`;
+    }).join("");
+    document.getElementById("peers-empty").hidden = (r.returned ?? 0) > 0;
+  } catch (err) {
+    peersNote.textContent = "peers failed: " + failText(err);
+  }
+}
+
+peersBannedOnly.addEventListener("change", loadPeers);
+peerRows.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-peer-act]");
+  if (!btn) return;
+  const user = btn.dataset.user;
+  try {
+    if (btn.dataset.peerAct === "ban") {
+      const reason = prompt("Ban " + user + " — reason:", "manual ban");
+      if (reason === null) return;
+      await api("/api/peers/" + encodeURIComponent(user) + "/ban", {
+        method: "POST", body: JSON.stringify({ reason }),
+      });
+      toast("peer banned: " + user, "ok");
+    } else {
+      await api("/api/peers/" + encodeURIComponent(user) + "/ban", { method: "DELETE" });
+      toast("peer unbanned: " + user, "ok");
+    }
+    loadPeers();
+  } catch (err) { toast("peer action failed: " + failText(err), "bad"); }
 });
 
 // ---------- статус ----------
