@@ -1728,13 +1728,13 @@ impl State {
         if inner.finalizing.contains(id) {
             return (CancelOutcome::AlreadyFinished, false);
         }
+        let was_queued = inner.pending.iter().any(|entry| entry.0 == id);
         let Some(record) = inner.downloads.get_mut(id) else {
             return (CancelOutcome::NotFound, false);
         };
         if !matches!(record.status.as_str(), "running" | "queued" | "paused") {
             return (CancelOutcome::AlreadyFinished, false);
         }
-        let was_queued = inner.pending.iter().any(|entry| entry.0 == id);
         record.status = "cancelled".to_owned();
         record.error = Some(error);
         inner.pending.retain(|entry| entry.0 != id);
