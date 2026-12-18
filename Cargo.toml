@@ -3,6 +3,7 @@ name = "slskrd"
 version = "0.4.2"
 edition = "2021"
 rust-version = "1.91"
+authors = ["Dima <Cor6enDa11as@users.noreply.github.com>", "Hermes Agent (Nous Research)"]
 description = "A small Soulseek daemon with an HTTP API, built on soulseek-rs-lib"
 license = "MIT"
 repository = "https://github.com/Cor6enDa11as/slskrd"

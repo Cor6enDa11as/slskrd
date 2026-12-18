@@ -21,6 +21,8 @@ peer reputation and bans, an HTTP/SSE API, a built-in status page, and an option
 
 ![slskrd live search](docs/screenshots/search.png)
 
+![slskrd peer reputation](docs/screenshots/peers.png)
+
 ## What it can do
 
 - **Search the network.** Blocking JSON search (`POST /api/searches`) and live SSE
@@ -341,21 +343,6 @@ v0_download_dir = "/srv/slskd-staging"
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | Peer queue place as a JSON number; `404` when not known |
 | GET | `/api/v0/users/{username}/status` | `{"presence":"Online"}` |
 
-Deliberate differences from real slskd:
-
-- searches share one engine worker and run sequentially; each completes with
-  `state: "Completed, TimedOut"` when its search window closes;
-- transfers are not retried inside one transfer: a failure ends immediately as
-  `Completed, Errored`, and `options` advertises `transfers.download.retry.attempts = 1`
-  so the client can pick another source;
-- peer queue position is reported only when the peer has actually told us; otherwise the
-  position endpoint answers `404` rather than inventing a number;
-- `users/{username}/status` answers `Online`: presence is not tracked, so an offline or
-  busy peer shows up as a failed transfer with its reason;
-- audio attributes in search responses (`bitRate`, `length`, `sampleRate`, `bitDepth`,
-  `isVariableBitRate`) are taken from the peer's reply when present and are `null` /
-  `false` when the peer did not send them.
-
 ## Shared paths and audio metadata
 
 Shared roots with equal names receive unique numbered suffixes; natural names such as
@@ -468,9 +455,14 @@ documented in [mcp/README.md](mcp/README.md).
 
 **Beta.** The daemon runs in a personal production setup, but the API surface is
 intentionally small and interfaces may change before 1.0. Known limits are documented in
-the relevant sections above: Unix only, slskd compatibility differences, temporary
-peer-thread spikes during concurrent searches, no live SIGKILL/power-loss proof yet, and
-no manifest checksum for partial contents.
+the relevant sections above: Unix only, the slskd-compatible API covers a subset,
+temporary peer-thread spikes during concurrent searches, no live SIGKILL/power-loss proof
+yet, and no manifest checksum for partial contents.
+
+## Authors
+
+- **Dima** ([@Cor6enDa11as](https://github.com/Cor6enDa11as)) — author, maintainer
+- **Hermes Agent** ([Nous Research](https://nousresearch.com)) — co-developer
 
 ## License
 
