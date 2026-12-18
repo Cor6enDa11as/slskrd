@@ -3,7 +3,10 @@
 //! Здесь нет сети: модуль — чистая структура в памяти плюс несколько правил,
 //! которые легко нарушить незаметно (и которые мы уже нарушили однажды).
 
-use slskrd::state::{DownloadRecord, State};
+use slskrd::state::{
+    CancelOutcome, DownloadRecord, PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome,
+    State, DEFAULT_PRIORITY,
+};
 
 fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
     DownloadRecord {
@@ -14,6 +17,7 @@ fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
         expected_size: 1_000,
         transfer_size: Some(1_000),
         status: status.to_owned(),
+        priority: 5,
         bytes_downloaded: 0,
         local_path: None,
         error: None,
@@ -280,4 +284,156 @@ fn remote_queue_position_is_stored_and_cleared_on_progress() {
     assert_eq!(state.download("q1").unwrap().queue_position, Some(3));
     state.note_progress("q1", 1024);
     assert_eq!(state.download("q1").unwrap().queue_position, None);
+}
+
+#[test]
+fn priority_defaults_to_middle_and_orders_queue() {
+    let state = State::default();
+    state.set_max_active(1);
+    for id in ["p1", "p2", "p3"] {
+        state.put_download(record(id, "queued", 1));
+        state.push_pending(id.into(), "peer".into(), format!("{id}.flac"), 10);
+    }
+    assert_eq!(
+        state.download("p1").unwrap().priority,
+        DEFAULT_PRIORITY,
+        "старая запись без поля priority получает значение по умолчанию"
+    );
+    assert_eq!(state.set_priority("p2", 9), PriorityOutcome::Updated(9));
+    assert_eq!(state.set_priority("p3", 9), PriorityOutcome::Updated(9));
+    // p2 и p3 выше p1; между равными приоритетами сохраняется FIFO.
+    assert_eq!(state.take_pending_for_slot().unwrap().0, "p2");
+    state.update_download("p2", |r| r.status = "succeeded".into());
+    assert_eq!(state.take_pending_for_slot().unwrap().0, "p3");
+    state.update_download("p3", |r| r.status = "succeeded".into());
+    assert_eq!(state.take_pending_for_slot().unwrap().0, "p1");
+    assert_eq!(
+        state.set_priority("p1", 10),
+        PriorityOutcome::OutOfRange,
+        "приоритет ограничен 0..=9"
+    );
+    assert_eq!(state.set_priority("missing", 1), PriorityOutcome::NotFound);
+}
+
+#[test]
+fn reorder_changes_fifo_within_equal_priority_and_validates_set() {
+    let state = State::default();
+    state.set_max_active(1);
+    for id in ["a", "b", "c"] {
+        state.put_download(record(id, "queued", 1));
+        state.push_pending(id.into(), "peer".into(), format!("{id}.flac"), 10);
+    }
+    assert_eq!(
+        state
+            .reorder_pending(&["c".into(), "a".into()])
+            .unwrap_err(),
+        ReorderError::Length {
+            expected: 3,
+            got: 2
+        }
+    );
+    assert_eq!(
+        state
+            .reorder_pending(&["a".into(), "a".into(), "b".into()])
+            .unwrap_err(),
+        ReorderError::Duplicate("a".into())
+    );
+    assert_eq!(
+        state
+            .reorder_pending(&["a".into(), "b".into(), "x".into()])
+            .unwrap_err(),
+        ReorderError::Unknown("x".into())
+    );
+    // Отказ валидации не должен менять очередь.
+    assert_eq!(
+        state
+            .pending_snapshot()
+            .iter()
+            .map(|entry| entry.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "b", "c"]
+    );
+    assert_eq!(
+        state
+            .reorder_pending(&["c".into(), "a".into(), "b".into()])
+            .unwrap(),
+        vec!["c".to_owned(), "a".to_owned(), "b".to_owned()]
+    );
+    assert_eq!(state.take_pending_for_slot().unwrap().0, "c");
+    state.update_download("c", |r| r.status = "succeeded".into());
+    assert_eq!(state.take_pending_for_slot().unwrap().0, "a");
+}
+
+#[test]
+fn pause_running_frees_slot_and_preserves_progress_for_resume() {
+    let state = State::default();
+    state.set_max_active(1);
+    state.put_download(record("hold", "running", 1));
+    state.put_download(record("next", "queued", 2));
+    state.push_pending("next".into(), "peer".into(), "next.flac".into(), 10);
+    state.put_download(record("work", "running", 3));
+    state.update_download("work", |r| {
+        r.bytes_downloaded = 400;
+        r.transfer_size = Some(1_000);
+    });
+
+    assert_eq!(
+        state.pause_download("work"),
+        PauseOutcome::Paused { was_running: true }
+    );
+    let paused = state.download("work").unwrap();
+    assert_eq!(paused.status, "paused");
+    assert_eq!(paused.bytes_downloaded, 400);
+    assert_eq!(paused.phase(), "paused");
+    assert!(!paused.slot_reserved(), "пауза не занимает слот");
+    assert_eq!(state.pause_download("work"), PauseOutcome::AlreadyPaused);
+    assert_eq!(state.pause_download("missing"), PauseOutcome::NotFound);
+    state.put_download(record("done", "succeeded", 4));
+    assert_eq!(state.pause_download("done"), PauseOutcome::AlreadyFinished);
+
+    assert_eq!(state.resume_download("work"), ResumeOutcome::Resumed);
+    let resumed = state.download("work").unwrap();
+    assert_eq!(resumed.status, "queued");
+    assert_eq!(resumed.bytes_downloaded, 400);
+    assert_eq!(
+        state
+            .pending_snapshot()
+            .iter()
+            .filter(|entry| entry.0 == "work")
+            .count(),
+        1,
+        "resume ставит ровно один элемент очереди"
+    );
+    assert_eq!(state.resume_download("work"), ResumeOutcome::NotPaused);
+    assert_eq!(state.resume_download("missing"), ResumeOutcome::NotFound);
+}
+
+#[test]
+fn pause_queued_removes_pending_and_cancel_paused_is_allowed() {
+    let state = State::default();
+    state.put_download(record("q", "queued", 1));
+    state.push_pending("q".into(), "peer".into(), "q.flac".into(), 10);
+    assert_eq!(
+        state.pause_download("q"),
+        PauseOutcome::Paused { was_running: false }
+    );
+    assert_eq!(state.pending_len(), 0);
+    assert_eq!(
+        state.cancel_and_dequeue("q", "cancel paused".into()).0,
+        CancelOutcome::Cancelled
+    );
+    assert_eq!(state.download("q").unwrap().status, "cancelled");
+}
+
+#[test]
+fn retry_child_inherits_parent_priority() {
+    let state = State::default();
+    state.begin_or_reuse("parent".into(), "peer-a", "song.flac", 8);
+    state.set_priority("parent", 8);
+    state.update_download("parent", |r| r.status = "failed".into());
+    assert_eq!(
+        state.begin_retry_or_reuse("parent", "child".into(), "peer-b", "song.flac", 8, None),
+        Ok(slskrd::state::BeginOutcome::Created("child".into()))
+    );
+    assert_eq!(state.download("child").unwrap().priority, 8);
 }

@@ -243,6 +243,85 @@ mod engine {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn queue_endpoints_pause_resume_priority_reorder() {
+            let f = Fixture::new();
+            // holder already occupies the only slot; two more wait in the queue.
+            for (id, path) in [("q1", "first.flac"), ("q2", "second.flac")] {
+                f.state.begin_or_reuse(id.into(), "peer", path, 8);
+                f.state
+                    .push_pending(id.into(), "peer".into(), path.into(), 8);
+            }
+            let engine = f.start(|| Ok(vec![hit()]));
+            async fn body(response: axum::response::Response) -> serde_json::Value {
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                serde_json::from_slice(&bytes).unwrap()
+            }
+
+            let json =
+                body(crate::api::queue_test_seams::queue_endpoint(engine.clone()).await).await;
+            assert_eq!(json["pending"], 2);
+            assert_eq!(json["queue"][0]["id"], "q1");
+            assert_eq!(json["queue"][0]["priority"], 5);
+
+            let response =
+                crate::api::queue_test_seams::priority_endpoint(engine.clone(), "q2".into(), 9)
+                    .await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(body(response).await["priority"], 9);
+            let response =
+                crate::api::queue_test_seams::priority_endpoint(engine.clone(), "q2".into(), 10)
+                    .await;
+            assert_eq!(response.status(), 400);
+            assert_eq!(body(response).await["code"], "invalid_priority");
+
+            // Pause removes a waiting entry; resume puts it back once.
+            let response =
+                crate::api::queue_test_seams::pause_endpoint(engine.clone(), "q1".into()).await;
+            assert_eq!(response.status(), 200);
+            let paused = body(response).await;
+            assert_eq!(paused["status"], "paused");
+            assert_eq!(paused["was_running"], false);
+            assert_eq!(f.state.download("q1").unwrap().status, "paused");
+            let response =
+                crate::api::queue_test_seams::resume_endpoint(engine.clone(), "q1".into()).await;
+            assert_eq!(response.status(), 200);
+            assert_eq!(body(response).await["status"], "queued");
+            assert_eq!(f.state.download("q1").unwrap().status, "queued");
+            let response =
+                crate::api::queue_test_seams::resume_endpoint(engine.clone(), "q1".into()).await;
+            assert_eq!(response.status(), 409);
+            assert_eq!(body(response).await["code"], "not_paused");
+
+            // Complete permutation is required; partial list is rejected.
+            let response =
+                crate::api::queue_test_seams::reorder_endpoint(engine.clone(), vec!["q2".into()])
+                    .await;
+            assert_eq!(response.status(), 400);
+            assert_eq!(body(response).await["code"], "queue_mismatch");
+            let response = crate::api::queue_test_seams::reorder_endpoint(
+                engine.clone(),
+                vec!["q2".into(), "q1".into()],
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let order: Vec<String> = body(response).await["ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(order, vec!["q2".to_owned(), "q1".to_owned()]);
+
+            let response =
+                crate::api::queue_test_seams::pause_endpoint(engine.clone(), "missing".into())
+                    .await;
+            assert_eq!(response.status(), 404);
+            engine.shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn offline_peer_folder_endpoints_degrade_with_retryable_503() {
             /// Контракт одного деград-эндпоинта: 503, код, retryable.
             async fn expect_degrade(response: axum::response::Response, expected_code: &str) {

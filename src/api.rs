@@ -13,8 +13,9 @@ use serde_json::json;
 use crate::engine::{self, Engine};
 use slskrd::state::{
     CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry, FolderOrder,
-    SearchHit, SearchRequest, SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile,
-    SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup,
+    PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit, SearchRequest,
+    SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile, SlskdSearchResponse,
+    SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
 
 #[derive(Clone)]
@@ -76,6 +77,64 @@ pub(crate) mod folder_test_seams {
             HeaderMap::new(),
             Path(user),
             Json(super::FolderOrderRequest { folder }),
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod queue_test_seams {
+    #![allow(dead_code)]
+    use super::{
+        list_queue, pause_download, reorder_queue, resume_download, set_download_priority,
+        QueuePriorityRequest, QueueReorderRequest,
+    };
+    use crate::engine::Engine;
+    use axum::extract::{Path, State};
+    use axum::http::HeaderMap;
+    use axum::response::Response;
+    use axum::Json;
+    use std::sync::Arc;
+
+    fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
+        State(super::ApiState {
+            engine,
+            token: None,
+            v0: super::new_v0_state(),
+        })
+    }
+
+    pub(crate) async fn queue_endpoint(engine: Arc<Engine>) -> Response {
+        list_queue(test_state(engine), HeaderMap::new()).await
+    }
+
+    pub(crate) async fn pause_endpoint(engine: Arc<Engine>, id: String) -> Response {
+        pause_download(test_state(engine), HeaderMap::new(), Path(id)).await
+    }
+
+    pub(crate) async fn resume_endpoint(engine: Arc<Engine>, id: String) -> Response {
+        resume_download(test_state(engine), HeaderMap::new(), Path(id)).await
+    }
+
+    pub(crate) async fn priority_endpoint(
+        engine: Arc<Engine>,
+        id: String,
+        priority: u8,
+    ) -> Response {
+        set_download_priority(
+            test_state(engine),
+            HeaderMap::new(),
+            Path(id),
+            Json(QueuePriorityRequest { priority }),
+        )
+        .await
+    }
+
+    pub(crate) async fn reorder_endpoint(engine: Arc<Engine>, ids: Vec<String>) -> Response {
+        reorder_queue(
+            test_state(engine),
+            HeaderMap::new(),
+            Json(QueueReorderRequest { ids }),
         )
         .await
     }
@@ -174,6 +233,11 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/downloads/:id", get(get_download))
         .route("/api/downloads/:id", delete(cancel_download))
         .route("/api/downloads/:id/retry", post(retry_download))
+        .route("/api/downloads/:id/pause", post(pause_download))
+        .route("/api/downloads/:id/resume", post(resume_download))
+        .route("/api/downloads/:id/priority", post(set_download_priority))
+        .route("/api/queue", get(list_queue))
+        .route("/api/queue/reorder", post(reorder_queue))
         .route("/api/searches", post(search))
         .route("/api/uploads", get(uploads_list).delete(uploads_cancel))
         .route("/api/metrics", get(metrics))
@@ -1245,6 +1309,293 @@ async fn retry_download(
             (
                 StatusCode::CONFLICT,
                 Json(json!({ "error": error, "code": code, "retryable": retryable })),
+            )
+                .into_response()
+        }
+    }
+}
+
+// ── очередь: приоритеты, пауза, перестановка ───────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct QueuePriorityRequest {
+    priority: u8,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct QueueReorderRequest {
+    ids: Vec<String>,
+}
+
+/// `GET /api/queue` — очередь ожидания в порядке FIFO-слоёв приоритета.
+async fn list_queue(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let pending = state.engine.state.pending_snapshot();
+    let pending_len = pending.len();
+    let queue: Vec<_> = pending
+        .into_iter()
+        .enumerate()
+        .map(|(position, (id, user, remote_path, size))| {
+            let record = state.engine.state.download(&id);
+            json!({
+                "position": position,
+                "id": id,
+                "user": record.as_ref().map_or(user.as_str(), |r| r.user.as_str()),
+                "remote_path": record.as_ref().map_or(remote_path.as_str(), |r| r.remote_path.as_str()),
+                "size": record.as_ref().map_or(size, |r| r.size),
+                "priority": record.as_ref().map_or(DEFAULT_PRIORITY, |r| r.priority),
+                "status": record.as_ref().map_or("missing", |r| r.status.as_str()),
+            })
+        })
+        .collect();
+    Json(json!({
+        "queue": queue,
+        "pending": pending_len,
+        "default_priority": DEFAULT_PRIORITY,
+        "max_priority": MAX_PRIORITY,
+    }))
+    .into_response()
+}
+
+/// `POST /api/queue/reorder` — переставить очередь ожидания целиком.
+async fn reorder_queue(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(request): Json<QueueReorderRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.reorder_queue(&request.ids).await {
+        Ok(Ok(order)) => Json(json!({ "ids": order, "pending": order.len() })).into_response(),
+        Ok(Err(ReorderError::Length { expected, got })) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "нужен полный список очереди: ожидалось {expected} id, получено {got}"
+                ),
+                "code": "queue_mismatch",
+                "expected": expected,
+                "got": got,
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Ok(Err(ReorderError::Duplicate(id))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("id повторяется в списке: {id}"),
+                "code": "duplicate_id",
+                "id": id,
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Ok(Err(ReorderError::Unknown(id))) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("id не в очереди ожидания: {id}"),
+                "code": "unknown_id",
+                "id": id,
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error, "code": "reorder_failed", "retryable": true })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /api/downloads/:id/pause` — пауза загрузки (очередь или передача).
+async fn pause_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.pause(id.clone()).await {
+        Ok(PauseOutcome::Paused { was_running }) => {
+            let bytes = state
+                .engine
+                .state
+                .download(&id)
+                .map_or(0, |record| record.bytes_downloaded);
+            Json(json!({
+                "id": id,
+                "status": "paused",
+                "was_running": was_running,
+                "bytes_downloaded": bytes,
+            }))
+            .into_response()
+        }
+        Ok(PauseOutcome::AlreadyPaused) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "id": id,
+                "error": "загрузка уже на паузе",
+                "code": "already_paused",
+                "state": "paused",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Ok(PauseOutcome::AlreadyFinished) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "id": id,
+                "error": "загрузка уже завершена — ставить на паузу нечего",
+                "code": "not_pausable",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Ok(PauseOutcome::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "id": id,
+                "error": "загрузка не найдена",
+                "code": "not_found",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    json!({ "error": error, "id": id, "code": "pause_failed", "retryable": true }),
+                ),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /api/downloads/:id/resume` — вернуть приостановленную загрузку в очередь.
+async fn resume_download(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state.engine.resume(id.clone()).await {
+        Ok(ResumeOutcome::Resumed) => {
+            let record = state.engine.state.download(&id);
+            Json(json!({
+                "id": id,
+                "status": "queued",
+                "priority": record.as_ref().map(|r| r.priority).unwrap_or(DEFAULT_PRIORITY),
+                "pending": state.engine.state.pending_len(),
+            }))
+            .into_response()
+        }
+        Ok(ResumeOutcome::NotPaused) => {
+            let status = state.engine.state.download(&id).map(|r| r.status);
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "id": id,
+                    "error": "возобновить можно только загрузку на паузе",
+                    "code": "not_paused",
+                    "state": status,
+                    "retryable": false,
+                })),
+            )
+                .into_response()
+        }
+        Ok(ResumeOutcome::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "id": id,
+                "error": "загрузка не найдена",
+                "code": "not_found",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(
+                    json!({ "error": error, "id": id, "code": "resume_failed", "retryable": true }),
+                ),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// `POST /api/downloads/:id/priority` — приоритет очереди 0..=9.
+async fn set_download_priority(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<QueuePriorityRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if request.priority > MAX_PRIORITY {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("priority должен быть 0..={MAX_PRIORITY}"),
+                "code": "invalid_priority",
+                "retryable": false,
+            })),
+        )
+            .into_response();
+    }
+    match state.engine.set_priority(&id, request.priority).await {
+        Ok(PriorityOutcome::Updated(priority)) => {
+            Json(json!({ "id": id, "priority": priority })).into_response()
+        }
+        Ok(PriorityOutcome::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "id": id,
+                "error": "загрузка не найдена",
+                "code": "not_found",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Ok(PriorityOutcome::OutOfRange) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("priority должен быть 0..={MAX_PRIORITY}"),
+                "code": "invalid_priority",
+                "retryable": false,
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": error, "id": id, "code": "priority_failed", "retryable": true })),
             )
                 .into_response()
         }
@@ -2648,6 +2999,7 @@ mod v0_tests {
             expected_size: 100,
             transfer_size: Some(100),
             status: status.into(),
+            priority: 5,
             bytes_downloaded: bytes,
             local_path: None,
             error: (status == "failed").then(|| "peer went offline".to_owned()),
@@ -2807,6 +3159,7 @@ mod v0_hardening_tests {
             expected_size: 10,
             transfer_size: Some(10),
             status: "succeeded".into(),
+            priority: 5,
             bytes_downloaded: 10,
             local_path: None,
             error: None,

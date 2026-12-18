@@ -147,6 +147,11 @@ every API call needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | GET | `/api/downloads/{id}` | one download |
 | DELETE | `/api/downloads/{id}` | cancel an active download (finished records are refused) |
 | DELETE | `/api/downloads/{id}?files=true` | delete a finished record; `files=false` keeps the download directory |
+| POST | `/api/downloads/{id}/pause` | pause a queued/running download (keeps the partial; frees the slot) |
+| POST | `/api/downloads/{id}/resume` | return a paused download to the waiting queue (same id, continues the partial) |
+| POST | `/api/downloads/{id}/priority` | `{"priority": 5}` — queue priority 0..=9 (higher starts earlier, default 5) |
+| GET | `/api/queue` | waiting queue in order (id, peer, path, priority, position) |
+| POST | `/api/queue/reorder` | `{"ids": [...]}` — full permutation of waiting ids (FIFO inside one priority) |
 | POST | `/api/downloads/delete` | `{"ids": [...]}` or `{"all": true, "status": "failed"}` — batch delete records (and their directories unless `files:false`) |
 | GET | `/api/users/{name}/folders` | peer catalog: every directory of the browse listing (full tree), file counts, total bytes |
 | GET | `/api/users/{name}/folders/contents?folder=` | one folder's files (name, size, bitrate/duration/vbr/sample rate/bit depth) |

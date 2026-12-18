@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use crate::config::Config;
 use crate::state::{
     AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile,
-    FolderOrder, SearchHit, State,
+    FolderOrder, PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit, State,
 };
 use crate::store::Store;
 
@@ -78,6 +78,17 @@ pub enum Command {
     Cancel {
         ask: DeferredCancel,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
+    /// Пауза: снять активную передачу у пира (или убрать из очереди),
+    /// сохранив `.part`; делает поток движка, владеющий клиентом.
+    Pause {
+        id: String,
+        reply: tokio::sync::oneshot::Sender<Result<PauseOutcome, String>>,
+    },
+    /// Вернуть приостановленную загрузку в очередь (докачка с существующим id).
+    Resume {
+        id: String,
+        reply: tokio::sync::oneshot::Sender<Result<ResumeOutcome, String>>,
     },
     /// Поиск + старт загрузки ОДНИМ шагом в потоке движка.
     DownloadBest {
@@ -449,6 +460,7 @@ mod resume_discovery_tests {
             expected_size: size,
             transfer_size,
             status: status.into(),
+            priority: 5,
             bytes_downloaded: 0,
             local_path: None,
             error: None,
@@ -864,6 +876,44 @@ impl Engine {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let caller = self.enqueue(&self.tx_urgent, Command::Retry { id, reply })?;
         caller.wait(rx).await
+    }
+
+    /// Поставить загрузку на паузу (сохранить `.part`, освободить слот).
+    pub async fn pause(&self, id: String) -> Result<PauseOutcome, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::Pause { id, reply })?;
+        caller.wait(rx).await
+    }
+
+    /// Возобновить приостановленную загрузку: вернуть в очередь на докачку.
+    pub async fn resume(&self, id: String) -> Result<ResumeOutcome, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::Resume { id, reply })?;
+        caller.wait(rx).await
+    }
+
+    /// Изменить приоритет записи (`0..=9`, больше — раньше).
+    pub async fn set_priority(&self, id: &str, priority: u8) -> Result<PriorityOutcome, String> {
+        let outcome = self.state.set_priority(id, priority);
+        if matches!(outcome, PriorityOutcome::Updated(_)) {
+            persist_state(&self.state, &self.store)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Переставить очередь ожидания. Внешний `Result` — ошибка сохранения,
+    /// внутренний — отказ валидации набора id.
+    pub async fn reorder_queue(
+        &self,
+        ids: &[String],
+    ) -> Result<Result<Vec<String>, ReorderError>, String> {
+        match self.state.reorder_pending(ids) {
+            Ok(order) => {
+                persist_state(&self.state, &self.store)?;
+                Ok(Ok(order))
+            }
+            Err(error) => Ok(Err(error)),
+        }
     }
 
     /// Close admission immediately, including while HTTP requests are draining.
@@ -1398,6 +1448,40 @@ fn run_engine(
                 let result = operation
                     .accept()
                     .and_then(|_guard| cancel_download(&client, &state, &store, &ask));
+                let _ = reply.send(result);
+            }
+            Command::Pause { id, reply } => {
+                let result =
+                    operation
+                        .accept()
+                        .and_then(|_guard| -> Result<PauseOutcome, String> {
+                            let outcome = state.pause_download(&id);
+                            if let PauseOutcome::Paused { was_running: true } = outcome {
+                                // Снимаем передачу у пира; `.part` и манифест остаются
+                                // на диске, поэтому resume продолжит с того же места.
+                                if let Some(record) = state.download(&id) {
+                                    let _ =
+                                        client.cancel_download(&record.user, &record.remote_path);
+                                }
+                            }
+                            if matches!(outcome, PauseOutcome::Paused { .. }) {
+                                persist_state(&state, &store)?;
+                            }
+                            Ok(outcome)
+                        });
+                let _ = reply.send(result);
+            }
+            Command::Resume { id, reply } => {
+                let result =
+                    operation
+                        .accept()
+                        .and_then(|_guard| -> Result<ResumeOutcome, String> {
+                            let outcome = state.resume_download(&id);
+                            if matches!(outcome, ResumeOutcome::Resumed) {
+                                persist_state(&state, &store)?;
+                            }
+                            Ok(outcome)
+                        });
                 let _ = reply.send(result);
             }
             Command::Uploads { reply } => {
@@ -3020,6 +3104,12 @@ fn reject_command(command: Command, reason: String) {
             let _ = reply.send(Err(reason));
         }
         Command::Cancel { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::Pause { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::Resume { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
         Command::Retry { reply, .. } => {
