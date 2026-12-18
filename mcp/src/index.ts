@@ -126,6 +126,74 @@ async function api<T = Json>(
   }
 }
 
+/** Consume a live SSE search and return the final `done` payload plus update count. */
+async function streamSearch(path: string, timeoutMs = 60_000): Promise<Json> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const headers = new Headers();
+    if (TOKEN) headers.set("Authorization", `Bearer ${TOKEN}`);
+    const response = await fetch(`${BASE}${path}`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      let detail: Json = {};
+      try {
+        detail = JSON.parse(await response.text()) as Json;
+      } catch {
+        // keep generic HTTP error below
+      }
+      throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
+        code: detail.code ?? codeForStatus(response.status),
+        retryable: detail.retryable ?? isRetryableStatus(response.status),
+        status: response.status,
+      });
+    }
+    if (!response.body) throw new Error("поток SSE не поддерживается");
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let updates = 0;
+    let finalBody: Json | undefined;
+    const consume = (block: string) => {
+      let name = "message";
+      const data: string[] = [];
+      for (const rawLine of block.split("\n")) {
+        const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+        if (line.startsWith("event:")) name = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+      }
+      if (!data.length) return;
+      const payload = JSON.parse(data.join("\n")) as Json;
+      if (name === "results") {
+        updates += 1;
+      } else if (name === "done") {
+        finalBody = payload;
+      } else if (name === "error") {
+        throw Object.assign(new Error(String(payload.error ?? "search stream error")), {
+          code: payload.code ?? "search_failed",
+          retryable: payload.retryable ?? true,
+        });
+      }
+    };
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        consume(buf.slice(0, idx));
+        buf = buf.slice(idx + 2);
+      }
+    }
+    if (!finalBody) throw new Error("SSE-поток завершился без события done");
+    return { ...finalBody, updates };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Uniform failure shape: what happened, whether to try again, what to do. */
 function failure(error: unknown) {
   const e = error as {
@@ -236,6 +304,56 @@ server.registerTool(
           "Download with slskrd_fetch, or start this exact candidate with " +
           "slskrd_download using `user`, `path` AND `size` — omitting size " +
           "switches off the length check, so a truncated file can look complete.",
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+// ── live SSE search ───────────────────────────────────────────────────────
+
+server.registerTool(
+  "slskrd_search_live",
+  {
+    title: "Search Soulseek (live stream)",
+    description:
+      "Search through the daemon's Server-Sent Events stream (/api/searches/stream). " +
+      "Same results and filters as slskrd_search, plus `updates`: how many partial result snapshots " +
+      "arrived before the search window closed. MCP delivers the tool reply once, so intermediate " +
+      "snapshots are counted, not pushed; the web UI consumes them live.",
+    inputSchema: {
+      query: z.string().describe("Artist and title, e.g. 'Korn Blind'"),
+      limit: z.number().int().min(1).max(MAX_SEARCH_LIMIT).optional().describe("Default 10"),
+      lossless_only: z.boolean().optional().describe("Only FLAC/APE/WV/AIFF files"),
+      free_slot_only: z.boolean().optional().describe("Only peers with a free upload slot"),
+      dedupe: z.boolean().optional().describe("Collapse the same track offered by several peers"),
+      timeout_seconds: z
+        .number()
+        .int()
+        .min(1)
+        .optional()
+        .describe("Search window in seconds (capped by the daemon's search_timeout_seconds)"),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ query, limit, lossless_only, free_slot_only, dedupe, timeout_seconds }) => {
+    try {
+      const params = new URLSearchParams({
+        query,
+        limit: String(limit ?? DEFAULT_SEARCH_LIMIT),
+        dedupe: String(dedupe ?? false),
+        lossless_only: String(lossless_only ?? false),
+        free_slot_only: String(free_slot_only ?? false),
+      });
+      if (timeout_seconds !== undefined) params.set("timeout_seconds", String(timeout_seconds));
+      const body = await streamSearch(`/api/searches/stream?${params.toString()}`);
+      return success({
+        ok: true,
+        ...body,
+        hint:
+          "Download with slskrd_fetch, or start this exact candidate with " +
+          "slskrd_download using `user`, `path` AND `size`.",
       });
     } catch (error) {
       return failure(error);
