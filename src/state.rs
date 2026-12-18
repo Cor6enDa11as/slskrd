@@ -486,7 +486,7 @@ fn existing_retry_member(
         .iter()
         .find(|key| {
             let record = &inner.downloads[*key];
-            matches!(record.status.as_str(), "queued" | "running")
+            matches!(record.status.as_str(), "queued" | "running" | "paused")
                 || inner.finalizing.contains(*key)
         })
         .cloned())
@@ -1026,7 +1026,7 @@ impl State {
             .filter(|record| {
                 record.user == user
                     && record.remote_path == remote_path
-                    && matches!(record.status.as_str(), "queued" | "running")
+                    && matches!(record.status.as_str(), "queued" | "running" | "paused")
             })
             .min_by_key(|record| (record.created_at, record.id.as_str()))
         {
@@ -1563,7 +1563,7 @@ impl State {
             .find(|record| {
                 record.user == user
                     && record.remote_path == remote_path
-                    && matches!(record.status.as_str(), "queued" | "running")
+                    && matches!(record.status.as_str(), "queued" | "running" | "paused")
             })
             .map(|record| record.id.clone())
     }
@@ -1644,7 +1644,7 @@ impl State {
             .find(|record| {
                 record.user == user
                     && record.remote_path == remote_path
-                    && matches!(record.status.as_str(), "queued" | "running")
+                    && matches!(record.status.as_str(), "queued" | "running" | "paused")
             })
             .map(|record| record.id.clone())
         {
