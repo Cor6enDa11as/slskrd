@@ -203,6 +203,7 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
         &peer.username,
         "corrected.bin",
         100,
+        crate::state::AudioAttribs::default(),
         None,
         None,
         false,
@@ -372,6 +373,7 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
         batch_id: None,
         created_at: 1,
         queue_position: None,
+        attribs: crate::state::AudioAttribs::default(),
     });
     saved.push_pending(
         id.into(),
@@ -475,6 +477,7 @@ fn salvage_record(
         destination: None,
         batch_id: None,
         queue_position: None,
+        attribs: crate::state::AudioAttribs::default(),
     }
 }
 

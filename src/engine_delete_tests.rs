@@ -30,6 +30,7 @@ fn record(id: &str, status: &str) -> crate::state::DownloadRecord {
         batch_id: None,
         created_at: 1,
         queue_position: None,
+        attribs: crate::state::AudioAttribs::default(),
     }
 }
 

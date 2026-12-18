@@ -172,18 +172,29 @@ pub(super) fn retry_candidates(record: &DownloadRecord, hits: Vec<SearchHit>) ->
     // Preserve the original format. Do not silently downgrade a failed FLAC.
     let ext = extension(&record.remote_path);
     let expected = record.expected_size;
+    let expected_duration = record.attribs.duration;
     let identity = retry_track_key(&record.remote_path);
     let mut candidates: Vec<_> = hits
         .into_iter()
         .filter(|h| h.free_slot && h.user != record.user)
         .filter(|h| !ext.is_empty() && extension(&h.path) == ext)
         .filter(|h| !identity.is_empty() && retry_track_key(&h.path) == identity)
+        // Медианная длительность из записи — фильтр против live/обрезанных
+        // версий: неизвестная длительность кандидата не отсеивается.
+        .filter(|h| {
+            expected_duration.is_none_or(|expected_duration| {
+                h.attribs
+                    .duration
+                    .is_none_or(|duration| duration.abs_diff(expected_duration) <= 10)
+            })
+        })
         .collect();
     candidates.sort_by(|a, b| {
         let exact = |h: &SearchHit| expected > 0 && h.size == expected;
         exact(b)
             .cmp(&exact(a))
             .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
+            .then(b.attribs.is_cd_quality().cmp(&a.attribs.is_cd_quality()))
     });
     candidates
 }
@@ -376,6 +387,31 @@ mod tests {
                 .map(|h| h.user.as_str())
                 .collect::<Vec<_>>(),
             vec!["best", "slow", "fast"]
+        );
+    }
+    #[test]
+    fn retry_candidates_veto_duration_outliers_and_prefer_cd() {
+        let f = Fixture::new();
+        let mut parent = f.record();
+        parent.attribs.duration = Some(200);
+        let mut live = hit("live", "song.flac", 8, 100);
+        live.attribs.duration = Some(420);
+        let mut cd = hit("cd", "song.flac", 8, 100);
+        cd.attribs.duration = Some(201);
+        cd.attribs.sample_rate = Some(44_100);
+        cd.attribs.bit_depth = Some(16);
+        let mut hires = hit("hires", "song.flac", 8, 100);
+        hires.attribs.duration = Some(199);
+        hires.attribs.sample_rate = Some(96_000);
+        hires.attribs.bit_depth = Some(24);
+        let candidates = retry_candidates(&parent, vec![live, hires, cd]);
+        assert!(candidates.iter().all(|h| h.user != "live"));
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|h| h.user.as_str())
+                .collect::<Vec<_>>(),
+            vec!["cd", "hires"]
         );
     }
     #[test]

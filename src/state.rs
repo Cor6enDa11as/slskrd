@@ -47,6 +47,10 @@ pub struct DownloadRecord {
     /// стоит в очереди. `None` — пир места не сообщил или очередь покинута.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<u32>,
+    /// Аудио-атрибуты из ответа пира (поиск, каталог, повтор). Пустые
+    /// значения означают, что пир их не объявил; запись переживает рестарт.
+    #[serde(default)]
+    pub attribs: AudioAttribs,
     /// Parent download ID for bounded retry chains.
     #[serde(default)]
     pub retry_of: Option<String>,
@@ -168,6 +172,25 @@ impl AudioAttribs {
         let rate_ok = self.sample_rate.is_none_or(|rate| rate <= 48_000);
         depth_ok && rate_ok
     }
+
+    /// Ни один атрибут не объявлен.
+    pub fn is_empty(&self) -> bool {
+        self.bitrate.is_none()
+            && self.duration.is_none()
+            && self.vbr.is_none()
+            && self.sample_rate.is_none()
+            && self.bit_depth.is_none()
+    }
+
+    /// Дополнить только пустые поля: уже известные значения не затираются
+    /// пустым или менее полным ответом.
+    pub fn fill_missing(&mut self, other: &Self) {
+        self.bitrate = self.bitrate.or(other.bitrate);
+        self.duration = self.duration.or(other.duration);
+        self.vbr = self.vbr.or(other.vbr);
+        self.sample_rate = self.sample_rate.or(other.sample_rate);
+        self.bit_depth = self.bit_depth.or(other.bit_depth);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +227,28 @@ pub struct FolderFile {
     /// Код 1 — длительность в секундах.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<u32>,
+    /// Код 2 — признак VBR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vbr: Option<bool>,
+    /// Код 4 — частота дискретизации в герцах.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate_hz: Option<u32>,
+    /// Код 5 — разрядность в битах.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<u32>,
+}
+
+impl FolderFile {
+    /// Те же поля в форме атрибутов, которую хранит запись загрузки.
+    pub fn audio_attribs(&self) -> AudioAttribs {
+        AudioAttribs {
+            bitrate: self.bitrate_kbps,
+            duration: self.duration_seconds,
+            vbr: self.vbr,
+            sample_rate: self.sample_rate_hz,
+            bit_depth: self.bit_depth,
+        }
+    }
 }
 
 /// Итог заказа целой папки: сколько файлов увидели, сколько ушло в загрузки,
@@ -589,6 +634,10 @@ pub struct DownloadRequest {
     /// Предпочитать lossless (FLAC/APE/WV/AIFF) при автоподборе.
     #[serde(default)]
     pub want_lossless: bool,
+    /// Метаданные выбранного кандидата (из поиска/каталога), если клиент их
+    /// знает: сохраняются в записи и видны в `/api/downloads`.
+    #[serde(default)]
+    pub attribs: Option<AudioAttribs>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -945,6 +994,7 @@ impl State {
             return Err(RetryError::ParentNotFailed);
         }
         let query = query.map(str::to_owned).or_else(|| parent.query.clone());
+        let parent_attribs = parent.attribs;
         let (mut family, members) = normalize_retry_family(&mut inner, parent_id).unwrap();
         if let Some(existing) = existing_retry_member(&inner, &family, &members)? {
             return Ok(BeginOutcome::Existing(existing));
@@ -997,6 +1047,7 @@ impl State {
                     .map(|duration| duration.as_secs())
                     .unwrap_or(0),
                 queue_position: None,
+                attribs: parent_attribs,
             },
         );
         Ok(BeginOutcome::Created(id))
@@ -1587,6 +1638,7 @@ impl State {
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
                 queue_position: None,
+                attribs: AudioAttribs::default(),
             },
         );
         BeginOutcome::Created(id)

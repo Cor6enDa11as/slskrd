@@ -113,6 +113,7 @@ pub(crate) async fn lifecycle_test_request(
                 remote_path: "song".into(),
                 size: 0,
                 want_lossless: true,
+                attribs: None,
             }),
         )
         .await
@@ -773,7 +774,12 @@ async fn add_download(
     } else {
         state
             .engine
-            .download(user, request.remote_path, request.size)
+            .download_with_attribs(
+                user,
+                request.remote_path,
+                request.size,
+                request.attribs.unwrap_or_default(),
+            )
             .await
     };
 
@@ -2652,6 +2658,7 @@ mod v0_tests {
             destination: None,
             batch_id: Some("5b1d3c2a-9e4f-4a7b-8c6d-000000000000".into()),
             queue_position: None,
+            attribs: slskrd::state::AudioAttribs::default(),
         }
     }
 
@@ -2810,6 +2817,7 @@ mod v0_hardening_tests {
             destination: Some("Album [x]".into()),
             batch_id: Some("client-batch".into()),
             queue_position: None,
+            attribs: slskrd::state::AudioAttribs::default(),
         };
         restore_batches(&state, &[record]);
         assert!(

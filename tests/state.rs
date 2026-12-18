@@ -24,6 +24,7 @@ fn record(id: &str, status: &str, created_at: u64) -> DownloadRecord {
         batch_id: None,
         created_at,
         queue_position: None,
+        attribs: slskrd::state::AudioAttribs::default(),
     }
 }
 

@@ -535,3 +535,67 @@ fn api_projection_preserves_status_and_state_with_shared_phase_helpers() {
         assert!(stored.get("slot_reserved").is_none());
     }
 }
+
+#[test]
+fn download_projection_exposes_audio_attribs() {
+    let mut record = legacy_record("a", "peer-a", None);
+    record.attribs = AudioAttribs {
+        bitrate: Some(1411),
+        duration: Some(268),
+        vbr: Some(false),
+        sample_rate: Some(44_100),
+        bit_depth: Some(16),
+    };
+    let projected = serde_json::to_value(SlskdDownload::of(&record)).unwrap();
+    assert_eq!(projected["attribs"]["bitrate"], 1411);
+    assert_eq!(projected["attribs"]["duration"], 268);
+    assert_eq!(projected["attribs"]["vbr"], false);
+    assert_eq!(projected["attribs"]["sample_rate"], 44_100);
+    assert_eq!(projected["attribs"]["bit_depth"], 16);
+}
+
+#[test]
+fn legacy_record_without_attribs_gets_empty_metadata() {
+    let record: DownloadRecord = serde_json::from_str(
+        r#"{"id":"old","user":"peer","remote_path":"song.flac","size":8,
+            "expected_size":8,"transfer_size":8,"status":"queued",
+            "bytes_downloaded":0,"local_path":null,"error":null}"#,
+    )
+    .unwrap();
+    assert!(record.attribs.is_empty());
+}
+
+#[test]
+fn retry_inherits_parent_attribs() {
+    let state = State::default();
+    failed(&state, "a", "peer-a", 1);
+    state.update_download("a", |r| {
+        r.attribs.bitrate = Some(1028);
+        r.attribs.duration = Some(268);
+    });
+    assert_eq!(
+        retry(&state, "a", "b", "peer-b"),
+        Ok(BeginOutcome::Created("b".into()))
+    );
+    let child = state.download("b").unwrap();
+    assert_eq!(child.attribs.bitrate, Some(1028));
+    assert_eq!(child.attribs.duration, Some(268));
+}
+
+#[test]
+fn fill_missing_never_overwrites_known_fields() {
+    let mut base = AudioAttribs {
+        bitrate: Some(320),
+        duration: None,
+        ..Default::default()
+    };
+    base.fill_missing(&AudioAttribs {
+        bitrate: Some(128),
+        duration: Some(200),
+        vbr: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(base.bitrate, Some(320));
+    assert_eq!(base.duration, Some(200));
+    assert_eq!(base.vbr, Some(true));
+}

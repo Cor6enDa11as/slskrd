@@ -331,13 +331,31 @@ server.registerTool(
           "File size in bytes, as returned by slskrd_search. Pass it: without a size the " +
             "daemon cannot verify the downloaded length (progress and integrity check)",
         ),
+      attribs: z
+        .object({
+          bitrate: z.number().int().nullable().optional(),
+          duration: z.number().int().nullable().optional(),
+          vbr: z.boolean().nullable().optional(),
+          sample_rate: z.number().int().nullable().optional(),
+          bit_depth: z.number().int().nullable().optional(),
+        })
+        .optional()
+        .describe(
+          "Audio attributes of this candidate from slskrd_search (stored on the " +
+            "download record and shown in slskrd_download_status)",
+        ),
     },
   },
-  async ({ user, path, size }) => {
+  async ({ user, path, size, attribs }) => {
     try {
       const body = await api("/api/downloads", {
         method: "POST",
-        body: JSON.stringify({ user, remotePath: path, size: size ?? 0 }),
+        body: JSON.stringify({
+          user,
+          remotePath: path,
+          size: size ?? 0,
+          ...(attribs ? { attribs } : {}),
+        }),
       });
       return success({
         ok: true,
@@ -490,7 +508,7 @@ server.registerTool(
     title: "Files inside one peer folder",
     description:
       "Files of a single shared folder: name, size and the attributes the peer declared " +
-      "(bitrate_kbps / duration_seconds, either may be absent). Read-only inspection " +
+      "(bitrate_kbps / duration_seconds / vbr / sample_rate_hz / bit_depth, any may be absent). Read-only inspection " +
       "before ordering the whole album with slskrd_download_folder. Same long blocking " +
       "wait as slskrd_user_folders.",
     inputSchema: {

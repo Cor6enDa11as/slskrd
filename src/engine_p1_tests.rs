@@ -405,6 +405,53 @@ async fn acceptance_wins_caller_deadline_and_returns_persisted_id() {
 }
 
 #[tokio::test]
+async fn auto_pick_persists_audio_attribs_in_record() {
+    let f = Fixture::new();
+    f.occupy();
+    let (engine, urgent, normal, client) = f.engine(1);
+    let rich = SearchHit {
+        user: "candidate".into(),
+        path: "song.flac".into(),
+        size: 8,
+        free_slot: true,
+        speed: Some(1),
+        attribs: AudioAttribs {
+            bitrate: Some(1028),
+            duration: Some(268),
+            vbr: Some(false),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+        },
+    };
+    f.spawn(
+        &engine,
+        urgent,
+        normal,
+        client,
+        Some(Box::new(move || Ok(vec![rich.clone()]))),
+        Some(Box::new(|| panic!("start while all slots are occupied"))),
+    );
+    let id = engine.download_best("song".into(), true).unwrap();
+    let record = f.state.download(&id).unwrap();
+    assert_eq!(record.status, "queued");
+    assert_eq!(
+        record.attribs,
+        AudioAttribs {
+            bitrate: Some(1028),
+            duration: Some(268),
+            vbr: Some(false),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+        }
+    );
+    let saved = f.store.load().unwrap();
+    let persisted = saved.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(persisted.attribs.duration, Some(268));
+    assert_eq!(persisted.attribs.bitrate, Some(1028));
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn async_caller_acceptance_waits_for_actual_result_after_deadline() {
     let deadline = Instant::now() + Duration::from_millis(20);
     let caller = Caller(Request::new(deadline));
@@ -505,6 +552,7 @@ fn expiration_and_actual_start_admission_are_atomic_under_race() {
                 "candidate",
                 "song.flac",
                 8,
+                AudioAttribs::default(),
                 None,
                 None,
                 false,
@@ -550,6 +598,7 @@ fn shutdown_at_final_start_barrier_never_calls_vendor_download() {
         "candidate",
         "song.flac",
         8,
+        AudioAttribs::default(),
         None,
         None,
         false,
