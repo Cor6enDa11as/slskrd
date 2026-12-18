@@ -185,7 +185,7 @@ fn discover_resumable_partials(
     };
     records
         .iter()
-        .filter(|record| matches!(record.status.as_str(), "running" | "queued"))
+        .filter(|record| matches!(record.status.as_str(), "running" | "queued" | "paused"))
         .filter_map(|record| {
             // The id becomes one directory component. Never let a persisted
             // or manually edited state file turn discovery into path traversal.
@@ -1457,11 +1457,41 @@ fn run_engine(
                         .and_then(|_guard| -> Result<PauseOutcome, String> {
                             let outcome = state.pause_download(&id);
                             if let PauseOutcome::Paused { was_running: true } = outcome {
-                                // Снимаем передачу у пира; `.part` и манифест остаются
-                                // на диске, поэтому resume продолжит с того же места.
+                                // ⛔ `cancel_download` библиотеки УДАЛЯЕТ .part — для
+                                // паузы он не годится. `pause_download` останавливает
+                                // чтение с сохранением сокета/.part; удалённую очередь
+                                // (статус Queued) снимаем без удаления файла.
                                 if let Some(record) = state.download(&id) {
-                                    let _ =
-                                        client.cancel_download(&record.user, &record.remote_path);
+                                    let status = client
+                                        .get_all_downloads()
+                                        .into_iter()
+                                        .filter(|download| {
+                                            download.username == record.user
+                                                && download.filename == record.remote_path
+                                        })
+                                        .min_by_key(|download| {
+                                            matches!(
+                                                &download.status,
+                                                DownloadStatus::Completed
+                                                    | DownloadStatus::Failed(_)
+                                                    | DownloadStatus::Cancelled
+                                                    | DownloadStatus::TimedOut
+                                            )
+                                        })
+                                        .map(|download| download.status);
+                                    match status {
+                                        Some(DownloadStatus::InProgress { .. }) => {
+                                            let _ = client
+                                                .pause_download(&record.user, &record.remote_path);
+                                        }
+                                        Some(DownloadStatus::Queued) => {
+                                            let _ = client.remove_queued_download(
+                                                &record.user,
+                                                &record.remote_path,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             if matches!(outcome, PauseOutcome::Paused { .. }) {
@@ -2114,6 +2144,27 @@ fn start_download_claimed(
     // простоя не увидит запись вовсе — она не попадёт в `progress`, а
     // `stalled_running` смотрит только те, что там есть. Найдено ревью ChatGPT.
     state.note_progress(&id, 0);
+
+    // Запись вернулась из паузы: vendor мог сохранить приостановленную
+    // передачу с живым watcher'ом — тогда просто будим её (`.part` и сокет
+    // целы, новый поток не нужен). Если vendor её не знает (рестарт или
+    // передача умерла на паузе) — убираем старые записи БЕЗ удаления файлов:
+    // `client.download` иначе вытеснит старый failed-элемент и удалит .part.
+    if from_queue {
+        operation.check().inspect_err(|reason| {
+            fail_start(state, store, &id, reason);
+        })?;
+        let live_paused = client.get_all_downloads().into_iter().any(|download| {
+            download.username == user
+                && download.filename == remote_path
+                && matches!(&download.status, DownloadStatus::Paused { .. })
+        });
+        if live_paused && client.resume_download(user, remote_path) {
+            debug!("загрузка {id} продолжена с паузы (watcher сохранён)");
+            return Ok(BeginOutcome::Created(id));
+        }
+        let _ = client.remove_download(user, remote_path);
+    }
 
     // ⛔ Слот уже занят (claim_slot выше), поэтому отказ библиотеки НЕ должен
     // просто возвращать Err: запись осталась бы `running` вне очереди, висела

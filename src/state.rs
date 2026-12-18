@@ -1734,10 +1734,9 @@ impl State {
         if !matches!(record.status.as_str(), "running" | "queued" | "paused") {
             return (CancelOutcome::AlreadyFinished, false);
         }
-        let was_paused = record.status == "paused";
+        let was_queued = inner.pending.iter().any(|entry| entry.0 == id);
         record.status = "cancelled".to_owned();
         record.error = Some(error);
-        let was_queued = inner.pending.iter().any(|entry| entry.0 == id) || was_paused;
         inner.pending.retain(|entry| entry.0 != id);
         (CancelOutcome::Cancelled, was_queued)
     }
@@ -1803,6 +1802,8 @@ impl State {
             _ => return PauseOutcome::AlreadyFinished,
         };
         inner.pending.retain(|entry| entry.0 != id);
+        inner.remote_queued.remove(id);
+        inner.progress.remove(id);
         outcome
     }
 
