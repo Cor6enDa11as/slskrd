@@ -823,19 +823,7 @@ impl Engine {
                 // дописывает свежие ответы под тем же замком и только пока
                 // `done` не выставлен. Иначе он мог дописать уже учтённые
                 // ответы ПОСЛЕ финального списка — дубли в событии `done`.
-                let mut slot = run_shared.hits.lock().unwrap_or_else(|p| p.into_inner());
-                match final_hits {
-                    Ok(hits) => *slot = hits,
-                    Err(error) => {
-                        let mut failure =
-                            run_shared.error.lock().unwrap_or_else(|p| p.into_inner());
-                        *failure = Some(format!("search: {error}"));
-                    }
-                }
-                run_shared
-                    .done
-                    .store(true, std::sync::atomic::Ordering::Release);
-                drop(slot);
+                publish_live_result(&run_shared, final_hits);
             });
         if runner.is_err() {
             shared
@@ -2093,6 +2081,35 @@ impl Drop for LiveSearch {
     }
 }
 
+/// Опубликовать финальный результат живого поиска и `done` под замком `hits`.
+///
+/// `done` выставляется ДО снятия замка: poller проверяет `done` под тем же
+/// замком и не допишет уже учтённые ответы после финального списка.
+fn publish_live_result(shared: &LiveSearchShared, result: Result<Vec<SearchHit>, String>) {
+    let mut slot = shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+    match result {
+        Ok(hits) => *slot = hits,
+        Err(error) => {
+            let mut failure = shared.error.lock().unwrap_or_else(|p| p.into_inner());
+            *failure = Some(format!("search: {error}"));
+        }
+    }
+    shared
+        .done
+        .store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Добавить свежие ответы poller'а, если финал ещё не опубликован.
+/// `false` означает, что финальный список уже на месте — дописывать нечего.
+fn append_live_hits(shared: &LiveSearchShared, fresh: Vec<SearchHit>) -> bool {
+    let mut hits = shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+    if shared.done.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    hits.extend(fresh);
+    true
+}
+
 /// Опрос накопленных библиотекой ответов, пока идёт поиск.
 fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchShared) {
     let mut seen = 0usize;
@@ -2118,13 +2135,8 @@ fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchSh
                 .skip(start)
                 .flat_map(response_hits)
                 .collect::<Vec<_>>();
-            if !fresh.is_empty() {
-                let mut hits = shared.hits.lock().unwrap_or_else(|p| p.into_inner());
-                // Финальный список уже на месте (см. runner): дописывать нечего.
-                if shared.done.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                hits.extend(fresh);
+            if !fresh.is_empty() && !append_live_hits(&shared, fresh) {
+                break;
             }
             seen = count;
         }
@@ -3223,6 +3235,41 @@ fn dispatch_webhooks(urls: &[String], record: &DownloadRecord) {
     }
 }
 
+/// Подключиться к `address` (host:port) в пределах общего бюджета `timeout`.
+///
+/// Если имя разрешилось в несколько адресов, все попытки делят один дедлайн:
+/// иначе недоступный хост с N адресами занял бы поток на N × timeout.
+fn connect_http_stream(
+    address: &str,
+    timeout: std::time::Duration,
+) -> Result<std::net::TcpStream, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut last_error = None;
+    let mut connected = None;
+    for socket_address in std::net::ToSocketAddrs::to_socket_addrs(address)
+        .map_err(|error| format!("resolve: {error}"))?
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match std::net::TcpStream::connect_timeout(&socket_address, remaining) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match connected {
+        Some(stream) => Ok(stream),
+        None => Err(match last_error {
+            Some(error) => format!("connect: {error}"),
+            None => "connect: адрес не найден".to_owned(),
+        }),
+    }
+}
+
 fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
     use std::io::{Read, Write};
     let rest = url
@@ -3241,26 +3288,11 @@ fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
         format!("{host_port}:80")
     };
     // ⛔ `TcpStream::connect` без таймаута ждёт недоступный хост минутами
-    // (повторы SYN ядра), и потоки webhook'ов копятся. Ждём не больше 5 с
-    // на каждый адрес, как и на запись/чтение.
+    // (повторы SYN ядра), и потоки webhook'ов копятся. Общий бюджет — 5 с:
+    // если имя разрешилось в несколько адресов, они делят этот бюджет, а не
+    // получают по 5 с каждый. Тот же таймаут — на запись/чтение.
     let connect_timeout = std::time::Duration::from_secs(5);
-    let mut last_error = None;
-    let mut connected = None;
-    for socket_address in std::net::ToSocketAddrs::to_socket_addrs(address.as_str())
-        .map_err(|error| format!("resolve: {error}"))?
-    {
-        match std::net::TcpStream::connect_timeout(&socket_address, connect_timeout) {
-            Ok(stream) => {
-                connected = Some(stream);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let mut stream = connected.ok_or_else(|| match last_error {
-        Some(error) => format!("connect: {error}"),
-        None => "connect: адрес не найден".to_owned(),
-    })?;
+    let mut stream = connect_http_stream(&address, connect_timeout)?;
     let timeout = Some(connect_timeout);
     let _ = stream.set_write_timeout(timeout);
     let _ = stream.set_read_timeout(timeout);

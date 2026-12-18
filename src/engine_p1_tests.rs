@@ -811,3 +811,198 @@ fn cd_quality_is_preferred_over_hires() {
     assert!(cd.is_cd_quality());
     assert!(!hires.is_cd_quality());
 }
+
+#[test]
+fn queued_start_failure_sends_failed_webhook_and_marks_record_failed() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut request = String::new();
+                    let mut body_len: Option<usize> = None;
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let read = match stream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(read) => read,
+                            Err(_) => break,
+                        };
+                        request.push_str(&String::from_utf8_lossy(&buf[..read]));
+                        if let Some((head, body)) = request.split_once("\r\n\r\n") {
+                            let len = *body_len.get_or_insert_with(|| {
+                                head.lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        if name.eq_ignore_ascii_case("content-length") {
+                                            value.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0)
+                            });
+                            if body.len() >= len {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = tx.send(request);
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let mut f = Fixture::new();
+    f.config.webhook_urls = vec![format!("http://{addr}/hook")];
+    f.state
+        .begin_or_reuse("queued-fail".into(), "peer", "song.flac", 8);
+    f.state
+        .push_pending("queued-fail".into(), "peer".into(), "song.flac".into(), 8);
+    // A regular file where the download directory should be makes the queued
+    // start fail deterministically, before any watcher exists.
+    std::fs::write(&f.config.download_dir, b"not a directory").unwrap();
+    let client = f.client();
+    let control = WorkerControl::default();
+    let operation = Operation {
+        control: &control,
+        request: None,
+    };
+    pump_queue(&client, &f.state, &f.store, &f.config, &operation);
+
+    let record = f.state.download("queued-fail").unwrap();
+    assert_eq!(record.status, "failed");
+    assert!(record
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("каталог загрузок")));
+    let request = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("failed queued start must deliver a webhook");
+    receiver.join().unwrap();
+    assert!(request.starts_with("POST /hook HTTP/1.1"), "{request}");
+    assert!(
+        request.contains("\"event\":\"download_finished\""),
+        "{request}"
+    );
+    assert!(request.contains("\"status\":\"failed\""), "{request}");
+    assert!(request.contains("\"id\":\"queued-fail\""), "{request}");
+}
+
+fn live_shared_for_test() -> LiveSearchShared {
+    LiveSearchShared {
+        query: "song".into(),
+        hits: Arc::new(std::sync::Mutex::new(Vec::new())),
+        done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        error: Arc::new(std::sync::Mutex::new(None)),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    }
+}
+
+#[test]
+fn live_search_final_result_is_not_duplicated_by_a_late_poller() {
+    let first = hit();
+    let mut second = hit();
+    second.user = "second-peer".into();
+    second.path = "second.flac".into();
+
+    let shared = live_shared_for_test();
+    assert!(
+        append_live_hits(&shared, vec![first.clone()]),
+        "poller appends before the final result"
+    );
+    publish_live_result(&shared, Ok(vec![first.clone(), second.clone()]));
+    let hits = shared
+        .hits
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(hits.len(), 2);
+    assert!(shared.done.load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        !append_live_hits(&shared, vec![first.clone(), second.clone()]),
+        "poller must not append after done is published"
+    );
+    let hits = shared
+        .hits
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].user, "candidate");
+    assert_eq!(hits[1].user, "second-peer");
+
+    // Race both operations with a barrier many times: either the poller appends
+    // before the final publish (which replaces the list), or it sees `done`
+    // under the hits lock and refuses. The final list must stay exact.
+    for _ in 0..100 {
+        let shared = live_shared_for_test();
+        let final_hits = vec![first.clone(), second.clone()];
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let poller_shared = shared.clone();
+        let poller_barrier = barrier.clone();
+        let poller_hits = final_hits.clone();
+        let poller = std::thread::spawn(move || {
+            poller_barrier.wait();
+            let _ = append_live_hits(&poller_shared, poller_hits);
+        });
+        barrier.wait();
+        publish_live_result(&shared, Ok(final_hits));
+        poller.join().unwrap();
+        let hits = shared
+            .hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(hits.len(), 2, "late poller duplicated the final result");
+        assert_eq!(hits[0].user, "candidate");
+        assert_eq!(hits[1].user, "second-peer");
+    }
+
+    let error_shared = live_shared_for_test();
+    publish_live_result(&error_shared, Err("no session".into()));
+    assert!(error_shared.done.load(std::sync::atomic::Ordering::Acquire));
+    let error = error_shared
+        .error
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(error.as_deref(), Some("search: no session"));
+}
+
+#[test]
+fn webhook_connect_timeout_bounds_unreachable_address() {
+    let started = Instant::now();
+    let result = connect_http_stream("192.0.2.1:81", Duration::from_millis(200));
+    let elapsed = started.elapsed();
+    assert!(result.is_err(), "unreachable address must fail");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "connect must obey its timeout, took {elapsed:?}"
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let stream = connect_http_stream(&addr, Duration::from_secs(1))
+        .expect("local listener must be reachable");
+    drop(stream);
+    drop(listener);
+}
