@@ -2978,7 +2978,12 @@ async fn v0_create_search(
         drop(permit);
         let cancelled = entry.cancelled.load(Ordering::Acquire);
         match outcome {
-            Ok(hits) => {
+            Ok(mut hits) => {
+                // Забаненные пиры скрыты и здесь, как в `/api/searches` и в
+                // живом поиске: README обещает «hidden in search», а Soulbeet
+                // иначе ставил бы загрузки у пира, которого владелец забанил.
+                let peers = engine.state.peer_snapshot();
+                hits.retain(|hit| !peers.get(&hit.user).is_some_and(|stats| stats.banned));
                 let responses = group_search_responses(hits, min_speed);
                 let state_name = if cancelled {
                     "Completed, Cancelled"
