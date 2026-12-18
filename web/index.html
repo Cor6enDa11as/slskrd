@@ -156,56 +156,56 @@
 <header>
   <h1>slskrd<span class="dot">·</span></h1>
   <span class="version" id="version">—</span>
-  <nav class="tabs" aria-label="разделы">
-    <button data-tab="downloads" class="active">Загрузки</button>
-    <button data-tab="search">Поиск</button>
+  <nav class="tabs" aria-label="sections">
+    <button data-tab="downloads" class="active">Downloads</button>
+    <button data-tab="search">Search</button>
   </nav>
-  <button class="theme-btn" id="theme-btn" title="тема">◐</button>
+  <button class="theme-btn" id="theme-btn" title="theme">◐</button>
 </header>
 
 <main>
-  <div class="chips" id="meta">загрузка…</div>
+  <div class="chips" id="meta">loading…</div>
 
   <!-- ЗАГРУЗКИ -->
   <section id="tab-downloads" class="tab-page">
     <div class="toolbar">
       <select id="dl-filter">
-        <option value="all">все статусы</option>
-        <option value="running">активные</option>
-        <option value="queued">очередь</option>
-        <option value="succeeded">успешные</option>
-        <option value="failed">проваленные</option>
-        <option value="cancelled">отменённые</option>
+        <option value="all">all statuses</option>
+        <option value="running">active</option>
+        <option value="queued">queued</option>
+        <option value="succeeded">succeeded</option>
+        <option value="failed">failed</option>
+        <option value="cancelled">cancelled</option>
       </select>
-      <input type="text" id="dl-text" placeholder="фильтр: путь или пир">
-      <label class="check"><input type="checkbox" id="dl-active-first" checked> активные сверху</label>
-      <button id="dl-del-selected" class="ghost danger" disabled>удалить выбранные (<span id="dl-pick-count">0</span>)</button>
+      <input type="text" id="dl-text" placeholder="filter: path or peer">
+      <label class="check"><input type="checkbox" id="dl-active-first" checked> active first</label>
+      <button id="dl-del-selected" class="ghost danger" disabled>delete selected (<span id="dl-pick-count">0</span>)</button>
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
-        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" title="выбрать все завершённые"></th><th>пир</th><th>файл</th><th>статус</th><th>прогресс</th><th></th></tr></thead>
+        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" title="select all finished"></th><th>peer</th><th>file</th><th>status</th><th>progress</th><th></th></tr></thead>
         <tbody id="dl-rows"></tbody>
       </table>
-      <div class="empty" id="dl-empty" hidden>загрузок пока нет</div>
+      <div class="empty" id="dl-empty" hidden>no downloads yet</div>
     </div>
   </section>
 
   <!-- ПОИСК -->
   <section id="tab-search" class="tab-page" hidden>
     <form id="search-form" class="toolbar">
-      <input type="text" id="search-query" placeholder="что ищем — артист, трек, альбом" autofocus>
+      <input type="text" id="search-query" placeholder="what to find — artist, track, album" autofocus>
       <label class="check"><input type="checkbox" id="search-lossless" checked> lossless</label>
-      <label class="check"><input type="checkbox" id="search-dedupe" checked> отсев дублей</label>
-      <button type="submit" class="primary" id="search-go">искать</button>
+      <label class="check"><input type="checkbox" id="search-dedupe" checked> hide duplicates</label>
+      <button type="submit" class="primary" id="search-go">search</button>
     </form>
-    <div class="meta" id="search-note">введите запрос — поиск занимает до 15 секунд</div>
-    <button id="search-best" class="primary" disabled>скачать лучший вариант (автоподбор)</button>
+    <div class="meta" id="search-note">enter a query — a search takes up to 15 seconds</div>
+    <button id="search-best" class="primary" disabled>download best match (auto-pick)</button>
     <div class="panel" style="padding:0 16px; margin-top:14px;">
       <table>
-        <thead><tr><th>файл</th><th>пир</th><th class="num">размер</th><th class="num">скорость</th><th>слот</th><th></th></tr></thead>
+        <thead><tr><th>file</th><th>peer</th><th class="num">size</th><th class="num">speed</th><th>slot</th><th></th></tr></thead>
         <tbody id="search-rows"></tbody>
       </table>
-      <div class="empty" id="search-empty" hidden>результатов нет</div>
+      <div class="empty" id="search-empty" hidden>no results</div>
     </div>
   </section>
 </main>
@@ -216,18 +216,18 @@
 "use strict";
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmtBytes = (n) => !Number.isFinite(n) || n <= 0 ? "—" :
-  n >= 1073741824 ? (n / 1073741824).toFixed(2) + " ГБ" :
-  n >= 1048576 ? (n / 1048576).toFixed(1) + " МБ" :
-  n >= 1024 ? (n / 1024).toFixed(0) + " КБ" : n + " Б";
-const fmtSpeed = (n) => n ? fmtBytes(n) + "/с" : "—";
+  n >= 1073741824 ? (n / 1073741824).toFixed(2) + " GB" :
+  n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" :
+  n >= 1024 ? (n / 1024).toFixed(0) + " KB" : n + " B";
+const fmtSpeed = (n) => n ? fmtBytes(n) + "/s" : "—";
 const fmtUptime = (s) => {
   if (!Number.isFinite(s) || s <= 0) return "—";
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  return (d ? d + " д " : "") + (h ? h + " ч " : "") + m + " мин";
+  return (d ? d + " d " : "") + (h ? h + " h " : "") + m + " min";
 };
-const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " назад";
+const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " ago";
 const basename = (p) => String(p || "").split(/[\\/]/).pop() || p || "—";
-const STATUS_RU = { running: "активна", queued: "в очереди", succeeded: "успешно", failed: "провал", cancelled: "отменена" };
+const STATUS_LABEL = { running: "running", queued: "queued", succeeded: "succeeded", failed: "failed", cancelled: "cancelled" };
 
 // Единая точка запроса: токен из localStorage, проверка HTTP-статуса,
 // человекочитаемая ошибка из JSON-тела, отдельное сообщение для 401.
@@ -250,8 +250,8 @@ async function api(path, opts = {}) {
   }
   return r.json();
 }
-const failText = (e) => e && e.status === 401 ? "нужен токен API (slskrd-token в localStorage)" :
-  (e && e.detail) || (e && e.message) || "неизвестная ошибка";
+const failText = (e) => e && e.status === 401 ? "API token required (slskrd-token in localStorage)" :
+  (e && e.detail) || (e && e.message) || "unknown error";
 
 // ---------- темы ----------
 document.documentElement.dataset.theme = localStorage.getItem("slskrd-theme") || "dark";
@@ -426,13 +426,13 @@ function rowCells(d) {
     ? `<td class="pick"><input type="checkbox" class="pick" data-id="${esc(d.id)}"${dlPick.has(String(d.id)) ? " checked" : ""}></td>`
     : `<td class="pick"></td>`;
   const actions = active
-    ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">отменить</button>`
+    ? `<button class="ghost danger" data-act="cancel" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">cancel</button>`
     : d.status === "failed"
-      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">повторить</button>`
+      ? `<button class="ghost ok" data-act="retry" data-id="${esc(d.id)}" data-path="${esc(d.remote_path)}">retry</button>`
       : "";
   return `${pick}<td class="mono">${esc(d.user)}</td>
     <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
-    <td><span class="pill ${esc(d.status)}">${esc(STATUS_RU[d.status] || d.status)}</span>${err}</td>
+    <td><span class="pill ${esc(d.status)}">${esc(STATUS_LABEL[d.status] || d.status)}</span>${err}</td>
     <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
         <div class="pct pct-line">${pct}% · ${fmtBytes(done)} / ${fmtBytes(total)}</div></td>
     <td>${actions}</td>`;
@@ -445,16 +445,16 @@ async function deleteRows(ids, title) {
       method: "POST",
       body: JSON.stringify({ ids, files: true }),
     });
-    const parts = [`удалено ${(r.deleted || []).length}`];
-    if (r.files_removed) parts.push(`каталогов с диска ${r.files_removed}`);
-    if ((r.skipped_active || []).length) parts.push(`активных пропущено ${r.skipped_active.length}`);
-    if ((r.missing || []).length) parts.push(`не найдено ${r.missing.length}`);
-    if ((r.failed || []).length) parts.push(`ошибок ${r.failed.length}`);
+    const parts = [`deleted ${(r.deleted || []).length}`];
+    if (r.files_removed) parts.push(`directories removed ${r.files_removed}`);
+    if ((r.skipped_active || []).length) parts.push(`active skipped ${r.skipped_active.length}`);
+    if ((r.missing || []).length) parts.push(`not found ${r.missing.length}`);
+    if ((r.failed || []).length) parts.push(`failed ${r.failed.length}`);
     toast(`${title}: ${parts.join(", ")}`, (r.failed || []).length ? "bad" : "ok");
     ids.forEach((id) => dlPick.delete(String(id)));
     lastData = "";
   } catch (err) {
-    toast("не удалось удалить: " + failText(err), "bad");
+    toast("delete failed: " + failText(err), "bad");
   }
   syncPickUi();
 }
@@ -483,8 +483,8 @@ dlDelSelected.addEventListener("click", async () => {
     .filter((box) => box.checked)
     .map((box) => box.dataset.id);
   if (!ids.length) return;
-  if (!confirm(`Удалить ${ids.length} записей и их каталоги с диска?`)) return;
-  await deleteRows(ids, "удаление выбранных");
+  if (!confirm(`Delete ${ids.length} records and their directories from disk?`)) return;
+  await deleteRows(ids, "delete selected");
 });
 
 dlRows.addEventListener("click", async (e) => {
@@ -492,21 +492,21 @@ dlRows.addEventListener("click", async (e) => {
   if (!btn) return;
   const id = btn.dataset.id;
   if (btn.dataset.act === "cancel") {
-    if (!confirm("Отменить загрузку «" + basename(btn.dataset.path) + "»?")) return;
+    if (!confirm("Cancel download \"" + basename(btn.dataset.path) + "»?")) return;
     try {
       const r = await api("/api/downloads/" + encodeURIComponent(id), { method: "DELETE" });
       if (r && r.outcome === "already_finished")
-        toast("загрузка уже завершилась («" + (STATUS_RU[r.state] || r.state) + "») — отменять нечего");
-      else toast("загрузка отменена", "ok");
+        toast("download already finished (" + (STATUS_LABEL[r.state] || r.state) + ") — nothing to cancel");
+      else toast("download cancelled", "ok");
     }
-    catch (err) { toast("не удалось отменить: " + failText(err), "bad"); }
+    catch (err) { toast("cancel failed: " + failText(err), "bad"); }
   } else if (btn.dataset.act === "retry") {
     // Путь в окне подтверждения — та же страховка от клика мимо строки, что и
     // у отмены: повтор уводит к другому пиру, промах кончается лишней загрузкой.
-    if (!confirm("Повторить загрузку «" + basename(btn.dataset.path || "") + "»?")) return;
+    if (!confirm("Retry download \"" + basename(btn.dataset.path || "") + "»?")) return;
     try { await api("/api/downloads/" + encodeURIComponent(id) + "/retry", { method: "POST" });
-      toast("повтор запущен", "ok"); }
-    catch (err) { toast("не удалось повторить: " + failText(err), "bad"); }
+      toast("retry started", "ok"); }
+    catch (err) { toast("retry failed: " + failText(err), "bad"); }
   }
   lastData = "";
 });
@@ -527,7 +527,7 @@ searchForm.addEventListener("submit", async (e) => {
   const query = searchQuery.value.trim();
   if (!query) return;
   searchGo.disabled = true;
-  searchNote.textContent = "поиск…";
+  searchNote.textContent = "searching…";
   try {
     const r = await api("/api/searches", { method: "POST", body: JSON.stringify({
       query, limit: 50, dedupe: searchDedupe.checked,
@@ -535,20 +535,20 @@ searchForm.addEventListener("submit", async (e) => {
     })});
     lastQuery = query;
     searchNote.textContent =
-      `найдено ${r.returned ?? 0} из ${r.total_found ?? 0}` +
-      (r.truncated ? " · показаны лучшие" : "");
+      `found ${r.returned ?? 0} of ${r.total_found ?? 0}` +
+      (r.truncated ? " · showing the best" : "");
     searchBest.disabled = !(r.returned > 0);
     searchRows.innerHTML = (r.results || []).map((h) => `<tr>
       <td class="path mono">${esc(h.path)}</td>
       <td class="mono">${esc(h.user)}</td>
       <td class="num mono">${fmtBytes(h.size)}</td>
       <td class="num mono">${fmtSpeed(h.speed)}</td>
-      <td>${h.free_slot ? '<span class="pill succeeded">свободен</span>' : '<span class="pill cancelled">занят</span>'}</td>
-      <td><button class="ghost ok" data-act="dl" data-user="${esc(h.user)}" data-path="${esc(h.path)}" data-size="${h.size ?? 0}">скачать</button></td>
+      <td>${h.free_slot ? '<span class="pill succeeded">free</span>' : '<span class="pill cancelled">busy</span>'}</td>
+      <td><button class="ghost ok" data-act="dl" data-user="${esc(h.user)}" data-path="${esc(h.path)}" data-size="${h.size ?? 0}">download</button></td>
     </tr>`).join("") || "";
     document.getElementById("search-empty").hidden = (r.returned ?? 0) > 0;
   } catch (err) {
-    searchNote.textContent = "поиск не удался: " + failText(err);
+    searchNote.textContent = "search failed: " + failText(err);
   } finally {
     searchGo.disabled = false;
   }
@@ -561,9 +561,9 @@ searchRows.addEventListener("click", async (e) => {
     const r = await api("/api/downloads", { method: "POST", body: JSON.stringify({
       user: btn.dataset.user, remotePath: btn.dataset.path, size: Number(btn.dataset.size) || 0,
     })});
-    toast("заказано у " + btn.dataset.user + ": " + basename(btn.dataset.path), "ok");
+    toast("queued from " + btn.dataset.user + ": " + basename(btn.dataset.path), "ok");
     if (r && r.downloadId) showTab("downloads");
-  } catch (err) { toast("не удалось заказать: " + failText(err), "bad"); }
+  } catch (err) { toast("queue failed: " + failText(err), "bad"); }
 });
 
 searchBest.addEventListener("click", async () => {
@@ -573,9 +573,9 @@ searchBest.addEventListener("click", async () => {
     const r = await api("/api/fetch", { method: "POST", body: JSON.stringify({
       query: lastQuery, lossless: searchLoss.checked, wait_seconds: 0,
     })});
-    toast("автоподбор: заказ " + (r.id || r.downloadId || ""), "ok");
+    toast("auto-pick: order " + (r.id || r.downloadId || ""), "ok");
     showTab("downloads");
-  } catch (err) { toast("автоподбор не удался: " + failText(err), "bad"); }
+  } catch (err) { toast("auto-pick failed: " + failText(err), "bad"); }
   finally { searchBest.disabled = false; }
 });
 
@@ -607,10 +607,10 @@ async function tick() {
       meta.classList.add("bad");
       if (e && e.status === 401) {
         meta.textContent =
-          "доступ запрещён: требуется токен API (slskrd-token в localStorage)";
+          "access denied: API token required (slskrd-token in localStorage)";
       } else {
-        meta.textContent = "нет связи с демоном: " + failText(e) +
-          (lastData ? " · данные устарели" : "");
+        meta.textContent = "no connection to the daemon: " + failText(e) +
+          (lastData ? " · data is stale" : "");
       }
       return;
     }
@@ -624,19 +624,19 @@ async function tick() {
     // память, разрывы) живут в /api/stats для агента, а не в UI: владельцу
     // они ничего не говорят. Ошибки показываем ТОЛЬКО когда они есть.
     meta.innerHTML =
-      `<span class="chip">активных <b>${status.active_downloads ?? 0}</b> / ${status.max_active_downloads ?? "—"}</span>` +
-      `<span class="chip">в очереди <b>${status.pending ?? 0}</b></span>` +
-      `<span class="chip">всего <b>${status.total_downloads ?? 0}</b></span>` +
-      `<span class="chip muted">работает ${fmtUptime(status.uptime_seconds)}</span>` +
-      `<span class="chip muted">обновлено ${new Date().toTimeString().slice(0, 8)}</span>` +
+      `<span class="chip">active <b>${status.active_downloads ?? 0}</b> / ${status.max_active_downloads ?? "—"}</span>` +
+      `<span class="chip">queued <b>${status.pending ?? 0}</b></span>` +
+      `<span class="chip">total <b>${status.total_downloads ?? 0}</b></span>` +
+      `<span class="chip muted">uptime ${fmtUptime(status.uptime_seconds)}</span>` +
+      `<span class="chip muted">updated ${new Date().toTimeString().slice(0, 8)}</span>` +
       (status.last_error
-        ? `<span class="chip bad">последняя ошибка: ${esc(status.last_error)}</span>`
+        ? `<span class="chip bad">last error: ${esc(status.last_error)}</span>`
         : "") +
       (status.degraded
-        ? `<span class="chip bad">хранилище: ${esc(status.persistence_error || "не сохраняется")}</span>`
+        ? `<span class="chip bad">storage: ${esc(status.persistence_error || "not persisting")}</span>`
         : "") +
       (list.truncated
-        ? `<span class="chip muted">показаны ${list.returned} из ${list.total}</span>`
+        ? `<span class="chip muted">showing ${list.returned} of ${list.total}</span>`
         : "");
 
     const data = JSON.stringify([list, dlFilter.value, dlText.value, dlActiveFirst.checked]);
@@ -648,8 +648,8 @@ async function tick() {
     // Сюда дожимаются только исключения вне запросов (защита рендера).
     const meta = document.getElementById("meta");
     meta.classList.add("bad");
-    meta.textContent = "нет связи с демоном: " + failText(e) +
-      (lastData ? " · данные устарели" : "");
+    meta.textContent = "no connection to the daemon: " + failText(e) +
+      (lastData ? " · data is stale" : "");
   } finally {
     // Цепочка вместо setInterval: следующий тик только после завершения
     // предыдущего, параллельные опросы невозможны.
