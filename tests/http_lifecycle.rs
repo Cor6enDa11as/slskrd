@@ -71,6 +71,7 @@ mod engine {
                     config: self.config.clone(),
                     store: Store::new(&std::path::PathBuf::from(&self.config.state_dir)),
                     cancel: client.cancel_handle(),
+                    client: None,
                     live: Default::default(),
                     control: Arc::new(WorkerControl::default()),
                     worker: Default::default(),
@@ -84,7 +85,15 @@ mod engine {
                     // Search is the only simulated network boundary; dispatch,
                     // admission, persistence and both HTTP handlers are real.
                     p1_tests::set_search_hook(Box::new(search));
-                    run_engine(client, urgent, normal, state, store, config, control);
+                    run_engine(
+                        std::sync::Arc::new(std::sync::RwLock::new(client)),
+                        urgent,
+                        normal,
+                        state,
+                        store,
+                        config,
+                        control,
+                    );
                 });
                 *engine.worker.lock().unwrap() = Some(worker);
                 engine
@@ -396,6 +405,92 @@ mod engine {
             assert_eq!(response.status(), 404);
             assert_eq!(body(response).await["code"], "not_found");
             engine.shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn live_search_sse_streams_partial_results_then_done_or_error() {
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(vec![hit()]));
+            let first = hit();
+            let mut second = hit();
+            second.user = "second-peer".into();
+            second.path = "second.flac".into();
+            second.speed = Some(500);
+            let live = crate::engine::test_live_search(
+                "song",
+                vec![vec![first.clone()], vec![first, second]],
+            );
+            let query = crate::api::SearchStreamQuery {
+                query: "song".into(),
+                limit: Some(10),
+                dedupe: false,
+                lossless_only: false,
+                free_slot_only: false,
+                timeout_seconds: None,
+            };
+            let response =
+                crate::api::stream_test_seams::stream_with_live(engine.clone(), query, live).await;
+            assert_eq!(response.status(), 200);
+            assert!(response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/event-stream")));
+            let bytes = axum::body::to_bytes(response.into_body(), 1_048_576)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let mut events: Vec<(String, serde_json::Value)> = Vec::new();
+            let mut name = String::new();
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("event: ") {
+                    name = rest.to_owned();
+                } else if let Some(rest) = line.strip_prefix("data: ") {
+                    events.push((name.clone(), serde_json::from_str(rest).unwrap()));
+                }
+            }
+            let results: Vec<_> = events
+                .iter()
+                .filter(|(event, _)| event == "results")
+                .collect();
+            assert!(!results.is_empty(), "partial results expected: {text}");
+            assert_eq!(results[0].1["complete"], false);
+            assert_eq!(results[0].1["results"].as_array().unwrap().len(), 1);
+            let done = events
+                .iter()
+                .find(|(event, _)| event == "done")
+                .expect("done event expected");
+            assert_eq!(done.1["complete"], true);
+            assert_eq!(done.1["results"].as_array().unwrap().len(), 2);
+            assert_eq!(done.1["total_found"], 2);
+            assert!(!events.iter().any(|(event, _)| event == "error"));
+
+            let f2 = Fixture::new();
+            let engine2 = f2.start(|| Ok(vec![hit()]));
+            let live = crate::engine::test_live_search_error("song", "search: no session");
+            let response = crate::api::stream_test_seams::stream_with_live(
+                engine2.clone(),
+                crate::api::SearchStreamQuery {
+                    query: "song".into(),
+                    limit: None,
+                    dedupe: false,
+                    lossless_only: false,
+                    free_slot_only: false,
+                    timeout_seconds: None,
+                },
+                live,
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            assert!(text.contains("event: error"), "{text}");
+            assert!(text.contains("search: no session"), "{text}");
+            assert!(text.contains("\"complete\":true"), "{text}");
+            engine.shutdown().await.unwrap();
+            engine2.shutdown().await.unwrap();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

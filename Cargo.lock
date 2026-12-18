@@ -523,6 +523,7 @@ name = "slskrd"
 version = "0.4.0"
 dependencies = [
  "axum",
+ "futures-util",
  "libc",
  "serde",
  "serde_json",

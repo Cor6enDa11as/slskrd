@@ -90,6 +90,7 @@ async fn refused_cancel_does_not_remove_work() {
         config,
         store: Store::new(&std::env::temp_dir().join("unused-store-no-writes")),
         cancel: client.cancel_handle(),
+        client: None,
         live: std::sync::Mutex::new(Vec::new()),
         control: Arc::new(WorkerControl::default()),
         worker: std::sync::Mutex::new(None),

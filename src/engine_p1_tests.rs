@@ -91,6 +91,7 @@ impl Fixture {
                 config: self.config.clone(),
                 store: self.store.clone(),
                 cancel: client.cancel_handle(),
+                client: None,
                 live: Default::default(),
                 control: Arc::new(WorkerControl::default()),
                 worker: Default::default(),
@@ -119,7 +120,15 @@ impl Fixture {
                 set_search_hook(hook as Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>);
             }
             START.with(|hook| *hook.borrow_mut() = start_hook.map(|h| h as Box<dyn FnMut()>));
-            run_engine(client, urgent, normal, state, store, config, control);
+            run_engine(
+                std::sync::Arc::new(std::sync::RwLock::new(client)),
+                urgent,
+                normal,
+                state,
+                store,
+                config,
+                control,
+            );
         });
         *engine.worker.lock().unwrap() = Some(worker);
     }
@@ -191,7 +200,15 @@ async fn full_urgent_queue_cannot_lose_shutdown_or_start_pending() {
     let worker = std::thread::spawn(move || {
         ready.send(()).unwrap();
         gate.recv().unwrap();
-        run_engine(client, urgent, normal, state, store, config, control);
+        run_engine(
+            std::sync::Arc::new(std::sync::RwLock::new(client)),
+            urgent,
+            normal,
+            state,
+            store,
+            config,
+            control,
+        );
     });
     *engine.worker.lock().unwrap() = Some(worker);
     wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -543,7 +560,15 @@ async fn shutdown_timeout_is_explicit_and_does_not_cancel_live_worker() {
     let config = f.config.clone();
     let worker = std::thread::spawn(move || {
         gate.recv().unwrap();
-        run_engine(client, urgent, normal, state, store, config, control);
+        run_engine(
+            std::sync::Arc::new(std::sync::RwLock::new(client)),
+            urgent,
+            normal,
+            state,
+            store,
+            config,
+            control,
+        );
     });
     *engine.worker.lock().unwrap() = Some(worker);
     let error = engine

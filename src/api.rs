@@ -5,10 +5,14 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{delete, get, post},
     Json, Router,
 };
+use futures_util::stream;
 use serde_json::json;
 
 use crate::engine::{self, Engine};
@@ -201,6 +205,25 @@ pub(crate) mod peer_test_seams {
 }
 
 #[cfg(test)]
+pub(crate) mod stream_test_seams {
+    #![allow(dead_code)]
+    use super::{stream_live_search_response, SearchStreamQuery};
+    use crate::engine::{Engine, LiveSearch};
+    use axum::response::Response;
+    use std::sync::Arc;
+
+    /// Живой SSE-ответ с заранее заданным источником стадий.
+    pub(crate) async fn stream_with_live(
+        engine: Arc<Engine>,
+        query: SearchStreamQuery,
+        live: LiveSearch,
+    ) -> Response {
+        let params = query.params();
+        stream_live_search_response(engine, params, live).await
+    }
+}
+
+#[cfg(test)]
 #[allow(dead_code)]
 pub(crate) async fn lifecycle_test_request(
     engine: Arc<Engine>,
@@ -302,6 +325,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         .route("/api/peers/:user", get(get_peer))
         .route("/api/peers/:user/ban", post(ban_peer).delete(unban_peer))
         .route("/api/searches", post(search))
+        .route("/api/searches/stream", get(stream_search))
         .route("/api/uploads", get(uploads_list).delete(uploads_cancel))
         .route("/api/metrics", get(metrics))
         .route("/api/fetch", post(fetch))
@@ -1043,76 +1067,17 @@ async fn search(
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
-    let dedupe = request.dedupe;
-    let lossless_only = request.lossless_only;
-    let free_slot_only = request.free_slot_only;
     match state.engine.search(request.query).await {
         Ok(all) => {
-            let total_found = all.len();
             let peers = state.engine.state.peer_snapshot();
-            let hits: Vec<_> = all
-                .into_iter()
-                .filter(|hit| !peers.get(&hit.user).is_some_and(|stats| stats.banned))
-                .filter(|hit| !free_slot_only || hit.free_slot)
-                .filter(|hit| !lossless_only || crate::audio::is_lossless(&hit.path))
-                .collect();
-            let matched = hits.len();
-            // ⛔ Отсев дублей ДО сортировки = выкинутые живые пиры. Прежний
-            // порядок (dedupe → sort → truncate) оставлял у трека ПЕРВОГО
-            // пришедшего по сети пира, то есть «blind» мог остаться mp3, а все
-            // FLAC того же трека отсекались ключом. Отсортированный список идёт
-            // группами равных ключей: ранжируем группу и берём лучшего.
-            let mut sorted = hits;
-            if dedupe {
-                sorted.sort_by_key(|a| track_key(&a.path));
-            }
-            let mut groups: Vec<Vec<SearchHit>> = Vec::new();
-            if dedupe {
-                for hit in sorted.into_iter() {
-                    match groups.last_mut() {
-                        Some(group) if track_key(&group[0].path) == track_key(&hit.path) => {
-                            group.push(hit);
-                        }
-                        _ => groups.push(vec![hit]),
-                    }
-                }
-                for group in &mut groups {
-                    rank_dedupe_group(group, &peers);
-                }
-            } else {
-                groups.extend(sorted.into_iter().map(|hit| vec![hit]));
-            }
-            // После ранжирования — общий порядок: свободный слот и скорость,
-            // затем качество. Хвостовой срез `limit` режет ХУДШИЕ, отсюда
-            // «top-N» — действительно лучшие N, а не первые N пришедшие.
-            let scanned = if dedupe { groups.len() } else { matched };
-            let mut best: Vec<SearchHit> = groups
-                .into_iter()
-                .map(|mut group| group.swap_remove(0))
-                .collect();
-            best.sort_by(|a, b| {
-                b.free_slot.cmp(&a.free_slot).then(
-                    peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
-                        .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
-                )
-            });
-            if best.len() > limit {
-                best.truncate(limit);
-            }
-            // `total_found` — сколько отдал поиск, `matched_after_filters` —
-            // сколько уникальных треков после фильтров и отсева дублей,
-            // `matched_before_dedupe` — сколько было до отсева. `results` —
-            // `limit` лучших из всех просмотренных; `truncated` явно говорит,
-            // что в ответе не всё.
-            let truncated = best.len() < scanned;
-            Json(json!({
-                "results": best,
-                "returned": best.len(),
-                "matched_after_filters": scanned,
-                "matched_before_dedupe": matched,
-                "total_found": total_found,
-                "truncated": truncated,
-            }))
+            Json(format_search_response(
+                all,
+                &peers,
+                limit,
+                request.dedupe,
+                request.lossless_only,
+                request.free_slot_only,
+            ))
             .into_response()
         }
         Err(error) => (
@@ -1121,6 +1086,248 @@ async fn search(
         )
             .into_response(),
     }
+}
+
+/// Отфильтровать, ранжировать и обрезать хиты поиска. Общая логика для
+/// блокирующего `/api/searches` и живого SSE-потока.
+fn format_search_response(
+    all: Vec<SearchHit>,
+    peers: &BTreeMap<String, PeerStats>,
+    limit: usize,
+    dedupe: bool,
+    lossless_only: bool,
+    free_slot_only: bool,
+) -> serde_json::Value {
+    let total_found = all.len();
+    let hits: Vec<_> = all
+        .into_iter()
+        .filter(|hit| !peers.get(&hit.user).is_some_and(|stats| stats.banned))
+        .filter(|hit| !free_slot_only || hit.free_slot)
+        .filter(|hit| !lossless_only || crate::audio::is_lossless(&hit.path))
+        .collect();
+    let matched = hits.len();
+    // ⛔ Отсев дублей ДО сортировки = выкинутые живые пиры. Прежний
+    // порядок (dedupe → sort → truncate) оставлял у трека ПЕРВОГО
+    // пришедшего по сети пира, то есть «blind» мог остаться mp3, а все
+    // FLAC того же трека отсекались ключом. Отсортированный список идёт
+    // группами равных ключей: ранжируем группу и берём лучшего.
+    let mut sorted = hits;
+    if dedupe {
+        sorted.sort_by_key(|a| track_key(&a.path));
+    }
+    let mut groups: Vec<Vec<SearchHit>> = Vec::new();
+    if dedupe {
+        for hit in sorted.into_iter() {
+            match groups.last_mut() {
+                Some(group) if track_key(&group[0].path) == track_key(&hit.path) => {
+                    group.push(hit);
+                }
+                _ => groups.push(vec![hit]),
+            }
+        }
+        for group in &mut groups {
+            rank_dedupe_group(group, peers);
+        }
+    } else {
+        groups.extend(sorted.into_iter().map(|hit| vec![hit]));
+    }
+    // После ранжирования — общий порядок: свободный слот и скорость,
+    // затем качество. Хвостовой срез `limit` режет ХУДШИЕ, отсюда
+    // «top-N» — действительно лучшие N, а не первые N пришедшие.
+    let scanned = if dedupe { groups.len() } else { matched };
+    let mut best: Vec<SearchHit> = groups
+        .into_iter()
+        .map(|mut group| group.swap_remove(0))
+        .collect();
+    best.sort_by(|a, b| {
+        b.free_slot.cmp(&a.free_slot).then(
+            peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
+                .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
+        )
+    });
+    if best.len() > limit {
+        best.truncate(limit);
+    }
+    // `total_found` — сколько отдал поиск, `matched_after_filters` —
+    // сколько уникальных треков после фильтров и отсева дублей,
+    // `matched_before_dedupe` — сколько было до отсева. `results` —
+    // `limit` лучших из всех просмотренных; `truncated` явно говорит,
+    // что в ответе не всё.
+    let truncated = best.len() < scanned;
+    json!({
+        "results": best,
+        "returned": best.len(),
+        "matched_after_filters": scanned,
+        "matched_before_dedupe": matched,
+        "total_found": total_found,
+        "truncated": truncated,
+    })
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct SearchStreamQuery {
+    #[serde(rename = "query", alias = "searchText", alias = "search_text")]
+    pub(crate) query: String,
+    #[serde(default)]
+    pub(crate) limit: Option<usize>,
+    #[serde(default)]
+    pub(crate) dedupe: bool,
+    #[serde(default)]
+    pub(crate) lossless_only: bool,
+    #[serde(default)]
+    pub(crate) free_slot_only: bool,
+    #[serde(default)]
+    pub(crate) timeout_seconds: Option<u64>,
+}
+
+#[derive(Clone)]
+struct SearchStreamParams {
+    limit: usize,
+    dedupe: bool,
+    lossless_only: bool,
+    free_slot_only: bool,
+}
+
+impl SearchStreamQuery {
+    fn params(&self) -> SearchStreamParams {
+        SearchStreamParams {
+            limit: self
+                .limit
+                .unwrap_or(DEFAULT_SEARCH_LIMIT)
+                .clamp(1, MAX_SEARCH_LIMIT),
+            dedupe: self.dedupe,
+            lossless_only: self.lossless_only,
+            free_slot_only: self.free_slot_only,
+        }
+    }
+}
+
+struct SearchStreamState {
+    engine: Arc<Engine>,
+    live: engine::LiveSearch,
+    params: SearchStreamParams,
+    /// (hits, done, has_error) последнего отправленного события.
+    last: Option<(usize, bool, bool)>,
+    finished: bool,
+}
+
+/// GET /api/searches/stream — живой поиск через Server-Sent Events.
+/// События: `results` (частичный снимок, `complete:false`), `done` (финал,
+/// `complete:true`) или `error`. Обрыв соединения отменяет поиск.
+async fn stream_search(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<SearchStreamQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    if query.query.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "нужен query" })),
+        )
+            .into_response();
+    }
+    if query.timeout_seconds == Some(0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "timeout_seconds должен быть больше нуля" })),
+        )
+            .into_response();
+    }
+    let timeout = query.timeout_seconds.map(std::time::Duration::from_secs);
+    match state.engine.start_live_search(query.query.clone(), timeout) {
+        Ok(live) => {
+            let params = query.params();
+            stream_live_search_response(state.engine.clone(), params, live).await
+        }
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": error, "code": "search_failed", "retryable": true })),
+        )
+            .into_response(),
+    }
+}
+
+async fn stream_live_search_response(
+    engine: Arc<Engine>,
+    params: SearchStreamParams,
+    live: engine::LiveSearch,
+) -> Response {
+    let initial = SearchStreamState {
+        engine,
+        live,
+        params,
+        last: Some((0, false, false)),
+        finished: false,
+    };
+    let events = stream::unfold(initial, |mut state| async move {
+        loop {
+            if state.finished {
+                return None;
+            }
+            let (hits, done, error) = state.live.snapshot();
+            let marker = (hits.len(), done, error.is_some());
+            if state.last.as_ref() == Some(&marker) {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                continue;
+            }
+            state.last = Some(marker);
+            if let Some(error) = error {
+                state.finished = true;
+                let payload = json!({
+                    "error": error,
+                    "code": "search_failed",
+                    "retryable": true,
+                    "complete": true,
+                });
+                return Some((
+                    Ok::<_, std::convert::Infallible>(
+                        Event::default().event("error").data(payload.to_string()),
+                    ),
+                    state,
+                ));
+            }
+            let peers = state.engine.state.peer_snapshot();
+            let mut payload = format_search_response(
+                hits,
+                &peers,
+                state.params.limit,
+                state.params.dedupe,
+                state.params.lossless_only,
+                state.params.free_slot_only,
+            );
+            if done {
+                payload["complete"] = json!(true);
+                state.finished = true;
+                return Some((
+                    Ok(Event::default().event("done").data(payload.to_string())),
+                    state,
+                ));
+            }
+            payload["complete"] = json!(false);
+            return Some((
+                Ok(Event::default().event("results").data(payload.to_string())),
+                state,
+            ));
+        }
+    });
+    let sse = Sse::new(events).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(10))
+            .text("keep-alive"),
+    );
+    let mut response = sse.into_response();
+    response.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        "x-accel-buffering",
+        axum::http::HeaderValue::from_static("no"),
+    );
+    response
 }
 
 /// Ключ «того же трека»: имя без расширения, без ведущего номера и без
