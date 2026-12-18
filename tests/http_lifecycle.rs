@@ -494,6 +494,92 @@ mod engine {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_search_hides_banned_peers_like_the_rest_of_search() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            f.state.set_peer_ban("banned-peer", true, Some("test"));
+            let mut banned = hit();
+            banned.user = "banned-peer".into();
+            banned.path = "banned.flac".into();
+            let allowed = hit();
+            let engine = f.start(move || Ok(vec![banned.clone(), allowed.clone()]));
+            let app = crate::api::router(engine.clone(), None);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v0/searches")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"id":"banned-v0","searchText":"song"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 201);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(created["id"], "banned-v0");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v0/searches/banned-v0")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if status["isComplete"].as_bool() == Some(true) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "v0 search did not complete in time: {status}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v0/searches/banned-v0/responses")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let responses: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let users: Vec<&str> = responses
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|response| response["username"].as_str())
+                .collect();
+            assert!(!users.contains(&"banned-peer"), "{responses}");
+            assert!(users.contains(&"candidate"), "{responses}");
+            engine.shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn offline_peer_folder_endpoints_degrade_with_retryable_503() {
             /// Контракт одного деград-эндпоинта: 503, код, retryable.
             async fn expect_degrade(response: axum::response::Response, expected_code: &str) {
