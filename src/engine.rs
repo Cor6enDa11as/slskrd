@@ -813,12 +813,14 @@ impl Engine {
                         Some(run_shared.cancel.clone()),
                     )
                 };
-                let final_hits = result.map(|responses| {
-                    responses
-                        .into_iter()
-                        .flat_map(response_hits)
-                        .collect::<Vec<_>>()
-                });
+                let final_hits = result
+                    .map(|responses| {
+                        responses
+                            .into_iter()
+                            .flat_map(response_hits)
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|error| error.to_string());
                 // ⛔ Итог и `done` публикуются под замком `hits`: поток опроса
                 // дописывает свежие ответы под тем же замком и только пока
                 // `done` не выставлен. Иначе он мог дописать уже учтённые
