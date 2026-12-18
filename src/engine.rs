@@ -149,6 +149,9 @@ pub struct Engine {
     config: Config,
     store: Store,
     cancel: CancelHandle,
+    /// Общий клиент для воркера и фоновых живых поисков (SSE). Тесты,
+    /// поднимающие движок вручную без сети, оставляют `None`.
+    client: Option<Arc<std::sync::RwLock<Client>>>,
     #[allow(dead_code)]
     live: std::sync::Mutex<Vec<(String, CancelHandle)>>,
     control: Arc<WorkerControl>,
@@ -725,6 +728,8 @@ impl Engine {
         let state_for_worker = state.clone();
         let worker_config = config.clone();
         let store_for_worker = store.clone();
+        let client = Arc::new(std::sync::RwLock::new(client));
+        let client_for_worker = client.clone();
 
         // Один поток на весь блокирующий движок. Два потока в tokio остаются
         // под HTTP — так демон держится в считанных десятках мегабайт.
@@ -732,7 +737,7 @@ impl Engine {
             .name("slskrd-engine".to_owned())
             .spawn(move || {
                 run_engine(
-                    client,
+                    client_for_worker,
                     rx_urgent,
                     rx_normal,
                     state_for_worker,
@@ -750,6 +755,7 @@ impl Engine {
             config,
             store,
             cancel,
+            client: Some(client),
             live: std::sync::Mutex::new(Vec::new()),
             control,
             worker: std::sync::Mutex::new(Some(worker)),
@@ -765,6 +771,76 @@ impl Engine {
     /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
         self.search_with_options(query, None, None).await
+    }
+
+    /// Живой (SSE) поиск: результат копится в фоне, HTTP-поток забирает
+    /// снимки по мере прихода ответов пиров и не держит воркер движка.
+    pub fn start_live_search(
+        &self,
+        query: String,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<LiveSearch, String> {
+        let Some(client) = self.client.clone() else {
+            return Err("живой поиск недоступен: клиент движка не инициализирован".to_owned());
+        };
+        let mut budget = std::time::Duration::from_secs(self.config.search_timeout_seconds);
+        if let Some(requested) = timeout {
+            budget = budget.min(requested);
+        }
+        if budget.is_zero() {
+            return Err("timeout_seconds должен быть больше нуля".to_owned());
+        }
+        let live = LiveSearch::new(query);
+        let shared = live.shared();
+        let poll_client = client.clone();
+        let poll_shared = shared.clone();
+        let poller = std::thread::Builder::new()
+            .name("slskrd-live-poll".to_owned())
+            .spawn(move || live_search_poll(poll_client, poll_shared));
+        if poller.is_err() {
+            live.cancel();
+            return Err("не удалось запустить поток опроса живого поиска".to_owned());
+        }
+        let run_shared = shared.clone();
+        let runner = std::thread::Builder::new()
+            .name("slskrd-live-search".to_owned())
+            .spawn(move || {
+                let result = {
+                    let guard = client.read().unwrap_or_else(|p| p.into_inner());
+                    guard.search_with_cancel(
+                        &run_shared.query,
+                        budget,
+                        Some(run_shared.cancel.clone()),
+                    )
+                };
+                match result {
+                    Ok(responses) => {
+                        let hits = responses
+                            .into_iter()
+                            .flat_map(response_hits)
+                            .collect::<Vec<_>>();
+                        let mut slot = run_shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+                        *slot = hits;
+                    }
+                    Err(error) => {
+                        let mut slot = run_shared.error.lock().unwrap_or_else(|p| p.into_inner());
+                        *slot = Some(format!("search: {error}"));
+                    }
+                }
+                run_shared
+                    .done
+                    .store(true, std::sync::atomic::Ordering::Release);
+            });
+        if runner.is_err() {
+            shared
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            shared
+                .done
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Err("не удалось запустить поток живого поиска".to_owned());
+        }
+        Ok(live)
     }
 
     /// Поиск с индивидуальным таймаутом и флагом отмены (slskd-слой).
@@ -1117,7 +1193,7 @@ pub fn next_command(
 }
 
 fn run_engine(
-    mut client: Client,
+    client: Arc<std::sync::RwLock<Client>>,
     rx_urgent: mpsc::Receiver<Queued>,
     rx_normal: mpsc::Receiver<Queued>,
     state: Arc<State>,
@@ -1148,52 +1224,64 @@ fn run_engine(
             control: &control,
             request: None,
         };
-        pump_queue(&client, &state, &store, &config, &background);
-        if control.check().is_err() {
-            break;
-        }
-        supervise_session(&mut client, &state);
-        poll_peer_waits(
-            &mut client,
-            &mut pending_peer_waits,
-            &state,
-            &store,
-            &config,
-            &background,
-        );
-        // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
-        // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
-        // сервис, в который ничего не приходит, не проверял простой никогда —
-        // то есть механизм не работал ровно тогда, когда зависание и случается.
-        // Раз в 5 с — это про запас: лишних блокировок состояния не даёт,
-        // а зависшая передача видна за минуту даже при полной тишине.
-        if last_stall_check.elapsed() >= STALL_CHECK_EVERY {
-            last_stall_check = std::time::Instant::now();
-            // Vendor stores queue positions but does not emit Queued on the
-            // update channel. Observe confirmed remote waits before stall checks.
-            for download in client.get_all_downloads() {
-                observe_remote_queue(&state, &download);
+        {
+            let guard = client.read().unwrap_or_else(|p| p.into_inner());
+            let client_ref: &Client = &guard;
+            pump_queue(client_ref, &state, &store, &config, &background);
+            if control.check().is_err() {
+                break;
             }
-            let mut stuck = state
-                .stalled_running(config.transfer_timeout_seconds)
-                .unwrap_or_default();
-            stuck.extend(state.expired_remote_queues(config.remote_queue_timeout_seconds));
-            if !stuck.is_empty() {
-                for id in stuck {
-                    if let Some(record) = state.download(&id) {
-                        warn!(
-                            "загрузка {id}: истёк бюджет прогресса или удалённой очереди — снимаю"
-                        );
-                        let ask = DeferredCancel {
-                            user: record.user.clone(),
-                            path: record.remote_path.clone(),
-                            id: id.clone(),
-                            was_queued: false,
-                        };
-                        let _ = cancel_stuck(&client, &state, &store, &ask);
+            poll_peer_waits(
+                client_ref,
+                &mut pending_peer_waits,
+                &state,
+                &store,
+                &config,
+                &background,
+            );
+            // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
+            // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
+            // сервис, в который ничего не приходит, не проверял простой никогда —
+            // то есть механизм не работал ровно тогда, когда зависание и случается.
+            // Раз в 5 с — это про запас: лишних блокировок состояния не даёт,
+            // а зависшая передача видна за минуту даже при полной тишине.
+            if last_stall_check.elapsed() >= STALL_CHECK_EVERY {
+                last_stall_check = std::time::Instant::now();
+                // Vendor stores queue positions but does not emit Queued on the
+                // update channel. Observe confirmed remote waits before stall checks.
+                for download in client_ref.get_all_downloads() {
+                    observe_remote_queue(&state, &download);
+                }
+                let mut stuck = state
+                    .stalled_running(config.transfer_timeout_seconds)
+                    .unwrap_or_default();
+                stuck.extend(state.expired_remote_queues(config.remote_queue_timeout_seconds));
+                if !stuck.is_empty() {
+                    for id in stuck {
+                        if let Some(record) = state.download(&id) {
+                            warn!(
+                                "загрузка {id}: истёк бюджет прогресса или удалённой очереди — снимаю"
+                            );
+                            let ask = DeferredCancel {
+                                user: record.user.clone(),
+                                path: record.remote_path.clone(),
+                                id: id.clone(),
+                                was_queued: false,
+                            };
+                            let _ = cancel_stuck(client_ref, &state, &store, &ask);
+                        }
                     }
                 }
             }
+        }
+        // Переподключение — единственная операция, которой нужен &mut Client.
+        let session_lost = {
+            let guard = client.read().unwrap_or_else(|p| p.into_inner());
+            guard.session_loss().is_some()
+        };
+        if session_lost {
+            let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
+            supervise_session(&mut guard, &state);
         }
 
         // Ждём команду не дольше секунды: освободившийся слот должен
@@ -1224,7 +1312,8 @@ fn run_engine(
                         if control.check().is_err() {
                             break;
                         }
-                        if let Err(error) = client.connect_peer(&user) {
+                        let guard = client.read().unwrap_or_else(|p| p.into_inner());
+                        if let Err(error) = guard.connect_peer(&user) {
                             warn!("ленивое переподключение {user}: {error}");
                         }
                     }
@@ -1243,7 +1332,10 @@ fn run_engine(
         if let Command::Shutdown { reply } = queued.command {
             control.stop();
             let _ = persist_state(&state, &store);
-            drop(client);
+            {
+                let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
+                guard.disconnect();
+            }
             let _ = reply.send(());
             return;
         }
@@ -1266,6 +1358,8 @@ fn run_engine(
             reject_stale(queued.command, waited);
             continue;
         }
+        let guard = client.read().unwrap_or_else(|p| p.into_inner());
+        let client: &Client = &guard;
         match queued.command {
             Command::Search {
                 query,
@@ -1273,7 +1367,7 @@ fn run_engine(
                 cancel,
                 reply,
             } => {
-                let hits = match search(&mut client, &query, timeout, cancel, &config, &operation) {
+                let hits = match search(client, &query, timeout, cancel, &config, &operation) {
                     Ok(hits) => {
                         {
                             let mut backlog = seen_away.lock().unwrap_or_else(|e| e.into_inner());
@@ -1394,7 +1488,7 @@ fn run_engine(
                 reply,
             } => {
                 match start_download(
-                    &client,
+                    client,
                     &state,
                     &store,
                     &config,
@@ -1422,7 +1516,7 @@ fn run_engine(
                 reply,
             } => {
                 let result = pick_and_start(
-                    &mut client,
+                    client,
                     &state,
                     &store,
                     &config,
@@ -1440,7 +1534,7 @@ fn run_engine(
                 reply,
             } => {
                 let result = pick_and_start(
-                    &mut client,
+                    client,
                     &state,
                     &store,
                     &config,
@@ -1453,13 +1547,13 @@ fn run_engine(
             }
             Command::Retry { id, reply } => {
                 let result =
-                    retry_download_guarded(&mut client, &state, &store, &config, &id, &operation);
+                    retry_download_guarded(client, &state, &store, &config, &id, &operation);
                 let _ = reply.send(result);
             }
             Command::Cancel { ask, reply } => {
                 let result = operation
                     .accept()
-                    .and_then(|_guard| cancel_download(&client, &state, &store, &ask));
+                    .and_then(|_guard| cancel_download(client, &state, &store, &ask));
                 let _ = reply.send(result);
             }
             Command::Pause { id, reply } => {
@@ -1615,7 +1709,7 @@ fn folder_entries(directories: Vec<soulseek_rs::SharedDirectory>) -> Vec<FolderE
 /// поток-актор, так что конкурирующих читателей аккумулятора нет.
 #[cfg(test)]
 fn wait_peer_listing<R, T>(
-    client: &mut Client,
+    client: &Client,
     request: R,
     take: T,
     user: &str,
@@ -1690,7 +1784,7 @@ struct PendingPeerWait {
 
 /// Забрать готовые ответы пиров и закрыть просроченные ожидания.
 fn poll_peer_waits(
-    client: &mut Client,
+    client: &Client,
     pending: &mut Vec<PendingPeerWait>,
     state: &Arc<State>,
     store: &Store,
@@ -1761,7 +1855,7 @@ fn poll_peer_waits(
 /// Заказ целой папки: листинг пира + по загрузке на каждый аудиофайл.
 /// Один несостоявшийся файл не валим весь заказ — считаем и показываем.
 fn order_folder_with_listing(
-    client: &mut Client,
+    client: &Client,
     state: &Arc<State>,
     store: &Store,
     config: &Config,
@@ -1831,7 +1925,7 @@ fn order_folder_with_listing(
 }
 
 fn search(
-    client: &mut Client,
+    client: &Client,
     query: &str,
     timeout_override: Option<std::time::Duration>,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1894,20 +1988,7 @@ fn search(
 
     let mut hits = Vec::new();
     for response in responses {
-        for file in response.files {
-            let path = file.name.clone();
-            if !crate::audio::is_audio(&path) {
-                continue;
-            }
-            hits.push(SearchHit {
-                user: file.username.clone(),
-                path,
-                size: file.size,
-                free_slot: response.slots > 0,
-                speed: peer_speed_bytes(response.speed),
-                attribs: crate::state::AudioAttribs::from_protocol_attribs(&file.attribs),
-            });
-        }
+        hits.extend(response_hits(response));
     }
     // Лучшие первыми: свободный слот и высокая скорость. Именно этот порядок
     // дал первый успешный файл на практике.
@@ -1919,6 +2000,162 @@ fn search(
             .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
     });
     Ok(hits)
+}
+
+/// Развернуть ответ пира в кандидатов-аудиофайлов. Общий конвертер для
+/// блокирующего поиска и SSE-потока (там ответы приходят по мере накопления).
+fn response_hits(response: SearchResult) -> Vec<SearchHit> {
+    let mut hits = Vec::new();
+    for file in response.files {
+        let path = file.name.clone();
+        if !crate::audio::is_audio(&path) {
+            continue;
+        }
+        hits.push(SearchHit {
+            user: file.username.clone(),
+            path,
+            size: file.size,
+            free_slot: response.slots > 0,
+            speed: peer_speed_bytes(response.speed),
+            attribs: crate::state::AudioAttribs::from_protocol_attribs(&file.attribs),
+        });
+    }
+    hits
+}
+
+/// Общее состояние фонового живого поиска (SSE): потоки поиска/опроса
+/// обновляют, HTTP-поток читает снимки.
+#[derive(Clone)]
+struct LiveSearchShared {
+    query: String,
+    hits: Arc<std::sync::Mutex<Vec<SearchHit>>>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Ручка живого поиска. При выпадении SSE-потока (drop) отменяет поиск.
+pub struct LiveSearch {
+    shared: LiveSearchShared,
+}
+
+impl LiveSearch {
+    fn new(query: String) -> Self {
+        Self {
+            shared: LiveSearchShared {
+                query,
+                hits: Arc::new(std::sync::Mutex::new(Vec::new())),
+                done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                error: Arc::new(std::sync::Mutex::new(None)),
+                cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        }
+    }
+
+    fn shared(&self) -> LiveSearchShared {
+        self.shared.clone()
+    }
+
+    /// Текущий снимок: накопленные хиты, признак завершения, ошибка.
+    pub fn snapshot(&self) -> (Vec<SearchHit>, bool, Option<String>) {
+        let hits = self
+            .shared
+            .hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let error = self
+            .shared
+            .error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let done = self.shared.done.load(std::sync::atomic::Ordering::Acquire);
+        (hits, done, error)
+    }
+
+    pub fn cancel(&self) {
+        self.shared
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Drop for LiveSearch {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Опрос накопленных библиотекой ответов, пока идёт поиск.
+fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchShared) {
+    let mut seen = 0usize;
+    loop {
+        if shared.done.load(std::sync::atomic::Ordering::Acquire)
+            || shared.cancel.load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
+        let (count, results) = {
+            let guard = client.read().unwrap_or_else(|p| p.into_inner());
+            let count = guard.get_search_results_count(&shared.query);
+            if count > seen {
+                (count, Some(guard.get_search_results(&shared.query)))
+            } else {
+                (count, None)
+            }
+        };
+        if let Some(results) = results {
+            let start = seen.min(results.len());
+            let fresh = results
+                .into_iter()
+                .skip(start)
+                .flat_map(response_hits)
+                .collect::<Vec<_>>();
+            if !fresh.is_empty() {
+                let mut hits = shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+                hits.extend(fresh);
+            }
+            seen = count;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+}
+
+/// Тестовый источник живого поиска: отдаёт заранее заданные стадии.
+#[cfg(test)]
+pub(crate) fn test_live_search(query: &str, stages: Vec<Vec<SearchHit>>) -> LiveSearch {
+    let live = LiveSearch::new(query.to_owned());
+    let shared = live.shared();
+    let _ = std::thread::Builder::new()
+        .name("slskrd-live-test".to_owned())
+        .spawn(move || {
+            for stage in stages {
+                if shared.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                {
+                    let mut hits = shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+                    *hits = stage;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            shared
+                .done
+                .store(true, std::sync::atomic::Ordering::Release);
+        });
+    live
+}
+
+/// Тестовый источник ошибки живого поиска.
+#[cfg(test)]
+pub(crate) fn test_live_search_error(query: &str, error: &str) -> LiveSearch {
+    let live = LiveSearch::new(query.to_owned());
+    *live.shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.to_owned());
+    live.shared
+        .done
+        .store(true, std::sync::atomic::Ordering::Release);
+    live
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2526,7 +2763,7 @@ fn veto_duration_outliers(hits: Vec<SearchHit>) -> Vec<SearchHit> {
 }
 
 fn pick_and_start(
-    client: &mut Client,
+    client: &Client,
     state: &Arc<State>,
     store: &Store,
     config: &Config,
@@ -3292,7 +3529,7 @@ pub fn verify_download_sized(file: &std::path::Path, expected: u64) -> Result<()
 /// ⛔ Провал пира в Soulseek — норма (ушёл офлайн, отдал битый файл). Запись
 /// оставалась `failed` навсегда, и клиенту приходилось искать заново.
 pub fn retry_download(
-    client: &mut Client,
+    client: &Client,
     state: &Arc<State>,
     store: &Store,
     config: &Config,
@@ -3310,7 +3547,7 @@ pub fn retry_download(
 }
 
 fn retry_download_guarded(
-    client: &mut Client,
+    client: &Client,
     state: &Arc<State>,
     store: &Store,
     config: &Config,
