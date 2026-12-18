@@ -589,37 +589,98 @@ const searchNote = document.getElementById("search-note");
 const searchBest = document.getElementById("search-best");
 const searchRows = document.getElementById("search-rows");
 let lastQuery = "";
+let searchAbort = null;
 
-searchForm.addEventListener("submit", async (e) => {
+function renderSearchResults(r) {
+  const complete = r.complete !== false;
+  searchNote.textContent =
+    `found ${r.returned ?? 0} of ${r.total_found ?? 0}` +
+    (r.truncated ? " · showing the best" : "") +
+    (complete ? "" : " · searching…");
+  searchBest.disabled = !(complete && (r.returned ?? 0) > 0);
+  searchRows.innerHTML = (r.results || []).map((h) => `<tr>
+    <td class="path mono">${esc(h.path)}</td>
+    <td class="mono">${esc(h.user)}</td>
+    <td class="num mono">${fmtBytes(h.size)}</td>
+    <td class="num mono">${fmtSpeed(h.speed)}</td>
+    <td>${h.free_slot ? '<span class="pill succeeded">free</span>' : '<span class="pill cancelled">busy</span>'}</td>
+    <td><button class="ghost ok" data-act="dl" data-user="${esc(h.user)}" data-path="${esc(h.path)}" data-size="${h.size ?? 0}" data-attribs="${esc(JSON.stringify(h.attribs || {}))}">download</button></td>
+  </tr>`).join("") || "";
+  document.getElementById("search-empty").hidden = (r.returned ?? 0) > 0;
+}
+
+async function runLiveSearch(query) {
+  if (searchAbort) searchAbort.abort();
+  const controller = new AbortController();
+  searchAbort = controller;
+  const headers = {};
+  const token = localStorage.getItem("slskrd-token");
+  if (token) headers["Authorization"] = "Bearer " + token;
+  const params = new URLSearchParams({
+    query, limit: "50",
+    dedupe: String(searchDedupe.checked),
+    lossless_only: String(searchLoss.checked),
+    free_slot_only: "false",
+  });
+  searchNote.textContent = "searching…";
+  searchBest.disabled = true;
+  try {
+    const r = await fetch("/api/searches/stream?" + params.toString(), {
+      headers, signal: controller.signal,
+    });
+    if (!r.ok) {
+      const err = new Error("HTTP " + r.status);
+      err.status = r.status;
+      try { err.detail = (await r.json()).error || null; } catch (_) {}
+      throw err;
+    }
+    if (!r.body) throw new Error("streaming is not supported by this browser");
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        let name = "message";
+        const data = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) name = line.slice(6).trim();
+          else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+        }
+        if (!data.length) continue;
+        let payload;
+        try { payload = JSON.parse(data.join("\n")); } catch (_) { continue; }
+        if (name === "results" || name === "done") {
+          renderSearchResults(payload);
+        } else if (name === "error") {
+          searchNote.textContent = "search failed: " + (payload.error || "unknown");
+          searchBest.disabled = true;
+        }
+      }
+    }
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    searchNote.textContent = "search failed: " + failText(err);
+  } finally {
+    if (searchAbort === controller) {
+      searchAbort = null;
+      searchGo.disabled = false;
+    }
+  }
+}
+
+searchForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const query = searchQuery.value.trim();
   if (!query) return;
+  lastQuery = query;
   searchGo.disabled = true;
-  searchNote.textContent = "searching…";
-  try {
-    const r = await api("/api/searches", { method: "POST", body: JSON.stringify({
-      query, limit: 50, dedupe: searchDedupe.checked,
-      lossless_only: searchLoss.checked, free_slot_only: false,
-    })});
-    lastQuery = query;
-    searchNote.textContent =
-      `found ${r.returned ?? 0} of ${r.total_found ?? 0}` +
-      (r.truncated ? " · showing the best" : "");
-    searchBest.disabled = !(r.returned > 0);
-    searchRows.innerHTML = (r.results || []).map((h) => `<tr>
-      <td class="path mono">${esc(h.path)}</td>
-      <td class="mono">${esc(h.user)}</td>
-      <td class="num mono">${fmtBytes(h.size)}</td>
-      <td class="num mono">${fmtSpeed(h.speed)}</td>
-      <td>${h.free_slot ? '<span class="pill succeeded">free</span>' : '<span class="pill cancelled">busy</span>'}</td>
-      <td><button class="ghost ok" data-act="dl" data-user="${esc(h.user)}" data-path="${esc(h.path)}" data-size="${h.size ?? 0}" data-attribs="${esc(JSON.stringify(h.attribs || {}))}">download</button></td>
-    </tr>`).join("") || "";
-    document.getElementById("search-empty").hidden = (r.returned ?? 0) > 0;
-  } catch (err) {
-    searchNote.textContent = "search failed: " + failText(err);
-  } finally {
-    searchGo.disabled = false;
-  }
+  runLiveSearch(query);
 });
 
 searchRows.addEventListener("click", async (e) => {

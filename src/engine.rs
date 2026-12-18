@@ -2124,6 +2124,7 @@ fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchSh
 
 /// Тестовый источник живого поиска: отдаёт заранее заданные стадии.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn test_live_search(query: &str, stages: Vec<Vec<SearchHit>>) -> LiveSearch {
     let live = LiveSearch::new(query.to_owned());
     let shared = live.shared();
@@ -2149,6 +2150,7 @@ pub(crate) fn test_live_search(query: &str, stages: Vec<Vec<SearchHit>>) -> Live
 
 /// Тестовый источник ошибки живого поиска.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn test_live_search_error(query: &str, error: &str) -> LiveSearch {
     let live = LiveSearch::new(query.to_owned());
     *live.shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.to_owned());
