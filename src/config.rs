@@ -53,6 +53,9 @@ pub struct Config {
     /// тот же каталог).
     #[serde(default)]
     pub v0_download_dir: String,
+    /// URL-ы HTTP-webhook'ов (POST JSON при завершении загрузки).
+    #[serde(default)]
+    pub webhook_urls: Vec<String>,
 }
 
 fn default_http_bind() -> String {
