@@ -797,13 +797,11 @@ impl Engine {
         }
         if self
             .live_searches
-            .fetch_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |active| (active < MAX_LIVE_SEARCHES).then_some(active + 1),
-            )
-            .is_err()
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            >= MAX_LIVE_SEARCHES
         {
+            self.live_searches
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             return Err(LiveSearchStartError::TooMany {
                 limit: MAX_LIVE_SEARCHES,
             });
