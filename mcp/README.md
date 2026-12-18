@@ -12,6 +12,7 @@ download files without implementing the protocol or polling logic.
 | Tool | What it does |
 |---|---|
 | `slskrd_search` | Best candidates only (10 by default), sorted by free slot and peer speed |
+| `slskrd_search_live` | Same results via `/api/searches/stream` SSE; returns final snapshot plus how many partial updates arrived |
 | `slskrd_fetch` | Find **and** download in one call; waits, or returns an id to poll |
 | `slskrd_download` | Download a specific peer/path you picked yourself |
 | `slskrd_download_status` | State, bytes, percentage, error for one download |
