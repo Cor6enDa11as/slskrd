@@ -418,9 +418,11 @@ fn pause_queued_removes_pending_and_cancel_paused_is_allowed() {
         PauseOutcome::Paused { was_running: false }
     );
     assert_eq!(state.pending_len(), 0);
-    assert_eq!(
-        state.cancel_and_dequeue("q", "cancel paused".into()).0,
-        CancelOutcome::Cancelled
+    let (outcome, was_queued) = state.cancel_and_dequeue("q", "cancel paused".into());
+    assert_eq!(outcome, CancelOutcome::Cancelled);
+    assert!(
+        !was_queued,
+        "paused передача ещё живёт у вендора: отмена обязана снять её"
     );
     assert_eq!(state.download("q").unwrap().status, "cancelled");
 }
