@@ -170,7 +170,12 @@ impl Store {
         match &result {
             Ok(()) => *health = None,
             Err(e) => {
-                tracing::error!(path = %self.path.display(), error = %e, "state persistence failed");
+                tracing::error!(
+                    event = "persistence.failed",
+                    path = %self.path.display(),
+                    error = %e,
+                    "state persistence failed"
+                );
                 *health = Some(e.to_string());
             }
         }
