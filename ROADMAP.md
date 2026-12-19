@@ -29,6 +29,7 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 - Исходы загрузок: succeeded/failed/cancelled, причины ошибок, retry, битые файлы, скорость/слоты пиров (`/api/peers`, `/api/downloads`, журнал).
 - Нагрузка поиска: число одновременных SSE-поисков, пик потоков, время возврата к baseline.
 - Формат: короткий JSON/строка с отметкой времени в локальный файл; периодичность — сейчас ручной/ежедневный срез, после появления реальных пользователей — по расписанию.
+- На хосте: `dev-data/` в каталоге сервиса на SSD (gitignored), сборщик `dev-data/collect.py`, systemd-таймеры `slskrd-dev-collect.timer` (heartbeat раз в 60 с) и `slskrd-dev-report.timer` (дневной `reports/latest.md`); `dev-data/logs/` — выжимка warning/error из journald.
 
 ### Оптимизация — после сбора данных
 
