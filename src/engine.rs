@@ -13,8 +13,9 @@ use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::state::{
-    peer_rank, AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord, FolderEntry, FolderFile,
-    FolderOrder, PauseOutcome, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit, State,
+    classify_download_error, peer_rank, AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord,
+    FolderEntry, FolderFile, FolderOrder, PauseOutcome, PriorityOutcome, ReorderError,
+    ResumeOutcome, SearchHit, State,
 };
 use crate::store::Store;
 
@@ -2532,6 +2533,14 @@ fn start_download_claimed(
                 record.status = "failed".to_owned();
                 record.error = Some(format!("не удалось начать передачу: {error}"));
             });
+            warn!(
+                event = "download.failed",
+                download_id = %id,
+                peer = %user,
+                reason_code = "start_error",
+                error = %error,
+                "не удалось начать передачу"
+            );
             persist_state(state, store)?;
             return Err(format!("download: {error}"));
         }
@@ -2701,6 +2710,14 @@ fn start_download_claimed(
                                         speed,
                                         record.size,
                                     );
+                                    info!(
+                                        event = "download.succeeded",
+                                        download_id = %record.id,
+                                        peer = %record.user,
+                                        bytes = record.size,
+                                        speed_bps = speed,
+                                        "загрузка завершена"
+                                    );
                                 }
                                 "failed" => {
                                     let error = record.error.as_deref();
@@ -2708,6 +2725,14 @@ fn start_download_claimed(
                                         .is_some_and(|text| text.contains("повреждённый файл"));
                                     state_for_updates.record_peer_failure(
                                         &record.user, corrupt, error,
+                                    );
+                                    warn!(
+                                        event = "download.failed",
+                                        download_id = %record.id,
+                                        peer = %record.user,
+                                        reason_code = %classify_download_error(error),
+                                        error = ?error,
+                                        "проверка загрузки не прошла"
                                     );
                                 }
                                 _ => {}
@@ -2733,7 +2758,14 @@ fn start_download_claimed(
                         break;
                     }
                     DownloadStatus::Failed(reason) => {
-                        warn!("загрузка {id_for_updates} провалена: {reason:?}");
+                        warn!(
+                            event = "download.failed",
+                            download_id = %id_for_updates,
+                            peer = %user_for_updates,
+                            reason_code = %classify_download_error(reason.as_deref()),
+                            error = ?reason,
+                            "загрузка {id_for_updates} провалена: {reason:?}"
+                        );
                         let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
                             record.error = reason.clone();
@@ -2748,6 +2780,13 @@ fn start_download_claimed(
                         break;
                     }
                     DownloadStatus::TimedOut => {
+                        warn!(
+                            event = "download.failed",
+                            download_id = %id_for_updates,
+                            peer = %user_for_updates,
+                            reason_code = "timeout",
+                            "загрузка {id_for_updates}: таймаут"
+                        );
                         let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
                             record.error = Some("таймаут".to_owned());
@@ -2975,6 +3014,139 @@ impl Engine {
         self.started_at.elapsed().as_secs()
     }
 
+    pub fn active_live_searches(&self) -> usize {
+        self.live_searches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Detailed diagnostics derived from retained download history and peer book.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        let downloads = self.state.downloads();
+        let peers = self.state.peer_snapshot();
+        let mut by_status: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        let mut failures_by_code: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        let mut bytes_downloaded = 0u64;
+        let mut bytes_succeeded = 0u64;
+        let mut retries = 0u64;
+        let mut recent_failed = Vec::new();
+        for record in &downloads {
+            *by_status.entry(record.status.clone()).or_default() += 1;
+            bytes_downloaded = bytes_downloaded.saturating_add(record.bytes_downloaded);
+            if record.retry_of.is_some() {
+                retries = retries.saturating_add(1);
+            }
+            if record.status == "succeeded" {
+                bytes_succeeded = bytes_succeeded.saturating_add(record.bytes_downloaded);
+            }
+            if record.status == "failed" {
+                let code = classify_download_error(record.error.as_deref());
+                *failures_by_code.entry(code.to_owned()).or_default() += 1;
+                recent_failed.push(serde_json::json!({
+                    "id": record.id.as_str(),
+                    "user": record.user.as_str(),
+                    "error_code": code,
+                    "error": record.error.as_deref(),
+                    "size": record.size,
+                    "bytes_downloaded": record.bytes_downloaded,
+                    "created_at": record.created_at,
+                    "retry_of": record.retry_of.as_deref(),
+                }));
+            }
+        }
+        recent_failed.sort_by(|a, b| {
+            b["created_at"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["created_at"].as_u64().unwrap_or(0))
+        });
+        recent_failed.truncate(20);
+
+        let mut banned = 0u64;
+        let mut attempts = 0u64;
+        let mut succeeded = 0u64;
+        let mut failed = 0u64;
+        let mut corrupt = 0u64;
+        let mut bytes_ok = 0u64;
+        let mut top_failing = Vec::new();
+        for (user, stats) in &peers {
+            if stats.banned {
+                banned += 1;
+            }
+            attempts = attempts.saturating_add(stats.attempts);
+            succeeded = succeeded.saturating_add(stats.succeeded);
+            failed = failed.saturating_add(stats.failed);
+            corrupt = corrupt.saturating_add(stats.corrupt);
+            bytes_ok = bytes_ok.saturating_add(stats.bytes_ok);
+            if stats.failed > 0 || stats.corrupt > 0 {
+                top_failing.push(serde_json::json!({
+                    "user": user.as_str(),
+                    "attempts": stats.attempts,
+                    "succeeded": stats.succeeded,
+                    "failed": stats.failed,
+                    "corrupt": stats.corrupt,
+                    "banned": stats.banned,
+                    "avg_speed_bps": stats.avg_speed_bps,
+                    "last_error": stats.last_error.as_deref(),
+                }));
+            }
+        }
+        top_failing.sort_by(|a, b| {
+            let a_bad = a["failed"].as_u64().unwrap_or(0) + a["corrupt"].as_u64().unwrap_or(0);
+            let b_bad = b["failed"].as_u64().unwrap_or(0) + b["corrupt"].as_u64().unwrap_or(0);
+            b_bad.cmp(&a_bad).then_with(|| {
+                b["attempts"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .cmp(&a["attempts"].as_u64().unwrap_or(0))
+            })
+        });
+        top_failing.truncate(15);
+
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_seconds": self.uptime_seconds(),
+            "downloads": {
+                "total": downloads.len(),
+                "by_status": by_status,
+                "running": self.state.active_count(),
+                "queued": by_status.get("queued").copied().unwrap_or(0),
+                "paused": by_status.get("paused").copied().unwrap_or(0),
+                "pending": self.state.pending_len(),
+                "max_active": self.state.max_active(),
+                "retries": retries,
+                "bytes_downloaded": bytes_downloaded,
+                "bytes_succeeded": bytes_succeeded,
+                "failures_by_code": failures_by_code,
+                "recent_failed": recent_failed,
+            },
+            "peers": {
+                "summary": {
+                    "total": peers.len(),
+                    "banned": banned,
+                    "attempts": attempts,
+                    "succeeded": succeeded,
+                    "failed": failed,
+                    "corrupt": corrupt,
+                    "bytes_ok": bytes_ok,
+                },
+                "top_failing": top_failing,
+            },
+            "search": {
+                "last_result_count": self.state.search(),
+                "active_live_searches": self.active_live_searches(),
+            },
+            "session": {
+                "drops": self.state.session_drops(),
+                "last_error": self.state.last_error(),
+            },
+            "persistence": {
+                "error": self.persistence_error(),
+            },
+        })
+    }
+
     /// Служебные числа для `/api/stats`.
     ///
     /// Потоки и память читаются из `/proc/self` — без сторонних крейтов.
@@ -2991,6 +3163,7 @@ impl Engine {
                     .and_then(|value| value.parse::<u64>().ok())
             })
             .unwrap_or(0);
+        let diag = self.diagnostics();
         serde_json::json!({
             "uptime_seconds": self.started_at.elapsed().as_secs(),
             "threads": threads,
@@ -3003,6 +3176,14 @@ impl Engine {
             "last_error": self.state.last_error(),
             "session_drops": self.state.session_drops(),
             "persistence_error": self.persistence_error(),
+            "last_search_count": self.state.search(),
+            "active_live_searches": self.active_live_searches(),
+            "downloads_by_status": diag["downloads"]["by_status"].clone(),
+            "failure_codes": diag["downloads"]["failures_by_code"].clone(),
+            "retries": diag["downloads"]["retries"].clone(),
+            "bytes_downloaded": diag["downloads"]["bytes_downloaded"].clone(),
+            "peers_total": diag["peers"]["summary"]["total"].clone(),
+            "peers_banned": diag["peers"]["summary"]["banned"].clone(),
         })
     }
 
@@ -3230,12 +3411,15 @@ fn supervise_session(client: &mut Client, state: &Arc<State>) {
     if client.session_loss().is_none() {
         return;
     }
-    warn!("сессия потеряна — переподключаюсь");
+    warn!(
+        event = "session.dropped",
+        "сессия потеряна — переподключаюсь"
+    );
     state.record_session_drop();
     match client.connect() {
         Ok(()) => match client.login() {
             Ok(true) => {
-                info!("сессия восстановлена");
+                info!(event = "session.reconnected", "сессия восстановлена");
                 state.set_error(None);
             }
             Ok(false) => {

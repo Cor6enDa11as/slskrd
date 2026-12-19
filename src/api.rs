@@ -309,6 +309,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
     let protected = Router::new()
         .route("/api/status", get(status))
         .route("/api/stats", get(stats))
+        .route("/api/diagnostics", get(api_diagnostics))
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
         .route("/api/downloads/cancel", post(cancel_download_body))
@@ -544,6 +545,8 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
         return unauthorized();
     }
     let downloads = state.engine.state.downloads();
+    let diagnostics = state.engine.diagnostics();
+    let snapshot = state.engine.stats();
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for record in &downloads {
         *counts.entry(record.status.clone()).or_default() += 1;
@@ -573,11 +576,93 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
         "slskrd_degraded",
         u8::from(state.engine.persistence_error().is_some()).to_string(),
     );
+    gauge(
+        "slskrd_threads",
+        snapshot["threads"].as_u64().unwrap_or(0).to_string(),
+    );
+    gauge(
+        "slskrd_rss_bytes",
+        snapshot["rss_bytes"].as_u64().unwrap_or(0).to_string(),
+    );
+    gauge(
+        "slskrd_active_live_searches",
+        diagnostics["search"]["active_live_searches"]
+            .as_u64()
+            .unwrap_or(0)
+            .to_string(),
+    );
+    gauge(
+        "slskrd_search_count_last",
+        diagnostics["search"]["last_result_count"]
+            .as_u64()
+            .unwrap_or(0)
+            .to_string(),
+    );
+    gauge(
+        "slskrd_peers_total",
+        diagnostics["peers"]["summary"]["total"]
+            .as_u64()
+            .unwrap_or(0)
+            .to_string(),
+    );
+    gauge(
+        "slskrd_peers_banned",
+        diagnostics["peers"]["summary"]["banned"]
+            .as_u64()
+            .unwrap_or(0)
+            .to_string(),
+    );
     text.push_str("# TYPE slskrd_downloads_by_status gauge\n");
     for (status, n) in counts {
         text.push_str(&format!(
             "slskrd_downloads_by_status{{status=\"{status}\"}} {n}\n"
         ));
+    }
+    if let Some(failures) = diagnostics["downloads"]["failures_by_code"].as_object() {
+        text.push_str("# TYPE slskrd_download_failures_total counter\n");
+        for (reason, n) in failures {
+            text.push_str(&format!(
+                "slskrd_download_failures_total{{reason=\"{reason}\"}} {}\n",
+                n.as_u64().unwrap_or(0)
+            ));
+        }
+    }
+    let counters = [
+        (
+            "slskrd_downloads_retried_total",
+            diagnostics["downloads"]["retries"].as_u64().unwrap_or(0),
+        ),
+        (
+            "slskrd_bytes_downloaded_total",
+            diagnostics["downloads"]["bytes_downloaded"]
+                .as_u64()
+                .unwrap_or(0),
+        ),
+        (
+            "slskrd_session_drops_total",
+            diagnostics["session"]["drops"].as_u64().unwrap_or(0),
+        ),
+        (
+            "slskrd_peer_failures_total",
+            diagnostics["peers"]["summary"]["failed"]
+                .as_u64()
+                .unwrap_or(0),
+        ),
+        (
+            "slskrd_peer_corrupt_total",
+            diagnostics["peers"]["summary"]["corrupt"]
+                .as_u64()
+                .unwrap_or(0),
+        ),
+        (
+            "slskrd_peer_bytes_ok_total",
+            diagnostics["peers"]["summary"]["bytes_ok"]
+                .as_u64()
+                .unwrap_or(0),
+        ),
+    ];
+    for (name, value) in counters {
+        text.push_str(&format!("# TYPE {name} counter\n{name} {value}\n"));
     }
     (
         [(
@@ -1491,6 +1576,14 @@ async fn stats(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     }
     let snapshot = state.engine.stats();
     Json(json!(snapshot)).into_response()
+}
+
+/// Detailed diagnostics for development: failure codes, peers, retries, search/session state.
+async fn api_diagnostics(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    Json(state.engine.diagnostics()).into_response()
 }
 
 /// Повторить проваленную загрузку с другим пиром.

@@ -153,6 +153,10 @@ Secrets can come from the environment (`SLSKRD_USERNAME`, `SLSKRD_PASSWORD`,
 `SLSKRD_API_TOKEN`) or the config file; environment values are used when the matching
 field is empty. Prefer the environment for the password and API token.
 
+Logging uses `tracing` to stderr/journald; `RUST_LOG` sets the filter (default `info`).
+Set `SLSKRD_LOG_FORMAT=json` for newline-delimited JSON events for development,
+including `event`, `download_id`, `peer`, `reason_code` and `error` fields.
+
 | Key | Default | Notes |
 |-----|---------|-------|
 | `http_bind` | `127.0.0.1:5030` | API listen address. Default is loopback-only. |
@@ -243,7 +247,8 @@ request needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/status` | Version, active/pending counts, last error, persistence degradation |
-| GET | `/api/stats` | Uptime, threads, memory, queue and history counters |
+| GET | `/api/stats` | Uptime, threads, memory, queue, history counters and failure-code breakdown |
+| GET | `/api/diagnostics` | Development diagnostics: failure codes, recent failures, top failing peers, retry/search/session counters |
 | GET | `/api/config` | Effective config without secrets |
 | GET | `/api/metrics` | Prometheus text exposition |
 | POST | `/api/searches` | `{"query":"...", "limit":50, "dedupe":false, "lossless_only":false, "free_slot_only":false}` — blocking network search |

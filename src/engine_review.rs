@@ -111,7 +111,14 @@ pub(super) fn finish_completed(
                     record.status = "failed".to_owned();
                     record.local_path = None;
                     record.error = Some(reason.clone());
-                    warn!("[library] {id}: {reason}");
+                    let reason_code = crate::state::classify_download_error(Some(reason.as_str()));
+                    warn!(
+                        event = "download.failed",
+                        download_id = %id,
+                        reason_code = %reason_code,
+                        error = %reason,
+                        "[library] {id}: {reason}"
+                    );
                     false
                 }
             }
@@ -119,7 +126,7 @@ pub(super) fn finish_completed(
         .unwrap_or(false);
     if succeeded {
         state.bump_completed();
-        info!("[library] готово: {id}");
+        info!(event = "download.succeeded", download_id = %id, "[library] готово: {id}");
         if record.destination.is_some() {
             // Файл переехал в v0-стейджинг; пустая изолированная папка больше
             // не нужна. Не пустая (мусор/частичка) — остаётся для разбора.

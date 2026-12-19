@@ -220,6 +220,110 @@ impl DownloadRecord {
     }
 }
 
+/// Нормализовать текст ошибки загрузки в стабильный код для статистики/логов.
+///
+/// Коды не зависят от языка сообщения пира/библиотеки и от локали UI.
+pub fn classify_download_error(error: Option<&str>) -> &'static str {
+    let Some(text) = error.map(str::trim).filter(|text| !text.is_empty()) else {
+        return "unknown";
+    };
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("user went offline")
+        || lower.contains("went offline")
+        || lower.contains("offline")
+        || lower.contains("офлайн")
+    {
+        return "peer_offline";
+    }
+    if lower.contains("overwhelmed") {
+        return "peer_overwhelmed";
+    }
+    if lower.contains("file not shared")
+        || lower.contains("not shared")
+        || lower.contains("не расшар")
+    {
+        return "file_not_shared";
+    }
+    if lower.contains("timeout") || lower.contains("таймаут") {
+        return "timeout";
+    }
+    if lower.contains("поврежд")
+        || lower.contains("corrupt")
+        || lower.contains("целост")
+        || lower.contains("checksum")
+    {
+        return "corrupt_file";
+    }
+    if lower.contains("durable admission")
+        || lower.contains("persist")
+        || lower.contains("сохран")
+        || lower.contains("state")
+    {
+        return "persistence";
+    }
+    if lower.contains("no space")
+        || lower.contains("enospc")
+        || lower.contains("диск")
+        || lower.contains("disk")
+    {
+        return "disk";
+    }
+    if lower.contains("повторено") || lower.contains("retry") {
+        return "retried";
+    }
+    if lower.contains("бюджет")
+        || lower.contains("остановлено")
+        || lower.contains("stalled")
+        || lower.contains("нет прогресса")
+    {
+        return "stalled";
+    }
+    if lower.contains("не удалось начать") || lower.contains("start") {
+        return "start_error";
+    }
+    if lower.contains("не найден")
+        || lower.contains("no candidate")
+        || lower.contains("no peer")
+        || lower.contains("другого пира")
+    {
+        return "no_candidates";
+    }
+    "other"
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::classify_download_error;
+
+    #[test]
+    fn classifies_known_failures() {
+        assert_eq!(
+            classify_download_error(Some("The user went offline")),
+            "peer_offline"
+        );
+        assert_eq!(
+            classify_download_error(Some("Overwhelmed with requests; try again later.")),
+            "peer_overwhelmed"
+        );
+        assert_eq!(
+            classify_download_error(Some("File not shared.")),
+            "file_not_shared"
+        );
+        assert_eq!(
+            classify_download_error(Some("повреждённый файл: размер не совпал")),
+            "corrupt_file"
+        );
+        assert_eq!(
+            classify_download_error(Some(
+                "остановлено: истёк бюджет прогресса или удалённой очереди"
+            )),
+            "stalled"
+        );
+        assert_eq!(classify_download_error(None), "unknown");
+        assert_eq!(classify_download_error(Some("something else")), "other");
+    }
+}
+
 /// Аудио-атрибуты файла из ответа пира на поиск.
 ///
 /// Коды атрибутов протокола Soulseek: 0 — битрейт (кбит/с), 1 — длительность
