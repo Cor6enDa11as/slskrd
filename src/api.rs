@@ -19,9 +19,9 @@ use crate::engine::{self, Engine};
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
-    SearchRequest, SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile,
-    SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup,
-    DEFAULT_PRIORITY, MAX_PRIORITY,
+    SearchLockedPeer, SearchRequest, SlskdBatchRequest, SlskdDownload, SlskdSearch,
+    SlskdSearchFile, SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile,
+    SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
 
 #[derive(Clone)]
@@ -2535,6 +2535,7 @@ fn extension_of(path: &str) -> String {
 /// приходят из `File::attribs` ответа пира; отсутствующие — null/false.
 pub(crate) fn group_search_responses(
     hits: Vec<SearchHit>,
+    locked_peers: Vec<SearchLockedPeer>,
     min_upload_speed: u32,
 ) -> Vec<SlskdSearchResponse> {
     let mut order: Vec<String> = Vec::new();
@@ -2550,7 +2551,7 @@ pub(crate) fn group_search_responses(
         grouped.entry(hit.user.clone()).or_default().push(hit);
         total += 1;
     }
-    order
+    let mut responses: Vec<SlskdSearchResponse> = order
         .into_iter()
         .filter_map(|user| {
             let hits = grouped.remove(&user)?;
@@ -2597,7 +2598,28 @@ pub(crate) fn group_search_responses(
                 locked_file_count,
             })
         })
-        .collect()
+        .collect();
+    // Пиры, ответившие только закрытыми файлами: в обычных хиты их нет,
+    // но slskd отдаёт их ответ с пустым `files` и `lockedFileCount > 0` —
+    // по нему Soulbeet показывает «N locked files» вместо тишины.
+    for peer in locked_peers {
+        let speed = peer.speed.unwrap_or(0).min(i32::MAX as u64);
+        if min_upload_speed > 0 && speed < u64::from(min_upload_speed) {
+            continue;
+        }
+        if responses.iter().any(|r| r.username == peer.user) {
+            continue;
+        }
+        responses.push(SlskdSearchResponse {
+            username: peer.user,
+            files: Vec::new(),
+            has_free_upload_slot: peer.free_slot,
+            upload_speed: speed as i32,
+            queue_length: i64::from(peer.queue_length),
+            locked_file_count: peer.locked_file_count,
+        });
+    }
+    responses
 }
 
 fn record_size(record: &DownloadRecord) -> u64 {
@@ -3040,13 +3062,19 @@ async fn v0_create_search(
         drop(permit);
         let cancelled = entry.cancelled.load(Ordering::Acquire);
         match outcome {
-            Ok(mut hits) => {
+            Ok(mut outcome) => {
                 // Забаненные пиры скрыты и здесь, как в `/api/searches` и в
                 // живом поиске: README обещает «hidden in search», а Soulbeet
                 // иначе ставил бы загрузки у пира, которого владелец забанил.
                 let peers = engine.state.peer_snapshot();
-                hits.retain(|hit| !peers.get(&hit.user).is_some_and(|stats| stats.banned));
-                let responses = group_search_responses(hits, min_speed);
+                outcome
+                    .hits
+                    .retain(|hit| !peers.get(&hit.user).is_some_and(|stats| stats.banned));
+                outcome
+                    .locked_peers
+                    .retain(|peer| !peers.get(&peer.user).is_some_and(|stats| stats.banned));
+                let responses =
+                    group_search_responses(outcome.hits, outcome.locked_peers, min_speed);
                 let state_name = if cancelled {
                     "Completed, Cancelled"
                 } else {
@@ -3438,6 +3466,7 @@ mod v0_tests {
                 hit("peer_b", "shared\\Korn\\01 - Blind.flac", 20, false, 500),
                 hit("peer_a", "music\\Korn\\02.flac", 10, true, 2_000),
             ],
+            vec![],
             0,
         );
         assert_eq!(responses.len(), 2);
@@ -3478,7 +3507,7 @@ mod v0_tests {
             sample_rate: Some(44_100),
             bit_depth: Some(16),
         };
-        let responses = group_search_responses(vec![rich], 0);
+        let responses = group_search_responses(vec![rich], vec![], 0);
         let file = &responses[0].files[0];
         assert_eq!(file.bit_rate, Some(1411));
         assert_eq!(file.length, Some(245));
@@ -3501,13 +3530,76 @@ mod v0_tests {
         let mut second = hit("peer_a", "music\\A\\02.flac", 10, false, 500);
         second.queue_length = 12;
         second.locked_file_count = 4;
-        let responses = group_search_responses(vec![first, second], 0);
+        let responses = group_search_responses(vec![first, second], vec![], 0);
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].queue_length, 12);
         assert_eq!(responses[0].locked_file_count, 4);
         let value = serde_json::to_value(&responses[0]).unwrap();
         assert_eq!(value["queueLength"], 12);
         assert_eq!(value["lockedFileCount"], 4);
+    }
+
+    #[test]
+    fn locked_only_peers_become_responses_with_empty_files() {
+        let peer = SearchLockedPeer {
+            user: "locked_peer".into(),
+            free_slot: false,
+            speed: Some(750),
+            queue_length: 9,
+            locked_file_count: 4,
+        };
+        let responses = group_search_responses(
+            vec![hit("normal", "music\\a.flac", 10, true, 1_000)],
+            vec![peer],
+            0,
+        );
+        assert_eq!(responses.len(), 2);
+        let locked = responses
+            .iter()
+            .find(|r| r.username == "locked_peer")
+            .expect("locked-only peer must be reported");
+        assert!(locked.files.is_empty());
+        assert_eq!(locked.locked_file_count, 4);
+        assert_eq!(locked.queue_length, 9);
+        assert_eq!(locked.upload_speed, 750);
+        assert!(!locked.has_free_upload_slot);
+        let value = serde_json::to_value(locked).unwrap();
+        assert_eq!(value["files"], serde_json::json!([]));
+        assert_eq!(value["lockedFileCount"], 4);
+        assert_eq!(value["queueLength"], 9);
+
+        let slow = SearchLockedPeer {
+            user: "slow_locked".into(),
+            free_slot: true,
+            speed: Some(10),
+            queue_length: 0,
+            locked_file_count: 2,
+        };
+        let filtered = group_search_responses(vec![], vec![slow.clone()], 1_000);
+        assert!(
+            filtered.is_empty(),
+            "min_upload_speed applies to locked peers"
+        );
+        let kept = group_search_responses(vec![], vec![slow], 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].username, "slow_locked");
+    }
+
+    #[test]
+    fn locked_peer_with_audio_hits_is_not_duplicated() {
+        let mut normal = hit("peer_a", "music\\a.flac", 10, true, 500);
+        normal.locked_file_count = 2;
+        let duplicate = SearchLockedPeer {
+            user: "peer_a".into(),
+            free_slot: true,
+            speed: Some(500),
+            queue_length: 0,
+            locked_file_count: 2,
+        };
+        let responses = group_search_responses(vec![normal], vec![duplicate], 0);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].files.len(), 1);
+        assert_eq!(responses[0].locked_file_count, 2);
     }
 
     #[test]
@@ -3712,7 +3804,8 @@ mod v0_hardening_tests {
 
     #[test]
     fn slow_peers_are_dropped_by_minimum_upload_speed() {
-        let responses = group_search_responses(vec![hit("slow", 10), hit("fast", 5_000)], 1_000);
+        let responses =
+            group_search_responses(vec![hit("slow", 10), hit("fast", 5_000)], vec![], 1_000);
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].username, "fast");
     }

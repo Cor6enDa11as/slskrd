@@ -1188,3 +1188,95 @@ fn webhook_connect_timeout_bounds_unreachable_address() {
     drop(stream);
     drop(listener);
 }
+
+fn search_result(
+    user: &str,
+    files: Vec<soulseek_rs::File>,
+    locked: Vec<soulseek_rs::File>,
+) -> SearchResult {
+    SearchResult {
+        token: 7,
+        files,
+        slots: 1,
+        speed: 2_000,
+        username: user.into(),
+        queue_length: 5,
+        locked_files: locked,
+    }
+}
+
+fn search_file(name: &str) -> soulseek_rs::File {
+    soulseek_rs::File {
+        username: "peer_locked".into(),
+        name: name.into(),
+        size: 1234,
+        attribs: Default::default(),
+    }
+}
+
+#[test]
+fn convert_response_reports_peer_with_only_locked_files() {
+    let converted = convert_response(search_result(
+        "peer_locked",
+        vec![],
+        vec![
+            search_file("private\\01.flac"),
+            search_file("private\\02.flac"),
+        ],
+    ));
+    assert!(converted.hits.is_empty());
+    let peer = converted
+        .locked_peer
+        .expect("peer with only locked files must be reported to /api/v0");
+    assert_eq!(peer.user, "peer_locked");
+    assert_eq!(peer.locked_file_count, 2);
+    assert_eq!(peer.queue_length, 5);
+    assert!(peer.free_slot, "slots=1 means a free upload slot");
+    assert_eq!(peer.speed, Some(2_000), "speed is already bytes/s");
+}
+
+#[test]
+fn convert_response_keeps_peer_metadata_on_audio_hits() {
+    let converted = convert_response(search_result(
+        "peer_locked",
+        vec![search_file("music\\song.flac")],
+        vec![search_file("private\\01.flac")],
+    ));
+    assert_eq!(converted.hits.len(), 1);
+    assert_eq!(converted.hits[0].queue_length, 5);
+    assert_eq!(converted.hits[0].locked_file_count, 1);
+    assert!(
+        converted.locked_peer.is_none(),
+        "a peer with audio hits is grouped from its hits, not as locked-only"
+    );
+}
+
+#[test]
+fn merge_locked_peer_takes_the_maximum_of_duplicate_replies() {
+    let mut peers = Vec::new();
+    merge_locked_peer(
+        &mut peers,
+        SearchLockedPeer {
+            user: "peer_locked".into(),
+            free_slot: false,
+            speed: Some(100),
+            queue_length: 2,
+            locked_file_count: 1,
+        },
+    );
+    merge_locked_peer(
+        &mut peers,
+        SearchLockedPeer {
+            user: "peer_locked".into(),
+            free_slot: true,
+            speed: Some(300),
+            queue_length: 9,
+            locked_file_count: 4,
+        },
+    );
+    assert_eq!(peers.len(), 1);
+    assert!(peers[0].free_slot);
+    assert_eq!(peers[0].speed, Some(300));
+    assert_eq!(peers[0].queue_length, 9);
+    assert_eq!(peers[0].locked_file_count, 4);
+}

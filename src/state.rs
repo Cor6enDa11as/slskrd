@@ -401,6 +401,26 @@ pub struct SearchHit {
     pub locked_file_count: u32,
 }
 
+/// Пир, ответивший на поиск только закрытыми (locked) файлами. В обычные
+/// результаты такие файлы не попадают, но `/api/v0` отдаёт ответ с пустым
+/// `files` и `lockedFileCount > 0` — по нему Soulbeet показывает «N locked files».
+#[derive(Debug, Clone)]
+pub struct SearchLockedPeer {
+    pub user: String,
+    pub free_slot: bool,
+    pub speed: Option<u64>,
+    pub queue_length: u32,
+    pub locked_file_count: u32,
+}
+
+/// Результат блокирующего поиска движка: аудио-хиты и пиры только с
+/// locked-файлами.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub locked_peers: Vec<SearchLockedPeer>,
+}
+
 /// Один каталог из расшаренного листинга пира (`browse`) или ответа на
 /// folder-contents: имя каталога и его файлы (имя файла без пути каталога).
 #[derive(Debug, Clone, serde::Serialize)]
