@@ -1296,6 +1296,19 @@ struct SearchStreamState {
     finished: bool,
 }
 
+/// Сколько секунд советовать клиенту подождать на 429 (Soulbeet читает
+/// заголовок `Retry-After`; без него берёт свои 5 с).
+const RETRY_AFTER_SECS: u64 = 5;
+
+/// Добавить `Retry-After` к ответу 429: slskd присылает его, клиент на него
+/// опирается при выборе паузы перед повтором.
+fn with_retry_after(mut response: Response, secs: u64) -> Response {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+        response.headers_mut().insert("retry-after", value);
+    }
+    response
+}
+
 /// GET /api/searches/stream — живой поиск через Server-Sent Events.
 /// События: `results` (частичный снимок, `complete:false`), `done` (финал,
 /// `complete:true`) или `error`. Обрыв соединения отменяет поиск.
@@ -1327,16 +1340,19 @@ async fn stream_search(
             let params = query.params();
             stream_live_search_response(state.engine.clone(), params, live).await
         }
-        Err(engine::LiveSearchStartError::TooMany { limit }) => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "error": format!("слишком много одновременных живых поисков (максимум {limit})"),
-                "code": "too_many_live_searches",
-                "limit": limit,
-                "retryable": true
-            })),
-        )
-            .into_response(),
+        Err(engine::LiveSearchStartError::TooMany { limit }) => with_retry_after(
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!("слишком много одновременных живых поисков (максимум {limit})"),
+                    "code": "too_many_live_searches",
+                    "limit": limit,
+                    "retryable": true
+                })),
+            )
+                .into_response(),
+            RETRY_AFTER_SECS,
+        ),
         Err(engine::LiveSearchStartError::Unavailable(error)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": error, "code": "search_failed", "retryable": true })),
@@ -3026,11 +3042,14 @@ async fn v0_create_search(
                     searches.remove(&oldest);
                 }
                 None => {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        Json(json!("too many searches in flight")),
+                    return with_retry_after(
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            Json(json!("too many searches in flight")),
+                        )
+                            .into_response(),
+                        RETRY_AFTER_SECS,
                     )
-                        .into_response()
                 }
             }
         }
@@ -3600,6 +3619,22 @@ mod v0_tests {
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].files.len(), 1);
         assert_eq!(responses[0].locked_file_count, 2);
+    }
+
+    #[test]
+    fn rate_limited_response_carries_retry_after_header() {
+        let response = with_retry_after(
+            (StatusCode::TOO_MANY_REQUESTS, "busy").into_response(),
+            RETRY_AFTER_SECS,
+        );
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
     }
 
     #[test]
