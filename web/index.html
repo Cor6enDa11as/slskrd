@@ -159,6 +159,7 @@
   <span class="version" id="version">—</span>
   <nav class="tabs" aria-label="sections">
     <button data-tab="downloads" class="active">Downloads</button>
+    <button data-tab="uploads">Uploads</button>
     <button data-tab="search">Search</button>
     <button data-tab="peers">Peers</button>
   </nav>
@@ -190,6 +191,29 @@
         <tbody id="dl-rows"></tbody>
       </table>
       <div class="empty" id="dl-empty" hidden>no downloads yet</div>
+    </div>
+  </section>
+
+  <!-- ОТДАЧА -->
+  <section id="tab-uploads" class="tab-page" hidden>
+    <div class="toolbar">
+      <select id="up-filter">
+        <option value="all">all statuses</option>
+        <option value="in_progress">in progress</option>
+        <option value="queued">queued</option>
+        <option value="completed">completed</option>
+        <option value="failed">failed</option>
+        <option value="cancelled">cancelled</option>
+      </select>
+      <input type="text" id="up-text" placeholder="filter: path or peer">
+      <span class="meta" id="uploads-note">loading…</span>
+    </div>
+    <div class="panel" style="padding:0 16px;">
+      <table>
+        <thead><tr><th>peer</th><th>file</th><th class="num">size</th><th>status</th><th>progress</th><th></th></tr></thead>
+        <tbody id="upload-rows"></tbody>
+      </table>
+      <div class="empty" id="uploads-empty" hidden>no uploads right now</div>
     </div>
   </section>
 
@@ -282,7 +306,7 @@ document.getElementById("theme-btn").addEventListener("click", () => {
 // ---------- вкладки ----------
 let activeTab = null;
 function showTab(name) {
-  if (!["downloads", "search", "peers"].includes(name)) name = "downloads";
+  if (!["downloads", "uploads", "search", "peers"].includes(name)) name = "downloads";
   if (activeTab === name) return; // повторный вызов (эхо от установки hash) — без новых запросов
   activeTab = name;
   document.querySelectorAll(".tab-page").forEach((s) => s.hidden = s.id !== "tab-" + name);
@@ -292,6 +316,7 @@ function showTab(name) {
   lastData = ""; // свежая перерисовка после смены вкладки
   if (name === "search") document.getElementById("search-query").focus();
   if (name === "peers") loadPeers();
+  if (name === "uploads") loadUploads();
 }
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 // Навигация мышью: у кнопок нет встроенных действий, hashchange от клика не срабатывает.
@@ -709,6 +734,87 @@ searchBest.addEventListener("click", async () => {
   finally { searchBest.disabled = false; }
 });
 
+// ---------- отдача (uploads) ----------
+const upFilter = document.getElementById("up-filter");
+const upText = document.getElementById("up-text");
+const upRows = document.getElementById("upload-rows");
+const UP_PILL = { in_progress: "running", completed: "succeeded" };
+const UP_LABEL = {
+  in_progress: "in progress", queued: "queued", completed: "completed",
+  cancelled: "cancelled", failed: "failed",
+};
+let uploadsLastSig = "";
+
+function renderUploads(items) {
+  const fl = upFilter.value, text = upText.value.trim().toLowerCase();
+  const filtered = items.filter((u) =>
+    (fl === "all" || u.status === fl) &&
+    (!text || (String(u.filename) + " " + String(u.username)).toLowerCase().includes(text)));
+  const rank = (u) => u.status === "in_progress" ? 0 : u.status === "queued" ? 1 : 2;
+  filtered.sort((a, b) => {
+    const byRank = rank(a) - rank(b);
+    if (byRank) return byRank;
+    const byQueue = (a.queue_position ?? 1e9) - (b.queue_position ?? 1e9);
+    if (byQueue) return byQueue;
+    const ka = String(a.username + "/" + a.filename), kb = String(b.username + "/" + b.filename);
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  document.getElementById("uploads-empty").hidden = filtered.length > 0;
+  document.getElementById("uploads-note").textContent =
+    `${items.length} upload${items.length === 1 ? "" : "s"}` +
+    (filtered.length !== items.length ? ` (showing ${filtered.length})` : "");
+  const sig = filtered.map((u) => [u.username, u.filename, u.size, u.bytes_sent,
+    u.status, u.queue_position, u.error || "", u.speed_bytes_per_sec || 0].join("\u0001")).join("\n");
+  if (sig === uploadsLastSig) return;
+  uploadsLastSig = sig;
+  upRows.innerHTML = filtered.map((u) => {
+    const total = u.size || 0, sent = u.bytes_sent || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : (u.status === "completed" ? 100 : 0);
+    const active = u.status === "in_progress" || u.status === "queued";
+    const barClass = u.status === "completed" ? "bar done" : u.status === "failed" ? "bar err" : "bar";
+    const pill = UP_PILL[u.status] || u.status;
+    const status = esc(UP_LABEL[u.status] || u.status) + (u.queue_position != null ? ` · #${u.queue_position}` : "");
+    const err = u.error ? `<div class="errline">${esc(u.error)}</div>` : "";
+    const action = active
+      ? `<button class="ghost danger" data-up-act="cancel" data-user="${esc(u.username)}" data-file="${esc(u.filename)}">cancel</button>`
+      : `<button class="ghost" data-up-act="remove" data-user="${esc(u.username)}" data-file="${esc(u.filename)}">remove</button>`;
+    const speed = u.status === "in_progress" && u.speed_bytes_per_sec ? " · " + fmtSpeed(u.speed_bytes_per_sec) : "";
+    return `<tr><td class="mono">${esc(u.username)}</td>
+      <td class="path mono">${esc(u.filename)}</td>
+      <td class="num">${fmtBytes(total)}</td>
+      <td><span class="pill ${esc(pill)}">${status}</span>${err}</td>
+      <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
+          <div class="pct">${pct}% · ${fmtBytes(sent)} / ${fmtBytes(total)}${speed}</div></td>
+      <td>${action}</td></tr>`;
+  }).join("");
+}
+
+async function loadUploads() {
+  try {
+    const r = await api("/api/uploads");
+    renderUploads(r.uploads || []);
+  } catch (err) {
+    document.getElementById("uploads-note").textContent = "uploads failed: " + failText(err);
+  }
+}
+
+upFilter.addEventListener("change", () => { uploadsLastSig = ""; });
+upText.addEventListener("input", () => { uploadsLastSig = ""; });
+upRows.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button[data-up-act]");
+  if (!btn) return;
+  const remove = btn.dataset.upAct === "remove";
+  const params = new URLSearchParams({
+    username: btn.dataset.user, filename: btn.dataset.file, remove: String(remove),
+  });
+  try {
+    await api("/api/uploads?" + params.toString(), { method: "DELETE" });
+    toast(remove ? "upload record removed" : "upload cancelled", "ok");
+    uploadsLastSig = "";
+    loadUploads();
+  } catch (err) { toast("upload action failed: " + failText(err), "bad"); }
+});
+
 // ---------- пиры: репутация и баны ----------
 const peersBannedOnly = document.getElementById("peers-banned-only");
 const peersNote = document.getElementById("peers-note");
@@ -775,10 +881,11 @@ async function tick() {
       // последние 100 записей с truncated: true, который легко пропустить.
       api("/api/downloads?limit=10000"),
     ];
+    if (activeTab === "uploads") jobs.push(api("/api/uploads"));
     const results = await Promise.allSettled(jobs);
     if (seq !== latest) return; // ответ раннего тика пришёл после позднего
 
-    const failed = results.find((r) => r.status === "rejected");
+    const failed = results.slice(0, 2).find((r) => r.status === "rejected");
     if (failed) {
       const e = failed.reason;
       const meta = document.getElementById("meta");
@@ -793,7 +900,7 @@ async function tick() {
       return;
     }
 
-    const [status, list] = results.map((r) => r.value);
+    const [status, list] = results.slice(0, 2).map((r) => r.value);
     lastStatus = status;
     document.getElementById("version").textContent = status.version || "—";
     const meta = document.getElementById("meta");
@@ -821,6 +928,11 @@ async function tick() {
     if (data !== lastData) {
       lastData = data;
       renderDownloads(list.downloads || []);
+    }
+    const upResult = results[2];
+    if (upResult) {
+      if (upResult.status === "fulfilled") renderUploads(upResult.value.uploads || []);
+      else document.getElementById("uploads-note").textContent = "uploads failed: " + failText(upResult.reason);
     }
   } catch (e) {
     // Сюда дожимаются только исключения вне запросов (защита рендера).

@@ -108,6 +108,32 @@ mod tests {
         );
     }
 
+    /// Вкладка Uploads: API `/api/uploads` уже был, UI не было. Страница
+    /// обязана показывать отдачу и уметь остановить передачу/забыть запись.
+    #[test]
+    fn index_page_uploads_tab_guards() {
+        assert!(
+            INDEX.contains("data-tab=\"uploads\""),
+            "вкладка Uploads должна существовать"
+        );
+        assert!(
+            INDEX.contains("id=\"tab-uploads\""),
+            "секция вкладки Uploads должна существовать"
+        );
+        assert!(
+            INDEX.contains("/api/uploads"),
+            "вкладка должна звать серверный /api/uploads"
+        );
+        assert!(
+            INDEX.contains("renderUploads"),
+            "ответ /api/uploads должен рендериться"
+        );
+        assert!(
+            INDEX.contains("data-up-act=\"cancel\""),
+            "активная отдача должна отменяться кнопкой"
+        );
+    }
+
     /// Регрессии ревью-раунда 1 (REVIEW-v1, 2c56280): навигация мышью,
     /// честный исход отмены, причина провала, деградация персистенции,
     /// точечная перерисовка таблицы, чистка мёртвых веток.
