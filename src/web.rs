@@ -108,6 +108,36 @@ mod tests {
         );
     }
 
+    /// Поиск группирует результаты по «пир + папка», раскрывает содержимое
+    /// через folders/contents и умеет скачать выбранные файлы или папку.
+    #[test]
+    fn index_page_search_folders_guards() {
+        assert!(
+            INDEX.contains("groupSearchHits"),
+            "результаты должны группироваться"
+        );
+        assert!(
+            INDEX.contains("/folders/contents"),
+            "раскрытие группы грузит содержимое папки"
+        );
+        assert!(
+            INDEX.contains("/folder-order"),
+            "кнопка «скачать папку» должна звать folder-order"
+        );
+        assert!(
+            INDEX.contains("data-sact=\"folder\""),
+            "кнопка «скачать папку» должна существовать"
+        );
+        assert!(
+            INDEX.contains("data-sact=\"selected\""),
+            "кнопка «скачать выбранные» должна существовать"
+        );
+        assert!(
+            INDEX.contains("download selected"),
+            "подпись кнопки выбранных файлов"
+        );
+    }
+
     /// Вкладка Uploads: API `/api/uploads` уже был, UI не было. Страница
     /// обязана показывать отдачу и уметь остановить передачу/забыть запись.
     #[test]
