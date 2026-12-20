@@ -196,6 +196,8 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
                     free_slot: true,
                     speed: Some(999),
                     attribs: Default::default(),
+                    queue_length: 0,
+                    locked_file_count: 0,
                 },
                 SearchHit {
                     user: "live".into(),
@@ -204,6 +206,8 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
                     free_slot: true,
                     speed: Some(998),
                     attribs: Default::default(),
+                    queue_length: 0,
+                    locked_file_count: 0,
                 },
                 SearchHit {
                     user: "correct".into(),
@@ -212,6 +216,8 @@ fn retry_broad_query_never_substitutes_a_different_track_or_version() {
                     free_slot: true,
                     speed: Some(1),
                     attribs: Default::default(),
+                    queue_length: 0,
+                    locked_file_count: 0,
                 },
             ])
         }))

@@ -12,7 +12,9 @@ keywords = ["soulseek", "daemon", "api", "p2p"]
 categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
-soulseek-rs-lib = "22"
+# Временно закреплено на коммите develop с PR #231 (queue_length/locked_files):
+# вернуть crates.io-версию после релиза с этим исправлением.
+soulseek-rs-lib = { git = "https://github.com/michel/soulseek-rs", rev = "0b282a71ebb72a971a304d5d4082051b13abde02" }
 axum = { version = "0.7", default-features = false, features = ["json", "http1", "tokio", "query"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }

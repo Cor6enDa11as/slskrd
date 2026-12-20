@@ -34,6 +34,8 @@ fn hit() -> SearchHit {
         free_slot: true,
         speed: Some(1),
         attribs: Default::default(),
+        queue_length: 0,
+        locked_file_count: 0,
     }
 }
 struct Fixture {
@@ -439,6 +441,8 @@ async fn auto_pick_persists_audio_attribs_in_record() {
             sample_rate: Some(44_100),
             bit_depth: Some(16),
         },
+        queue_length: 0,
+        locked_file_count: 0,
     };
     f.spawn(
         &engine,
@@ -765,6 +769,8 @@ fn duration_outliers_are_vetoed_when_most_peers_agree() {
             bit_depth,
             ..Default::default()
         },
+        queue_length: 0,
+        locked_file_count: 0,
     };
     // Три пира согласны (200 с), один — live-версия на 420 с. Медиана 200.
     let hits = vec![
@@ -805,6 +811,8 @@ fn duration_outliers_are_vetoed_within_each_track_not_across_a_broad_query() {
             bit_depth: Some(16),
             ..Default::default()
         },
+        queue_length: 0,
+        locked_file_count: 0,
     };
     // Широкий запрос «Korn»: два разных трека с разной длительностью.
     // Общая медиана (≈300 с) отсеяла бы оба; внутри трека каждый остаётся.

@@ -393,6 +393,12 @@ pub struct SearchHit {
     pub speed: Option<u64>,
     #[serde(default)]
     pub attribs: AudioAttribs,
+    /// Сколько файлов в очереди на отдачу у этого пира (из трейлера ответа поиска).
+    #[serde(default)]
+    pub queue_length: u32,
+    /// Сколько своих файлов пир держит закрытыми (locked) в этом ответе.
+    #[serde(default)]
+    pub locked_file_count: u32,
 }
 
 /// Один каталог из расшаренного листинга пира (`browse`) или ответа на

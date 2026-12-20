@@ -17,6 +17,8 @@ fn hit(user: &str, path: &str, size: u64, free_slot: bool, speed: Option<u64>) -
         free_slot,
         speed,
         attribs: Default::default(),
+        queue_length: 0,
+        locked_file_count: 0,
     }
 }
 

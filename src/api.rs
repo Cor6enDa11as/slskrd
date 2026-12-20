@@ -2566,6 +2566,12 @@ pub(crate) fn group_search_responses(
                 // принимался и молча игнорировался.
                 return None;
             }
+            let queue_length = hits.iter().map(|hit| hit.queue_length).max().unwrap_or(0);
+            let locked_file_count = hits
+                .iter()
+                .map(|hit| hit.locked_file_count)
+                .max()
+                .unwrap_or(0);
             let files = hits
                 .into_iter()
                 .map(|hit| SlskdSearchFile {
@@ -2584,12 +2590,11 @@ pub(crate) fn group_search_responses(
                 files,
                 has_free_upload_slot,
                 upload_speed: speed as i32,
-                // Soulseek-rs-lib 22 не отдаёт ни позицию в очереди пира
-                // (SearchResult, types.rs:65), ни счётчик locked-файлов —
-                // оставляем 0, пока это не появится в библиотеке (нужен PR
-                // в апстрим; см. ревью, пп. 2.3 и 2.6).
-                queue_length: 0,
-                locked_file_count: 0,
+                // Один пир может прислать несколько ответов поиска; очередь
+                // и число закрытых файлов у них — свойства ответа, поэтому
+                // при склейке в один ответ пира берём максимум, а не сумму.
+                queue_length: i64::from(queue_length),
+                locked_file_count,
             })
         })
         .collect()
@@ -3419,6 +3424,8 @@ mod v0_tests {
             free_slot,
             speed: Some(speed),
             attribs: Default::default(),
+            queue_length: 0,
+            locked_file_count: 0,
         }
     }
 
@@ -3484,6 +3491,23 @@ mod v0_tests {
         assert_eq!(value["sampleRate"], 44_100);
         assert_eq!(value["bitDepth"], 16);
         assert_eq!(value["isVariableBitRate"], true);
+    }
+
+    #[test]
+    fn search_responses_keep_peer_queue_length_and_locked_file_count() {
+        let mut first = hit("peer_a", "music\\A\\01.flac", 10, false, 500);
+        first.queue_length = 7;
+        first.locked_file_count = 3;
+        let mut second = hit("peer_a", "music\\A\\02.flac", 10, false, 500);
+        second.queue_length = 12;
+        second.locked_file_count = 4;
+        let responses = group_search_responses(vec![first, second], 0);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].queue_length, 12);
+        assert_eq!(responses[0].locked_file_count, 4);
+        let value = serde_json::to_value(&responses[0]).unwrap();
+        assert_eq!(value["queueLength"], 12);
+        assert_eq!(value["lockedFileCount"], 4);
     }
 
     #[test]
@@ -3610,6 +3634,8 @@ mod v0_hardening_tests {
             free_slot: true,
             speed: Some(speed),
             attribs: Default::default(),
+            queue_length: 0,
+            locked_file_count: 0,
         }
     }
 
