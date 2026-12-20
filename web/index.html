@@ -112,6 +112,9 @@
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
   th { color: var(--faint); font-size: 11.5px; text-transform: uppercase; letter-spacing: .05em; font-weight: 600; }
   tr:hover td { background: color-mix(in srgb, var(--panel-2) 55%, transparent); }
+  tr.group-row td { background: color-mix(in srgb, var(--panel-2) 55%, transparent); }
+  tr.sub-row td { background: transparent; }
+  tr.sub-row td.path { padding-left: 28px; }
   .path { overflow-wrap: anywhere; word-break: normal; }
   .num { white-space: nowrap; text-align: right; }
 
@@ -229,7 +232,7 @@
     <button id="search-best" class="primary" disabled>download best match (auto-pick)</button>
     <div class="panel" style="padding:0 16px; margin-top:14px;">
       <table>
-        <thead><tr><th>file</th><th>peer</th><th class="num">size</th><th class="num">speed</th><th>slot</th><th></th></tr></thead>
+        <thead><tr><th>folder / file</th><th>peer</th><th class="num">size</th><th class="num">speed</th><th>slot</th><th></th></tr></thead>
         <tbody id="search-rows"></tbody>
       </table>
       <div class="empty" id="search-empty" hidden>no results</div>
@@ -615,23 +618,130 @@ const searchBest = document.getElementById("search-best");
 const searchRows = document.getElementById("search-rows");
 let lastQuery = "";
 let searchAbort = null;
+let lastSearchPayload = null;
+// Состояние раскрытых групп «пир + папка» переживает перерисовку от SSE.
+const searchGroupState = new Map();
+const AUDIO_RE = /\.(flac|ape|wv|wav|aif|aiff|mp3|ogg|opus|m4a|aac|alac|wma)$/i;
 
-function renderSearchResults(r) {
-  const complete = r.complete !== false;
+function splitRemote(p) {
+  const m = String(p || "").match(/^(.*)[\\/]([^\\/]*)$/);
+  return m ? { folder: m[1], base: m[2] } : { folder: "", base: String(p || "") };
+}
+function joinRemote(folder, name) {
+  const f = String(folder || "").replace(/[\\/]+$/, "");
+  return f ? f + "\\" + name : name;
+}
+function groupKeyOf(user, folder) { return user + "\u0000" + folder; }
+function folderAttribs(f) {
+  const out = {};
+  if (f.bitrate_kbps != null) out.bitrate = f.bitrate_kbps;
+  if (f.duration_seconds != null) out.duration = f.duration_seconds;
+  if (f.vbr != null) out.vbr = f.vbr;
+  if (f.sample_rate_hz != null) out.sample_rate = f.sample_rate_hz;
+  if (f.bit_depth != null) out.bit_depth = f.bit_depth;
+  return out;
+}
+function groupSearchHits(hits) {
+  const map = new Map();
+  for (const h of hits) {
+    const { folder } = splitRemote(h.path);
+    const key = groupKeyOf(h.user, folder);
+    let g = map.get(key);
+    if (!g) {
+      g = { key, user: h.user, folder, hits: [], totalSize: 0, free: false, speed: 0 };
+      map.set(key, g);
+    }
+    g.hits.push(h);
+    g.totalSize += Number(h.size) || 0;
+    g.free = g.free || !!h.free_slot;
+    g.speed = Math.max(g.speed, Number(h.speed) || 0);
+  }
+  return Array.from(map.values()).sort((a, b) => {
+    const byFree = Number(b.free) - Number(a.free);
+    if (byFree) return byFree;
+    const bySpeed = b.speed - a.speed;
+    if (bySpeed) return bySpeed;
+    const ka = a.user + "\n" + a.folder, kb = b.user + "\n" + b.folder;
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+}
+function renderSearchResults(payload) {
+  lastSearchPayload = payload;
+  const complete = payload.complete !== false;
   searchNote.textContent =
-    `found ${r.returned ?? 0} of ${r.total_found ?? 0}` +
-    (r.truncated ? " · showing the best" : "") +
-    (complete ? "" : " · searching…");
-  searchBest.disabled = !(complete && (r.returned ?? 0) > 0);
-  searchRows.innerHTML = (r.results || []).map((h) => `<tr>
-    <td class="path mono">${esc(h.path)}</td>
-    <td class="mono">${esc(h.user)}</td>
-    <td class="num mono">${fmtBytes(h.size)}</td>
-    <td class="num mono">${fmtSpeed(h.speed)}</td>
-    <td>${h.free_slot ? '<span class="pill succeeded">free</span>' : '<span class="pill cancelled">busy</span>'}</td>
-    <td><button class="ghost ok" data-act="dl" data-user="${esc(h.user)}" data-path="${esc(h.path)}" data-size="${h.size ?? 0}" data-attribs="${esc(JSON.stringify(h.attribs || {}))}">download</button></td>
-  </tr>`).join("") || "";
-  document.getElementById("search-empty").hidden = (r.returned ?? 0) > 0;
+    `found ${payload.returned ?? 0} of ${payload.total_found ?? 0}` +
+    (payload.truncated ? " · showing the best" : "") +
+    (complete ? "" : " · searching…") +
+    " · grouped by peer and folder";
+  searchBest.disabled = !(complete && (payload.returned ?? 0) > 0);
+  const groups = groupSearchHits(payload.results || []);
+  searchRows.innerHTML = groups.map((g) => {
+    const st = searchGroupState.get(g.key) || {};
+    const open = !!st.open;
+    const id = encodeURIComponent(g.key);
+    const user = esc(g.user), folder = esc(g.folder);
+    let out = `<tr class="group-row">
+      <td class="path mono"><button class="ghost" data-sact="toggle" data-key="${id}">${open ? "▾" : "▸"}</button> ${esc(g.folder || "(root)")}<div class="pct">${g.hits.length} file${g.hits.length === 1 ? "" : "s"} · ${fmtBytes(g.totalSize)}</div></td>
+      <td class="mono">${user}</td>
+      <td class="num mono">${fmtBytes(g.totalSize)}</td>
+      <td class="num mono">${fmtSpeed(g.speed)}</td>
+      <td>${g.free ? '<span class="pill succeeded">free</span>' : '<span class="pill cancelled">busy</span>'}</td>
+      <td><button class="ghost ok" data-sact="folder" data-user="${user}" data-folder="${folder}">download folder</button></td>
+    </tr>`;
+    if (!open) return out;
+    if (st.loading) {
+      return out + `<tr class="sub-row"><td colspan="6" class="pct">loading folder contents…</td></tr>`;
+    }
+    if (st.error) {
+      return out + `<tr class="sub-row"><td colspan="6" class="errline">${esc(st.error)}</td></tr>`;
+    }
+    if (!st.files) return out;
+    const audio = st.files.filter((f) => AUDIO_RE.test(f.name));
+    const sel = st.selected || new Set();
+    const chosen = audio.filter((f) => sel.has(f.name)).length;
+    out += audio.map((f) => `<tr class="sub-row">
+      <td class="path mono"><input type="checkbox" class="spick" data-sact="pick" data-key="${id}" data-name="${esc(f.name)}"${sel.has(f.name) ? " checked" : ""}> ${esc(f.name)}</td>
+      <td></td>
+      <td class="num mono">${fmtBytes(f.size)}</td>
+      <td class="num mono">${f.bitrate_kbps != null ? esc(String(f.bitrate_kbps)) + " kbps" : ""}${f.bitrate_kbps != null && f.duration_seconds != null ? " · " : ""}${f.duration_seconds != null ? esc(String(f.duration_seconds)) + " s" : ""}</td>
+      <td></td>
+      <td><button class="ghost ok" data-sact="file" data-user="${user}" data-folder="${folder}" data-name="${esc(f.name)}" data-size="${f.size ?? 0}" data-attribs="${esc(JSON.stringify(folderAttribs(f)))}">download</button></td>
+    </tr>`).join("");
+    if (audio.length === 0) {
+      return out + `<tr class="sub-row"><td colspan="6" class="pct">no audio files in this folder</td></tr>`;
+    }
+    return out + `<tr class="sub-row"><td colspan="6">
+      <label class="check"><input type="checkbox" data-sact="pickall" data-key="${id}"> select all (${audio.length})</label>
+      <button class="ghost ok" data-sact="selected" data-user="${user}" data-folder="${folder}" data-key="${id}">download selected (<span class="sel-count" data-key="${id}">${chosen}</span>)</button>
+    </td></tr>`;
+  }).join("");
+  document.getElementById("search-empty").hidden = (payload.returned ?? 0) > 0;
+}
+
+async function loadSearchFolder(key, user, folder) {
+  const prev = searchGroupState.get(key) || {};
+  searchGroupState.set(key, Object.assign({}, prev, {
+    open: true, loading: true, error: null, files: prev.files || null, selected: prev.selected || new Set(),
+  }));
+  if (lastSearchPayload) renderSearchResults(lastSearchPayload);
+  try {
+    const q = new URLSearchParams({ folder });
+    const r = await api("/api/users/" + encodeURIComponent(user) + "/folders/contents?" + q.toString());
+    const cur = searchGroupState.get(key) || {};
+    searchGroupState.set(key, Object.assign({}, cur, {
+      loading: false, files: (r.folder && r.folder.files) || [], selected: cur.selected || new Set(),
+    }));
+  } catch (err) {
+    const cur = searchGroupState.get(key) || {};
+    searchGroupState.set(key, Object.assign({}, cur, { loading: false, error: failText(err) }));
+  }
+  if (lastSearchPayload) renderSearchResults(lastSearchPayload);
+}
+
+async function queueRemoteFile(user, folder, name, size, attribs) {
+  return api("/api/downloads", { method: "POST", body: JSON.stringify({
+    user, remotePath: joinRemote(folder, name), size: Number(size) || 0, attribs: attribs || {},
+  })});
 }
 
 async function runLiveSearch(query) {
@@ -708,17 +818,79 @@ searchForm.addEventListener("submit", (e) => {
   runLiveSearch(query);
 });
 
+function groupFromKey(key) {
+  const at = key.indexOf("\u0000");
+  return { user: key.slice(0, at), folder: key.slice(at + 1) };
+}
+
 searchRows.addEventListener("click", async (e) => {
-  const btn = e.target.closest('button[data-act="dl"]');
+  const btn = e.target.closest("button[data-sact]");
   if (!btn) return;
+  const act = btn.dataset.sact;
   try {
-    const r = await api("/api/downloads", { method: "POST", body: JSON.stringify({
-      user: btn.dataset.user, remotePath: btn.dataset.path, size: Number(btn.dataset.size) || 0,
-      attribs: JSON.parse(btn.dataset.attribs || "{}"),
-    })});
-    toast("queued from " + btn.dataset.user + ": " + basename(btn.dataset.path), "ok");
-    if (r && r.downloadId) showTab("downloads");
-  } catch (err) { toast("queue failed: " + failText(err), "bad"); }
+    if (act === "toggle") {
+      const key = decodeURIComponent(btn.dataset.key);
+      const { user, folder } = groupFromKey(key);
+      const st = searchGroupState.get(key) || {};
+      if (st.open && st.loading) return;
+      if (st.open && st.files && !st.error) {
+        searchGroupState.set(key, Object.assign({}, st, { open: false }));
+        if (lastSearchPayload) renderSearchResults(lastSearchPayload);
+      } else {
+        await loadSearchFolder(key, user, folder);
+      }
+    } else if (act === "folder") {
+      btn.disabled = true;
+      const r = await api("/api/users/" + encodeURIComponent(btn.dataset.user) + "/folder-order", {
+        method: "POST", body: JSON.stringify({ folder: btn.dataset.folder }),
+      });
+      const parts = [`ordered ${r.ordered ?? 0}`];
+      if (r.already_active) parts.push(`already active ${r.already_active}`);
+      if (r.failed) parts.push(`failed ${r.failed}`);
+      toast("folder queued: " + parts.join(", "), (r.failed ?? 0) ? "bad" : "ok");
+      btn.disabled = false;
+    } else if (act === "file") {
+      const attribs = JSON.parse(btn.dataset.attribs || "{}");
+      await queueRemoteFile(btn.dataset.user, btn.dataset.folder, btn.dataset.name, btn.dataset.size, attribs);
+      toast("queued from " + btn.dataset.user + ": " + btn.dataset.name, "ok");
+    } else if (act === "selected") {
+      const key = decodeURIComponent(btn.dataset.key);
+      const st = searchGroupState.get(key) || {};
+      const sel = st.selected || new Set();
+      const files = (st.files || []).filter((f) => AUDIO_RE.test(f.name) && sel.has(f.name));
+      if (!files.length) { toast("select at least one file first", "bad"); return; }
+      btn.disabled = true;
+      let ok = 0, failed = 0;
+      for (const f of files) {
+        try {
+          await queueRemoteFile(btn.dataset.user, btn.dataset.folder, f.name, f.size, folderAttribs(f));
+          ok++;
+        } catch (_) { failed++; }
+      }
+      btn.disabled = false;
+      toast("queued " + ok + " of " + files.length + (failed ? ", failed " + failed : ""), failed ? "bad" : "ok");
+    }
+  } catch (err) { toast("search action failed: " + failText(err), "bad"); btn.disabled = false; }
+});
+
+searchRows.addEventListener("change", (e) => {
+  const box = e.target.closest("input[data-sact]");
+  if (!box) return;
+  const key = decodeURIComponent(box.dataset.key);
+  const st = searchGroupState.get(key);
+  if (!st) return;
+  if (!st.selected) st.selected = new Set();
+  if (box.dataset.sact === "pick") {
+    if (box.checked) st.selected.add(box.dataset.name); else st.selected.delete(box.dataset.name);
+    const span = searchRows.querySelector('.sel-count[data-key="' + CSS.escape(box.dataset.key) + '"]');
+    const audio = (st.files || []).filter((f) => AUDIO_RE.test(f.name));
+    const chosen = audio.filter((f) => st.selected.has(f.name)).length;
+    if (span) span.textContent = String(chosen);
+  } else if (box.dataset.sact === "pickall") {
+    const audio = (st.files || []).filter((f) => AUDIO_RE.test(f.name));
+    st.selected = box.checked ? new Set(audio.map((f) => f.name)) : new Set();
+    if (lastSearchPayload) renderSearchResults(lastSearchPayload);
+  }
 });
 
 searchBest.addEventListener("click", async () => {
