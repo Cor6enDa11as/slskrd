@@ -1,0 +1,22 @@
+# slskrd configuration for the Soulbeet stack (examples/compose.soulbeet.yaml).
+#
+# Paths are inside the container. Soulbeet and slskrd must see the same
+# physical downloads folder: ./downloads on the host is /downloads in both.
+
+http_bind = "0.0.0.0:5030"
+server_address = "server.slsknet.org:2416"
+listen_port = 2234
+
+username = "your-soulseek-login"
+# Password comes from SLSKRD_PASSWORD in the environment.
+# API token: SLSKRD_API_TOKEN in the environment (Soulbeet uses the same value
+# as SLSKD_API_KEY).
+
+# Incomplete transfers stay on the state volume; finished v0 files are moved
+# into the shared downloads folder below.
+download_dir = "/var/lib/slskrd/downloads"
+state_dir = "/var/lib/slskrd"
+v0_download_dir = "/downloads"
+
+share_dirs = ["/srv/music"]
+max_active_downloads = 3

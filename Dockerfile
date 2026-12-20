@@ -20,7 +20,7 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 slskrd \
     && useradd --uid 10001 --gid slskrd --home-dir /var/lib/slskrd --shell /usr/sbin/nologin slskrd \
@@ -33,6 +33,11 @@ COPY examples/slskrd.docker.toml /etc/slskrd/slskrd.toml
 USER slskrd
 VOLUME ["/var/lib/slskrd"]
 EXPOSE 5030 2234
+
+# Liveness only: the process answers /healthz without a token. Does not check
+# the Soulseek session; use /api/status with the token for that.
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:5030/healthz >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/slskrd"]
 CMD ["/etc/slskrd/slskrd.toml"]

@@ -281,6 +281,13 @@ pub(crate) struct ListQuery {
     limit: Option<usize>,
 }
 
+/// Публичный liveness-эндпоинт для контейнерных healthcheck: без токена и
+/// состояния, только «процесс жив и принимает HTTP». `/api/*` по-прежнему
+/// требуют токен.
+async fn healthz() -> Response {
+    Json(json!({ "status": "ok" })).into_response()
+}
+
 pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
     // Токен — из конфига, если задан; иначе из переменной окружения.
     // ⛔ Раньше читалась ТОЛЬКО переменная: `api_token` в slskrd.toml молча
@@ -374,6 +381,7 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
 
     Router::new()
         .route("/", get(crate::web::index))
+        .route("/healthz", get(healthz))
         .merge(protected)
 }
 
@@ -3933,6 +3941,17 @@ mod token_gate_tests {
             StatusCode::UNPROCESSABLE_ENTITY,
             "валидный токен обязан дойти до экстрактора тела"
         );
+    }
+
+    #[tokio::test]
+    async fn healthz_answers_ok_without_token() {
+        let response = healthz().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
     }
 
     #[tokio::test]
