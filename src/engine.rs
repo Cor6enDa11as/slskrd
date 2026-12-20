@@ -2024,6 +2024,8 @@ fn search(
 /// блокирующего поиска и SSE-потока (там ответы приходят по мере накопления).
 fn response_hits(response: SearchResult) -> Vec<SearchHit> {
     let mut hits = Vec::new();
+    let queue_length = response.queue_length;
+    let locked_file_count = response.locked_files.len() as u32;
     for file in response.files {
         let path = file.name.clone();
         if !crate::audio::is_audio(&path) {
@@ -2036,6 +2038,8 @@ fn response_hits(response: SearchResult) -> Vec<SearchHit> {
             free_slot: response.slots > 0,
             speed: peer_speed_bytes(response.speed),
             attribs: crate::state::AudioAttribs::from_protocol_attribs(&file.attribs),
+            queue_length,
+            locked_file_count,
         });
     }
     hits

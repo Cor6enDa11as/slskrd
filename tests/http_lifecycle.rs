@@ -114,6 +114,8 @@ mod engine {
                 free_slot: true,
                 speed: Some(1),
                 attribs: Default::default(),
+                queue_length: 0,
+                locked_file_count: 0,
             }
         }
         async fn barrier(engine: &Engine) {

@@ -555,8 +555,7 @@ dependencies = [
 [[package]]
 name = "soulseek-rs-lib"
 version = "22.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e627dfe233b346bc3c829ee896e9f768c11461ada6c79f0ccf01e26e6923168b"
+source = "git+https://github.com/michel/soulseek-rs?rev=0b282a71ebb72a971a304d5d4082051b13abde02#0b282a71ebb72a971a304d5d4082051b13abde02"
 dependencies = [
  "libc",
 ]
