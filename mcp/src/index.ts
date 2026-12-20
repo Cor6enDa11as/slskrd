@@ -936,8 +936,8 @@ server.registerTool(
     title: "Delete download records",
     description:
       "Permanently delete FINISHED download records — a specific set (`ids`) or everything at once " +
-      "(`all: true`, optionally narrowed by `status`). By default each deleted record's download " +
-      "directory is removed from disk as well (`files: false` keeps the files). " +
+      "(`all: true`, optionally narrowed by `status`). Records are removed only: pass `files: true` " +
+      "to also delete each record's download directory from disk. " +
       "Queued/running transfers are never deleted: cancel them first with slskrd_cancel. " +
       "Irreversible — a deleted record cannot be retried or polled afterwards.",
     inputSchema: {
@@ -953,7 +953,7 @@ server.registerTool(
       files: z
         .boolean()
         .optional()
-        .describe("Also remove the download directory (default true)"),
+        .describe("Also delete the download directory from disk (default false: records only)"),
     },
   },
   async ({ ids, all, status, files }) => {
@@ -967,7 +967,7 @@ server.registerTool(
           ids: ids ?? [],
           all: Boolean(all),
           status,
-          files: files ?? true,
+          files: files ?? false,
         }),
       });
       return success({ ok: true, ...(body as Json) });

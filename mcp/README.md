@@ -53,7 +53,7 @@ download files without implementing the protocol or polling logic.
 |---|---|
 | `slskrd_ban_peer` | Ban a peer from autopick/retry and hide its files in search (reversible) |
 | `slskrd_unban_peer` | Remove a peer from the ban list; history stays |
-| `slskrd_delete_downloads` | Delete finished records: `ids` or `all:true` (optionally by `status`). Their directories are removed unless `files:false`; queued/running transfers are refused |
+| `slskrd_delete_downloads` | Delete finished records: `ids` or `all:true` (optionally by `status`). Records only by default — pass `files:true` to remove their directories; queued/running transfers are refused |
 
 Every failure is `{ok:false, error, code, retryable}` — retry a `retryable` error, change
 strategy otherwise.
