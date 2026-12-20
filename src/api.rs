@@ -3320,21 +3320,46 @@ async fn v0_position(
     }
 }
 
-/// `GET /api/v0/users/{username}/status` — онлайн ли пир.
+/// `GET /api/v0/users/{username}/status` — присутствие пира у сервера
+/// (`GetUserStatus` через lib): `Online`, `Away` или `Offline`.
 ///
-/// ⛔ Явного признака присутствия у движка нет: он виден только по ошибкам
-/// передачи. Отвечаем `Online` (иначе Soulbeet выбросит живого пира из
-/// источников), а офлайновость проявится отказом батча с текстом причины —
-/// клиент по нему сразу пробует другого.
+/// Забаненный в книге репутации пир отвечает 404: slskd так сообщает о
+/// чёрном списке (`Blocked` в Soulbeet). Если сервер не ответил за отведённое
+/// время, сохраняем прежнее поведение — `Online`, чтобы не выбрасывать живого
+/// пира из источников: офлайновость всё равно проявится отказом передачи.
 async fn v0_user_status(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path(_user): Path<String>,
+    Path(user): Path<String>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    Json(json!({ "presence": "Online" })).into_response()
+    if state
+        .engine
+        .state
+        .peer_stats(&user)
+        .is_some_and(|stats| stats.banned)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let presence = match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        state.engine.user_presence(user.clone()),
+    )
+    .await
+    {
+        Ok(Ok(presence)) => presence,
+        Ok(Err(error)) => {
+            tracing::debug!("presence {user}: {error}");
+            "Online".to_owned()
+        }
+        Err(_) => {
+            tracing::debug!("presence {user}: timeout");
+            "Online".to_owned()
+        }
+    };
+    Json(json!({ "presence": presence })).into_response()
 }
 
 /// `POST /api/v0/transfers/downloads/batches` (slskd 0.26+).

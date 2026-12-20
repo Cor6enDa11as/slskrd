@@ -139,6 +139,12 @@ pub enum Command {
     Shutdown {
         reply: tokio::sync::oneshot::Sender<()>,
     },
+    /// Присутствие пира у сервера Soulseek (`GetUserStatus`): "Online",
+    /// "Away" или "Offline". Ожидание ответа сервера не блокирует движок.
+    UserPresence {
+        user: String,
+        reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
 }
 
 pub struct Engine {
@@ -1127,6 +1133,13 @@ impl Engine {
         caller.wait(rx).await
     }
 
+    /// Присутствие пира у сервера Soulseek (Online / Away / Offline).
+    pub async fn user_presence(&self, user: String) -> Result<String, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let caller = self.enqueue(&self.tx_urgent, Command::UserPresence { user, reply })?;
+        caller.wait(rx).await
+    }
+
     pub async fn shutdown(&self) -> Result<(), String> {
         self.shutdown_until(tokio::time::Instant::now() + COMMAND_MAX_WAIT)
             .await
@@ -1236,6 +1249,7 @@ fn run_engine(
     let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     let mut pending_peer_waits: Vec<PendingPeerWait> = Vec::new();
+    let mut pending_presence: Vec<PendingPresence> = Vec::new();
     loop {
         if control.check().is_err() {
             break;
@@ -1259,6 +1273,7 @@ fn run_engine(
                 &config,
                 &background,
             );
+            poll_presence_waits(client_ref, &mut pending_presence);
             // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
             // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
             // сервис, в который ничего не приходит, не проверял простой никогда —
@@ -1659,6 +1674,22 @@ fn run_engine(
                 };
                 let _ = reply.send(Ok(changed));
             }
+            Command::UserPresence { user, reply } => {
+                if pending_presence.iter().any(|wait| wait.user == user) {
+                    let _ = reply.send(Err(format!("присутствие {user} уже запрашивается")));
+                } else {
+                    match client.request_user_info(&user) {
+                        Ok(()) => pending_presence.push(PendingPresence {
+                            user,
+                            deadline: std::time::Instant::now() + PRESENCE_TIMEOUT,
+                            reply,
+                        }),
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("user-status: {error}")));
+                        }
+                    }
+                }
+            }
             Command::Shutdown { .. } => unreachable!("handled before stale checks"),
         }
     }
@@ -1803,6 +1834,65 @@ struct PendingPeerWait {
     deadline: std::time::Instant,
     timeout_secs: u64,
     reply: PeerWaitReply,
+}
+
+/// Сколько ждём ответ сервера о присутствии пира. Сервер отвечает сразу,
+/// даже для офлайн-пользователя; таймаут — только страховка от потери пакета.
+const PRESENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Незавершённый запрос `GetUserStatus`: `request_user_info` уже отправлен,
+/// ответ забираем из `client.user_info` на каждом витке движка.
+struct PendingPresence {
+    user: String,
+    deadline: std::time::Instant,
+    reply: tokio::sync::oneshot::Sender<Result<String, String>>,
+}
+
+/// Забрать готовые ответы о присутствии пиров и закрыть просроченные.
+fn poll_presence_waits(client: &Client, pending: &mut Vec<PendingPresence>) {
+    let mut index = 0;
+    while index < pending.len() {
+        if let Some(info) = client.user_info(&pending[index].user) {
+            if let Some(presence) = info.presence {
+                let wait = pending.remove(index);
+                let _ = wait
+                    .reply
+                    .send(Ok(presence_label(presence.status).to_owned()));
+                continue;
+            }
+        }
+        if std::time::Instant::now() >= pending[index].deadline {
+            let wait = pending.remove(index);
+            let _ = wait.reply.send(Err(format!(
+                "пир {} не ответил о присутствии за {} с",
+                wait.user,
+                PRESENCE_TIMEOUT.as_secs()
+            )));
+            continue;
+        }
+        index += 1;
+    }
+}
+
+/// Имя присутствия для `/api/v0/users/{user}/status` (`UserPresence` slskd).
+fn presence_label(status: soulseek_rs::UserStatus) -> &'static str {
+    match status {
+        soulseek_rs::UserStatus::Online => "Online",
+        soulseek_rs::UserStatus::Away => "Away",
+        soulseek_rs::UserStatus::Offline => "Offline",
+    }
+}
+
+#[cfg(test)]
+mod presence_label_tests {
+    use super::*;
+
+    #[test]
+    fn presence_labels_match_slskd_user_presence_names() {
+        assert_eq!(presence_label(soulseek_rs::UserStatus::Online), "Online");
+        assert_eq!(presence_label(soulseek_rs::UserStatus::Away), "Away");
+        assert_eq!(presence_label(soulseek_rs::UserStatus::Offline), "Offline");
+    }
 }
 
 /// Забрать готовые ответы пиров и закрыть просроченные ожидания.
@@ -3855,6 +3945,9 @@ fn reject_command(command: Command, reason: String) {
             let _ = reply.send(Err(reason));
         }
         Command::CancelUpload { reply, .. } => {
+            let _ = reply.send(Err(reason));
+        }
+        Command::UserPresence { reply, .. } => {
             let _ = reply.send(Err(reason));
         }
         Command::Shutdown { .. } => {} // never acknowledge a rejected shutdown as completed
