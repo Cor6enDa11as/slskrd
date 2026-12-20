@@ -481,7 +481,8 @@ cargo build --release --locked
 
 CI runs `Rust checks` (formatting of changed files, Clippy with `-D warnings`, tests,
 release build), `MSRV 1.91`, and `MCP adapter checks`. The optional agent adapter is
-documented in [mcp/README.md](mcp/README.md).
+documented in [mcp/README.md](mcp/README.md); an agent-facing workflow map (HTTP and
+MCP, error semantics, Soulbeet pairing) is in [docs/agent-guide.md](docs/agent-guide.md).
 
 ## Status and limitations
 
