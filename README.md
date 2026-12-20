@@ -73,6 +73,15 @@ drove this one:
 
 ### Docker / Compose
 
+A published multi-arch image (`amd64`/`arm64`) is available on GHCR, with a built-in
+`HEALTHCHECK` against `/healthz`:
+
+```bash
+docker pull ghcr.io/cor6enda11as/slskrd:latest
+```
+
+Or build locally from the `Dockerfile`:
+
 ```bash
 cd examples
 cp slskrd.env .env                  # set SLSKRD_PASSWORD, SLSKRD_API_TOKEN
@@ -80,10 +89,11 @@ cp slskrd.docker.toml slskrd.toml   # set username, share_dirs, paths
 docker compose up -d --build
 ```
 
-The image is built from the `Dockerfile`, runs as an unprivileged `slskrd` user, and can
-be built for `amd64`/`arm64` with buildx. Mount `/srv/slskrd/downloads`, `/var/lib/slskrd`
-and your music folder. Inside the container the API binds `0.0.0.0:5030`; publish the port
-on host loopback only and keep `SLSKRD_API_TOKEN` set.
+The image runs as an unprivileged `slskrd` user (uid 10001). Mount
+`/srv/slskrd/downloads`, `/var/lib/slskrd` and your music folder. Inside the
+container the API binds `0.0.0.0:5030`; publish the port on host loopback only and
+keep `SLSKRD_API_TOKEN` set. A ready-made stack with Soulbeet and Navidrome is in
+`examples/compose.soulbeet.yaml` (see [Running with Soulbeet](#running-with-soulbeet)).
 
 ```bash
 docker build -t slskrd:local .
@@ -246,6 +256,7 @@ request needs `Authorization: Bearer <token>` or `X-Api-Key: <token>`.
 
 | Method | Path | Purpose |
 |--------|------|---------|
+| GET | `/healthz` | Unauthenticated liveness probe for container healthchecks |
 | GET | `/api/status` | Version, active/pending counts, last error, persistence degradation |
 | GET | `/api/stats` | Uptime, threads, memory, queue, history counters and failure-code breakdown |
 | GET | `/api/diagnostics` | Development diagnostics: failure codes, recent failures, top failing peers, retry/search/session counters |
@@ -343,6 +354,26 @@ v0_download_dir = "/srv/slskd-staging"
 | DELETE | `/api/v0/transfers/downloads/{user}/{id}?remove=` | Cancel (and optionally remove the record) |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | Peer queue place as a JSON number; `404` when not known |
 | GET | `/api/v0/users/{username}/status` | `{"presence":"Online"}` |
+
+### Running with Soulbeet
+
+Soulbeet's compose stack normally includes slskd; slskrd replaces it without changing
+Soulbeet:
+
+1. Put `examples/slskrd.soulbeet.toml` next to your compose file and set the Soulseek
+   username. `v0_download_dir` (`/downloads` in the example) must be the same physical
+   folder Soulbeet mounts as `DOWNLOAD_PATH`; the folder must be writable by slskrd's
+   uid 10001 (`chown -R 10001:10001 downloads`).
+2. Put `SLSKRD_PASSWORD` and `SLSKRD_API_TOKEN` in `.env`. Soulbeet needs
+   `SLSKD_URL=http://slskrd:5030` and `SLSKD_API_KEY=<the same token>`.
+3. Start `examples/compose.soulbeet.yaml` (Soulbeet + Navidrome + slskrd), or swap the
+   `slskd` service for `slskrd` in an existing Soulbeet stack.
+
+If Soulbeet already used slskd, `SLSKD_URL`/`SLSKD_API_KEY` are bootstrapped into its
+database only when absent — change the old connection in Settings > Connections as well,
+or update it there directly. `GET /api/v0/options` reports `retry.attempts: 1`, search
+responses carry `queueLength`/`lockedFileCount`, and a peer replying only with locked
+files is returned as a response with empty `files` and a non-zero `lockedFileCount`.
 
 ## Shared paths and audio metadata
 

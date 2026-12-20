@@ -1,0 +1,86 @@
+# Example: Soulbeet + Navidrome + slskrd (drop-in replacement for slskd).
+#
+# slskrd speaks the slskd /api/v0 subset Soulbeet uses, so Soulbeet can use it
+# as its Soulseek download backend without any changes on the Soulbeet side.
+#
+#   cd examples
+#   cp slskrd.env .env                       # set SLSKRD_PASSWORD and SLSKRD_API_TOKEN
+#   sed -i 's/your-soulseek-login/YOUR_LOGIN/' slskrd.soulbeet.toml
+#   mkdir -p downloads music/_default
+#   chown -R 10001:10001 downloads           # slskrd runs as uid 10001
+#   docker compose -f compose.soulbeet.yaml --env-file .env up -d
+#
+# Then open Soulbeet at http://localhost:9765, sign in with admin / admin and
+# change the password. SLSKD_URL / SLSKD_API_KEY are bootstrapped once into
+# Soulbeet's database; after that they live in Settings > Connections.
+
+services:
+  soulbeet:
+    image: docker.io/docccccc/soulbeet:${SOULBEET_TAG:-latest-full}
+    container_name: soulbeet
+    restart: unless-stopped
+    ports:
+      - "${SOULBEET_PORT:-9765}:9765"
+    environment:
+      - DATABASE_URL=sqlite:/data/soulbeet.db
+      - DOWNLOAD_PATH=/downloads
+      - NAVIDROME_URL=http://navidrome:4533
+      - NAVIDROME_MUSIC_PATH=/music
+      - SLSKD_URL=http://slskrd:5030
+      - SLSKD_API_KEY=${SLSKRD_API_TOKEN:?set SLSKRD_API_TOKEN in .env}
+      - SONIC=${SONIC:-true}
+    volumes:
+      - ./soulbeet-data:/data
+      - ./downloads:/downloads
+      - ./music:/music
+    depends_on:
+      navidrome:
+        condition: service_started
+      slskrd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/bin/python3", "-c", "import os, urllib.request; port = os.environ.get('PORT', '9765'); urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 1m
+
+  navidrome:
+    image: deluan/navidrome:latest
+    container_name: navidrome
+    restart: unless-stopped
+    ports:
+      - "${NAVIDROME_PORT:-4533}:4533"
+    environment:
+      # Keep the default library on an empty sibling folder so per-user
+      # libraries (/music/<username>) never overlap with it.
+      - ND_MUSICFOLDER=/music/_default
+    volumes:
+      - ./navidrome-data:/data
+      - ./music:/music
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider --proxy off http://127.0.0.1:4533/ping || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  slskrd:
+    image: ghcr.io/cor6enda11as/slskrd:${SLSKRD_TAG:-latest}
+    container_name: slskrd
+    restart: unless-stopped
+    # Optional: the API is on the compose network for Soulbeet already; publish
+    # it on host loopback only if you want curl/MCP from the host.
+    ports:
+      - "127.0.0.1:5030:5030"
+    environment:
+      SLSKRD_PASSWORD: ${SLSKRD_PASSWORD:?set SLSKRD_PASSWORD in .env}
+      SLSKRD_API_TOKEN: ${SLSKRD_API_TOKEN:?set SLSKRD_API_TOKEN in .env}
+    volumes:
+      - ./slskrd.soulbeet.toml:/etc/slskrd/slskrd.toml:ro
+      - ./slskrd-state:/var/lib/slskrd
+      # Same physical folder as Soulbeet's /downloads: /api/v0 stages finished
+      # files here.
+      - ./downloads:/downloads
+      # Shared music folder, read-only inside slskrd.
+      - ./music:/srv/music:ro
