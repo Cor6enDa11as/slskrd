@@ -15,7 +15,7 @@ use crate::config::Config;
 use crate::state::{
     classify_download_error, peer_rank, AudioAttribs, BeginOutcome, CancelOutcome, DownloadRecord,
     FolderEntry, FolderFile, FolderOrder, PauseOutcome, PriorityOutcome, ReorderError,
-    ResumeOutcome, SearchHit, State,
+    ResumeOutcome, SearchHit, SearchLockedPeer, SearchOutcome, State,
 };
 use crate::store::Store;
 
@@ -55,7 +55,7 @@ pub enum Command {
         timeout: Option<std::time::Duration>,
         /// Флаг отмены именно этого поиска (`PUT /api/v0/searches/{id}`).
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<SearchHit>, String>>,
+        reply: tokio::sync::oneshot::Sender<Result<SearchOutcome, String>>,
     },
     Download {
         user: String,
@@ -772,7 +772,9 @@ impl Engine {
 
     /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
-        self.search_with_options(query, None, None).await
+        self.search_with_options(query, None, None)
+            .await
+            .map(|outcome| outcome.hits)
     }
 
     /// Живой (SSE) поиск: результат копится в фоне, HTTP-поток забирает
@@ -867,7 +869,7 @@ impl Engine {
         query: String,
         timeout: Option<std::time::Duration>,
         cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<Vec<SearchHit>, String> {
+    ) -> Result<SearchOutcome, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let caller = self.enqueue(
             &self.tx_normal,
@@ -1385,23 +1387,26 @@ fn run_engine(
                 cancel,
                 reply,
             } => {
-                let hits = match search(client, &query, timeout, cancel, &config, &operation) {
-                    Ok(hits) => {
+                let outcome = match search(client, &query, timeout, cancel, &config, &operation) {
+                    Ok(outcome) => {
                         {
                             let mut backlog = seen_away.lock().unwrap_or_else(|e| e.into_inner());
-                            for hit in &hits {
+                            for hit in &outcome.hits {
                                 backlog.push(hit.user.clone());
                             }
+                            for peer in &outcome.locked_peers {
+                                backlog.push(peer.user.clone());
+                            }
                         }
-                        state.set_search(hits.clone());
-                        Ok(hits)
+                        state.set_search(outcome.hits.clone());
+                        Ok(outcome)
                     }
                     Err(error) => {
                         state.set_error(Some(error.clone()));
                         Err(error)
                     }
                 };
-                let _ = reply.send(hits);
+                let _ = reply.send(outcome);
             }
             Command::Browse { user, reply } => {
                 if pending_peer_waits
@@ -1949,12 +1954,15 @@ fn search(
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     config: &Config,
     operation: &Operation<'_>,
-) -> Result<Vec<SearchHit>, String> {
+) -> Result<SearchOutcome, String> {
     operation.check()?;
     #[cfg(test)]
     if let Some(result) = p1_tests::mock_search() {
         operation.check()?;
-        return result;
+        return result.map(|hits| SearchOutcome {
+            hits,
+            ..Default::default()
+        });
     }
     let mut timeout = std::time::Duration::from_secs(config.search_timeout_seconds);
     if let Some(requested) = timeout_override {
@@ -2004,28 +2012,42 @@ fn search(
         responses_result.map_err(|error| format!("search: {error}"))?;
     operation.check()?;
 
-    let mut hits = Vec::new();
+    let mut outcome = SearchOutcome::default();
     for response in responses {
-        hits.extend(response_hits(response));
+        let converted = convert_response(response);
+        outcome.hits.extend(converted.hits);
+        if let Some(peer) = converted.locked_peer {
+            merge_locked_peer(&mut outcome.locked_peers, peer);
+        }
     }
     // Лучшие первыми: свободный слот и высокая скорость. Именно этот порядок
     // дал первый успешный файл на практике.
-    hits.sort_by(|a, b| {
+    outcome.hits.sort_by(|a, b| {
         // Офлайн-пиры — первыми пропускать: сервер отвечает «user offline»
         // без единого байта, и на это уходит весь бюджет попыток.
         b.free_slot
             .cmp(&a.free_slot)
             .then(b.speed.unwrap_or(0).cmp(&a.speed.unwrap_or(0)))
     });
-    Ok(hits)
+    Ok(outcome)
 }
 
-/// Развернуть ответ пира в кандидатов-аудиофайлов. Общий конвертер для
-/// блокирующего поиска и SSE-потока (там ответы приходят по мере накопления).
-fn response_hits(response: SearchResult) -> Vec<SearchHit> {
+/// Ответ пира, разложенный на аудио-хиты и (если обычных файлов не было)
+/// запись о пире только с locked-файлами.
+struct ConvertedResponse {
+    hits: Vec<SearchHit>,
+    locked_peer: Option<SearchLockedPeer>,
+}
+
+/// Развернуть ответ пира: аудио-файлы — в хиты, а при отсутствии аудио-хитов
+/// и наличии locked-файлов — в отдельную запись пира для `/api/v0`.
+fn convert_response(response: SearchResult) -> ConvertedResponse {
     let mut hits = Vec::new();
     let queue_length = response.queue_length;
     let locked_file_count = response.locked_files.len() as u32;
+    let user = response.username.clone();
+    let free_slot = response.slots > 0;
+    let speed = peer_speed_bytes(response.speed);
     for file in response.files {
         let path = file.name.clone();
         if !crate::audio::is_audio(&path) {
@@ -2035,14 +2057,44 @@ fn response_hits(response: SearchResult) -> Vec<SearchHit> {
             user: file.username.clone(),
             path,
             size: file.size,
-            free_slot: response.slots > 0,
-            speed: peer_speed_bytes(response.speed),
+            free_slot,
+            speed,
             attribs: crate::state::AudioAttribs::from_protocol_attribs(&file.attribs),
             queue_length,
             locked_file_count,
         });
     }
-    hits
+    let locked_peer = if hits.is_empty() && locked_file_count > 0 {
+        Some(SearchLockedPeer {
+            user,
+            free_slot,
+            speed,
+            queue_length,
+            locked_file_count,
+        })
+    } else {
+        None
+    };
+    ConvertedResponse { hits, locked_peer }
+}
+
+/// Слить запись пира только с locked-файлами: один пир может ответить
+/// несколькими сообщениями — берём максимум по каждому полю.
+fn merge_locked_peer(peers: &mut Vec<SearchLockedPeer>, peer: SearchLockedPeer) {
+    if let Some(existing) = peers.iter_mut().find(|p| p.user == peer.user) {
+        existing.free_slot |= peer.free_slot;
+        existing.speed = existing.speed.max(peer.speed);
+        existing.queue_length = existing.queue_length.max(peer.queue_length);
+        existing.locked_file_count = existing.locked_file_count.max(peer.locked_file_count);
+    } else {
+        peers.push(peer);
+    }
+}
+
+/// Развернуть ответ пира в кандидатов-аудиофайлов. Общий конвертер для
+/// блокирующего поиска и SSE-потока (там ответы приходят по мере накопления).
+fn response_hits(response: SearchResult) -> Vec<SearchHit> {
+    convert_response(response).hits
 }
 
 /// Максимум одновременно активных живых SSE-поисков.
@@ -2906,7 +2958,7 @@ fn pick_and_start(
     avoid: &[String],
     operation: &Operation<'_>,
 ) -> Result<String, String> {
-    let hits = search(client, query, None, None, config, operation)?;
+    let hits = search(client, query, None, None, config, operation)?.hits;
     let peers = state.peer_snapshot();
     let mut usable: Vec<_> = hits
         .into_iter()
@@ -3901,7 +3953,7 @@ fn retry_download_guarded(
         Err(error) => return Err(error.to_string()),
     }
     let query = retry_query(&record);
-    let hits = search(client, &query, None, None, config, operation)?;
+    let hits = search(client, &query, None, None, config, operation)?.hits;
     let tried_peers = state.retry_family_peers(id);
     let mut unique_peers = std::collections::HashSet::new();
     let peers = state.peer_snapshot();
