@@ -1,6 +1,6 @@
 [package]
 name = "slskrd"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Dima <Cor6enDa11as@users.noreply.github.com>", "Hermes Agent (Nous Research)"]
@@ -24,6 +24,8 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+# Пароль веб-админа хранится хешем argon2id (никаких паролей в открытом виде).
+argon2 = "0.5"
 libc = "0.2"
 
 [dev-dependencies]

@@ -1,9 +1,20 @@
 <!doctype html>
-<html lang="ru" data-theme="dark">
+<html lang="ru" data-theme="dark" data-theme-mode="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>slskrd</title>
+<script>
+// Тема — до первой отрисовки, чтобы не мигало: auto = prefers-color-scheme,
+// light/dark — ручной выбор владельца (slskrd-theme).
+(function () {
+  var saved = localStorage.getItem("slskrd-theme") || "auto";
+  var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  var resolved = saved === "auto" ? (mq && mq.matches ? "light" : "dark") : saved;
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.themeMode = saved;
+})();
+</script>
 <style>
   :root {
     color-scheme: dark;
@@ -48,9 +59,38 @@
   .theme-btn { border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
     border-radius: 10px; padding: 7px 10px; cursor: pointer; transition: .15s ease; }
   .theme-btn:hover { color: var(--text); }
+  .who { color: var(--faint); font-size: 12px; }
 
   main { max-width: 1080px; margin: 0 auto; padding: 20px; }
   section[hidden] { display: none; }
+  /* авторский display:flex у header/main перебивает UA-стиль [hidden] —
+     без этого правила шапка и содержимое видны на экране входа */
+  header[hidden], main[hidden] { display: none; }
+
+  /* ---------- вход / мастер первого запуска ---------- */
+  .auth {
+    position: fixed; inset: 0; z-index: 40; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(1200px 500px at 50% -10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent), var(--bg);
+    padding: 20px;
+  }
+  .auth[hidden] { display: none; }
+  .auth-card {
+    width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 16px; padding: 22px 22px 16px; box-shadow: 0 18px 50px rgba(0,0,0,.35);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .auth-card h1 { font-size: 20px; }
+  .auth-card h2 { font-size: 14px; margin: 2px 0 0; color: var(--muted); font-weight: 600; }
+  .auth-card .meta { margin: 0; }
+  .field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+  input[type="password"], .auth-card input[type="text"] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 9px 12px; font: inherit; width: 100%;
+  }
+  .auth-warn { margin: 0; color: var(--warn); font-size: 12px; }
+  .auth-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 2px; }
+  .auth-foot .theme-btn { padding: 5px 9px; }
+  .auth-card .primary { width: 100%; padding: 10px 14px; }
 
   .meta { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; min-height: 18px; }
   .meta.bad { color: var(--bad); font-weight: 600; }
@@ -157,43 +197,73 @@
 </style>
 </head>
 <body>
-<header>
+<div class="auth" id="auth" hidden>
+  <form class="auth-card" id="auth-form" autocomplete="on">
+    <h1>slskrd<span class="dot">·</span></h1>
+    <h2 id="auth-title"></h2>
+    <p class="meta" id="auth-hint"></p>
+    <label class="field"><span data-i18n="label_user"></span>
+      <input id="auth-user" type="text" autocomplete="username" autocapitalize="off" spellcheck="false">
+    </label>
+    <label class="field"><span data-i18n="label_password"></span>
+      <input id="auth-pass" type="password" autocomplete="current-password">
+    </label>
+    <label class="field" id="auth-repeat-row" hidden><span data-i18n="label_repeat"></span>
+      <input id="auth-pass2" type="password" autocomplete="new-password">
+    </label>
+    <label class="check" id="auth-soulseek-row" hidden>
+      <input type="checkbox" id="auth-soulseek"> <span data-i18n="use_soulseek_password"></span>
+    </label>
+    <p class="auth-warn" id="auth-soulseek-warn" hidden data-i18n="soulseek_warn"></p>
+    <div class="errline" id="auth-error" hidden></div>
+    <button class="primary" type="submit" id="auth-submit"></button>
+    <div class="auth-foot">
+      <button type="button" class="theme-btn" data-act="lang">EN</button>
+      <button type="button" class="theme-btn" data-act="theme" title="">◐</button>
+    </div>
+  </form>
+</div>
+
+<header id="app-header" hidden>
   <h1>slskrd<span class="dot">·</span></h1>
   <span class="version" id="version">—</span>
   <nav class="tabs" aria-label="sections">
-    <button data-tab="downloads" class="active">Downloads</button>
-    <button data-tab="uploads">Uploads</button>
-    <button data-tab="search">Search</button>
-    <button data-tab="peers">Peers</button>
+    <button data-tab="downloads" class="active" data-i18n="tab_downloads"></button>
+    <button data-tab="uploads" data-i18n="tab_uploads"></button>
+    <button data-tab="search" data-i18n="tab_search"></button>
+    <button data-tab="peers" data-i18n="tab_peers"></button>
   </nav>
-  <button class="theme-btn" id="theme-btn" title="theme">◐</button>
+  <span class="who" id="who"></span>
+  <button class="theme-btn" data-act="lang" title="RU / EN">EN</button>
+  <button class="theme-btn" data-act="theme" title="">◐</button>
+  <button class="theme-btn" data-act="logout" data-i18n="logout"></button>
 </header>
 
-<main>
-  <div class="chips" id="meta">loading…</div>
+<main id="app-main" hidden>
+  <div class="chips" id="meta" data-i18n="loading"></div>
 
   <!-- ЗАГРУЗКИ -->
   <section id="tab-downloads" class="tab-page">
     <div class="toolbar">
       <select id="dl-filter">
-        <option value="all">all statuses</option>
-        <option value="running">active</option>
-        <option value="queued">queued</option>
-        <option value="paused">paused</option>
-        <option value="succeeded">succeeded</option>
-        <option value="failed">failed</option>
-        <option value="cancelled">cancelled</option>
+        <option value="all" data-i18n="filter_all_opt"></option>
+        <option value="running" data-i18n="status_running"></option>
+        <option value="queued" data-i18n="status_queued"></option>
+        <option value="paused" data-i18n="status_paused"></option>
+        <option value="succeeded" data-i18n="status_succeeded"></option>
+        <option value="failed" data-i18n="status_failed"></option>
+        <option value="cancelled" data-i18n="status_cancelled"></option>
       </select>
-      <input type="text" id="dl-text" placeholder="filter: path or peer">
-      <label class="check"><input type="checkbox" id="dl-active-first" checked> active first</label>
-      <button id="dl-del-selected" class="ghost danger" disabled>delete selected (<span id="dl-pick-count">0</span>)</button>
+      <input type="text" id="dl-text" data-i18n-ph="filter_ph">
+      <label class="check"><input type="checkbox" id="dl-active-first" checked> <span data-i18n="active_first"></span></label>
+      <button id="dl-del-selected" class="ghost danger" disabled><span data-i18n="delete_selected"></span> (<span id="dl-pick-count">0</span>)</button>
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
-        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" title="select all finished"></th><th>peer</th><th>file</th><th>status</th><th class="num">prio</th><th>progress</th><th></th></tr></thead>
+        <thead><tr><th class="pick"><input type="checkbox" id="dl-pick-all" data-i18n-title="select_all_finished"></th><th data-i18n="th_peer"></th><th data-i18n="th_file"></th><th data-i18n="th_status"></th><th class="num" data-i18n="th_prio"></th><th data-i18n="th_progress"></th><th></th></tr></thead>
         <tbody id="dl-rows"></tbody>
       </table>
-      <div class="empty" id="dl-empty" hidden>no downloads yet</div>
+      <div class="empty" id="dl-empty" hidden data-i18n="empty_downloads"></div>
     </div>
   </section>
 
@@ -201,56 +271,56 @@
   <section id="tab-uploads" class="tab-page" hidden>
     <div class="toolbar">
       <select id="up-filter">
-        <option value="all">all statuses</option>
-        <option value="in_progress">in progress</option>
-        <option value="queued">queued</option>
-        <option value="completed">completed</option>
-        <option value="failed">failed</option>
-        <option value="cancelled">cancelled</option>
+        <option value="all" data-i18n="filter_all_opt"></option>
+        <option value="in_progress" data-i18n="status_in_progress"></option>
+        <option value="queued" data-i18n="status_queued"></option>
+        <option value="completed" data-i18n="status_completed"></option>
+        <option value="failed" data-i18n="status_failed"></option>
+        <option value="cancelled" data-i18n="status_cancelled"></option>
       </select>
-      <input type="text" id="up-text" placeholder="filter: path or peer">
-      <span class="meta" id="uploads-note">loading…</span>
+      <input type="text" id="up-text" data-i18n-ph="filter_ph">
+      <span class="meta" id="uploads-note" data-i18n="loading"></span>
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
-        <thead><tr><th>peer</th><th>file</th><th class="num">size</th><th>status</th><th>progress</th><th></th></tr></thead>
+        <thead><tr><th data-i18n="th_peer"></th><th data-i18n="th_file"></th><th class="num" data-i18n="th_size"></th><th data-i18n="th_status"></th><th data-i18n="th_progress"></th><th></th></tr></thead>
         <tbody id="upload-rows"></tbody>
       </table>
-      <div class="empty" id="uploads-empty" hidden>no uploads right now</div>
+      <div class="empty" id="uploads-empty" hidden data-i18n="empty_uploads"></div>
     </div>
   </section>
 
   <!-- ПОИСК -->
   <section id="tab-search" class="tab-page" hidden>
     <form id="search-form" class="toolbar">
-      <input type="text" id="search-query" placeholder="what to find — artist, track, album" autofocus>
-      <label class="check"><input type="checkbox" id="search-lossless" checked> lossless</label>
-      <label class="check"><input type="checkbox" id="search-dedupe" checked> hide duplicates</label>
-      <button type="submit" class="primary" id="search-go">search</button>
+      <input type="text" id="search-query" data-i18n-ph="search_ph" autofocus>
+      <label class="check"><input type="checkbox" id="search-lossless" checked> <span data-i18n="lossless"></span></label>
+      <label class="check"><input type="checkbox" id="search-dedupe" checked> <span data-i18n="hide_duplicates"></span></label>
+      <button type="submit" class="primary" id="search-go" data-i18n="search_btn"></button>
     </form>
-    <div class="meta" id="search-note">enter a query — a search takes up to 15 seconds</div>
-    <button id="search-best" class="primary" disabled>download best match (auto-pick)</button>
+    <div class="meta" id="search-note" data-i18n="search_note_idle"></div>
+    <button id="search-best" class="primary" disabled data-i18n="download_best"></button>
     <div class="panel" style="padding:0 16px; margin-top:14px;">
       <table>
-        <thead><tr><th>folder / file</th><th>peer</th><th class="num">size</th><th class="num">speed</th><th>slot</th><th></th></tr></thead>
+        <thead><tr><th data-i18n="th_folder_file"></th><th data-i18n="th_peer"></th><th class="num" data-i18n="th_size"></th><th class="num" data-i18n="th_speed"></th><th data-i18n="th_slot"></th><th></th></tr></thead>
         <tbody id="search-rows"></tbody>
       </table>
-      <div class="empty" id="search-empty" hidden>no results</div>
+      <div class="empty" id="search-empty" hidden data-i18n="empty_search"></div>
     </div>
   </section>
 
   <!-- ПИРЫ: репутация и баны -->
   <section id="tab-peers" class="tab-page" hidden>
     <div class="toolbar">
-      <label class="check"><input type="checkbox" id="peers-banned-only"> banned only</label>
-      <span class="meta" id="peers-note">loading…</span>
+      <label class="check"><input type="checkbox" id="peers-banned-only"> <span data-i18n="banned_only"></span></label>
+      <span class="meta" id="peers-note" data-i18n="loading"></span>
     </div>
     <div class="panel" style="padding:0 16px;">
       <table>
-        <thead><tr><th>peer</th><th class="num">attempts</th><th class="num">ok</th><th class="num">fail</th><th class="num">corrupt</th><th class="num">success</th><th class="num">avg speed</th><th>state</th><th></th></tr></thead>
+        <thead><tr><th data-i18n="th_peer"></th><th class="num" data-i18n="th_attempts"></th><th class="num" data-i18n="th_ok"></th><th class="num" data-i18n="th_fail"></th><th class="num" data-i18n="th_corrupt"></th><th class="num" data-i18n="th_success"></th><th class="num" data-i18n="th_avg_speed"></th><th data-i18n="th_state"></th><th></th></tr></thead>
         <tbody id="peer-rows"></tbody>
       </table>
-      <div class="empty" id="peers-empty" hidden>no peers recorded yet</div>
+      <div class="empty" id="peers-empty" hidden data-i18n="empty_peers"></div>
     </div>
   </section>
 </main>
@@ -259,6 +329,202 @@
 
 <script>
 "use strict";
+
+// ---------- словари RU/EN ----------
+// Тексты живут ТОЛЬКО здесь: разметка несёт data-i18n, динамика — t("key").
+// Английские строки сохранены дословно (это же и fallback, и текст guard-тестов).
+const I18N = {
+  ru: {
+    tab_downloads: "Загрузки", tab_uploads: "Отдача", tab_search: "Поиск", tab_peers: "Пиры",
+    logout: "Выйти",
+    loading: "загрузка…",
+    filter_all_opt: "все статусы", filter_ph: "фильтр: путь или пир", active_first: "активные первыми",
+    status_running: "активна", status_queued: "в очереди", status_paused: "пауза",
+    status_succeeded: "готово", status_failed: "ошибка", status_cancelled: "отменена",
+    status_in_progress: "идёт", status_completed: "завершена",
+    delete_selected: "удалить выбранные", select_all_finished: "выбрать все завершённые",
+    th_peer: "пир", th_file: "файл", th_status: "статус", th_prio: "прио", th_progress: "прогресс",
+    th_size: "размер", th_speed: "скорость", th_slot: "слот", th_folder_file: "папка / файл",
+    th_attempts: "попытки", th_ok: "ок", th_fail: "сбои", th_corrupt: "битые",
+    th_success: "успех", th_avg_speed: "ср. скорость", th_state: "состояние",
+    empty_downloads: "загрузок пока нет", empty_uploads: "отдачи сейчас нет",
+    empty_search: "ничего не найдено", empty_peers: "пиры ещё не записаны",
+    pause: "пауза", resume: "продолжить", cancel: "отменить", retry: "повторить",
+    priority_up: "повысить приоритет", priority_down: "понизить приоритет",
+    move_earlier: "раньше в очереди", move_later: "позже в очереди",
+    uploads_count: "отдач: {n}", cancel_upload: "отменить", remove_upload: "убрать",
+    search_ph: "что найти — исполнитель, трек, альбом", lossless: "lossless",
+    hide_duplicates: "скрыть дубли", search_btn: "искать",
+    search_note_idle: "введите запрос — поиск занимает до 15 секунд",
+    download_best: "скачать лучшее (автоподбор)",
+    folder_root: "(корень)", files_count: "{n} файл(ов)",
+    free: "свободен", busy: "занят", download: "скачать", download_folder: "скачать папку",
+    download_selected: "скачать выбранные", select_all_count: "выбрать все ({n})",
+    loading_contents: "загружаю содержимое папки…", no_audio: "в этой папке нет аудиофайлов",
+    searching: "ищу…", search_failed: "поиск не удался: {err}",
+    found: "найдено {found} из {total}", showing_best: " · показаны лучшие",
+    still_searching: " · идёт поиск…", grouped: " · сгруппировано по пиру и папке",
+    banned_only: "только забаненные",
+    peers_note: "пиров: {returned} из {total} · забанено {banned}",
+    truncated: " · список усечён",
+    state_ok: "ок", state_banned: "бан: {reason}", ban: "бан", unban: "разбан",
+    prompt_ban: "Забанить {user} — причина:", manual_ban: "ручной бан",
+    chip_active: "активных", chip_queued: "в очереди", chip_total: "всего",
+    chip_uptime: "аптайм", chip_updated: "обновлено", chip_last_error: "последняя ошибка",
+    chip_storage: "хранилище", chip_showing: "показано {shown} из {total}",
+    no_connection: "нет связи с демоном: {err}", stale: "данные устарели",
+    unit_min: "мин", ago: "назад",
+    show_password: "показать пароль",
+    label_user: "Логин", label_password: "Пароль", label_repeat: "Повторите пароль",
+    use_soulseek_password: "использовать пароль Soulseek",
+    soulseek_warn: "Пароль веб-доступа станет тем же, что у аккаунта Soulseek: утечка одного = утечка обоих.",
+    auth_setup_title: "Первичная настройка", auth_login_title: "Вход",
+    auth_setup_hint: "Создайте админа веб-морды. Логин Soulseek и API-ключ остаются отдельными секретами.",
+    auth_login_hint: "Войдите, чтобы управлять загрузками.",
+    auth_submit_setup: "Создать и войти", auth_submit_login: "Войти",
+    err_password_mismatch: "пароли не совпадают",
+    err_password_short: "пароль короче 8 символов",
+    err_bad_credentials: "неверный логин или пароль",
+    err_throttled: "слишком много попыток — подождите {secs} с",
+    err_setup_requires_token: "для первичной настройки нужен API-ключ из конфига — откройте морду в браузере, где он уже сохранён, или задайте пароль через SSH",
+    err_already_configured: "веб-админ уже настроен",
+    err_unauthorized: "сессия истекла — войдите заново",
+    err_unknown: "неизвестная ошибка",
+    signed_in: "вы: {user}",
+    theme_auto: "тема: как в системе", theme_light: "тема: светлая", theme_dark: "тема: тёмная",
+    lang_next: "переключить язык",
+    // динамика (дословно из прежней версии, чтобы guard-тесты оставались честными)
+    "data is stale": "данные устарели",
+    delete_confirm: "Удалить {n} записей и их каталоги с диска?",
+    delete_toast: "{title}: {parts}",
+    deleted_n: "удалено {n}", dirs_removed: "каталогов удалено {n}",
+    active_skipped: "активных пропущено {n}", not_found: "не найдено {n}", failed_n: "ошибок {n}",
+    delete_failed: "удаление не удалось: {err}",
+    cancel_confirm: "Отменить загрузку \"{name}\"?",
+    retry_confirm: "Повторить загрузку \"{name}\"?",
+    cancelled: "загрузка отменена", already_finished: "загрузка уже завершена ({state}) — отменять нечего",
+    cancel_failed: "отмена не удалась: {err}", paused: "загрузка на паузе", pause_failed: "пауза не удалась: {err}",
+    resumed: "загрузка продолжена — в очереди", resume_failed: "продолжить не удалось: {err}",
+    priority_set: "приоритет {p}", priority_failed: "приоритет не изменён: {err}",
+    queue_reordered: "очередь переставлена", reorder_failed: "перестановка не удалась: {err}",
+    retry_started: "повтор запущен", retry_failed: "повтор не удался: {err}",
+    folder_queued: "папка в очереди: {parts}", ordered_n: "заказано {n}",
+    already_active_n: "уже активно {n}",
+    queued_from: "в очереди у {user}: {name}",
+    select_one_first: "сначала отметьте хотя бы один файл",
+    queued_n: "в очереди {ok} из {total}", failed_suffix: ", ошибок {failed}",
+    search_action_failed: "действие в поиске не удалось: {err}",
+    auto_pick: "автоподбор: заказ {id}", auto_pick_failed: "автоподбор не удался: {err}",
+    upload_record_removed: "запись отдачи убрана", upload_cancelled: "отдача отменена",
+    upload_failed: "действие с отдачей не удалось: {err}",
+    peers_failed: "пиры не загрузились: {err}", peer_banned: "пир забанен: {user}",
+    peer_unbanned: "пир разбанен: {user}", peer_failed: "действие с пиром не удалось: {err}",
+    uploads_failed: "отдача не загрузилась: {err}",
+    stream_unsupported: "браузер не поддерживает потоковый поиск",
+  },
+  en: {
+    tab_downloads: "Downloads", tab_uploads: "Uploads", tab_search: "Search", tab_peers: "Peers",
+    logout: "Log out",
+    loading: "loading…",
+    filter_all_opt: "all statuses", filter_ph: "filter: path or peer", active_first: "active first",
+    status_running: "running", status_queued: "queued", status_paused: "paused",
+    status_succeeded: "succeeded", status_failed: "failed", status_cancelled: "cancelled",
+    status_in_progress: "in progress", status_completed: "completed",
+    delete_selected: "delete selected", select_all_finished: "select all finished",
+    th_peer: "peer", th_file: "file", th_status: "status", th_prio: "prio", th_progress: "progress",
+    th_size: "size", th_speed: "speed", th_slot: "slot", th_folder_file: "folder / file",
+    th_attempts: "attempts", th_ok: "ok", th_fail: "fail", th_corrupt: "corrupt",
+    th_success: "success", th_avg_speed: "avg speed", th_state: "state",
+    empty_downloads: "no downloads yet", empty_uploads: "no uploads right now",
+    empty_search: "no results", empty_peers: "no peers recorded yet",
+    pause: "pause", resume: "resume", cancel: "cancel", retry: "retry",
+    priority_up: "raise priority", priority_down: "lower priority",
+    move_earlier: "move earlier", move_later: "move later",
+    uploads_count: "{n} uploads", cancel_upload: "cancel", remove_upload: "remove",
+    search_ph: "what to find — artist, track, album", lossless: "lossless",
+    hide_duplicates: "hide duplicates", search_btn: "search",
+    search_note_idle: "enter a query — a search takes up to 15 seconds",
+    download_best: "download best match (auto-pick)",
+    folder_root: "(root)", files_count: "{n} file(s)",
+    free: "free", busy: "busy", download: "download", download_folder: "download folder",
+    download_selected: "download selected", select_all_count: "select all ({n})",
+    loading_contents: "loading folder contents…", no_audio: "no audio files in this folder",
+    searching: "searching…", search_failed: "search failed: {err}",
+    found: "found {found} of {total}", showing_best: " · showing the best",
+    still_searching: " · searching…", grouped: " · grouped by peer and folder",
+    banned_only: "banned only",
+    peers_note: "{returned} of {total} peers · {banned} banned",
+    truncated: " · truncated",
+    state_ok: "ok", state_banned: "banned: {reason}", ban: "ban", unban: "unban",
+    prompt_ban: "Ban {user} — reason:", manual_ban: "manual ban",
+    chip_active: "active", chip_queued: "queued", chip_total: "total",
+    chip_uptime: "uptime", chip_updated: "updated", chip_last_error: "last error",
+    chip_storage: "storage", chip_showing: "showing {shown} of {total}",
+    no_connection: "no connection to the daemon: {err}", stale: "data is stale",
+    unit_min: "min", ago: "ago",
+    show_password: "show password",
+    label_user: "Username", label_password: "Password", label_repeat: "Repeat password",
+    use_soulseek_password: "use the Soulseek password",
+    soulseek_warn: "The web password becomes the same secret as the Soulseek account: one leak exposes both.",
+    auth_setup_title: "First-run setup", auth_login_title: "Sign in",
+    auth_setup_hint: "Create the web admin. The Soulseek login and the API key stay separate secrets.",
+    auth_login_hint: "Sign in to manage downloads.",
+    auth_submit_setup: "Create and sign in", auth_submit_login: "Sign in",
+    err_password_mismatch: "passwords do not match",
+    err_password_short: "password is shorter than 8 characters",
+    err_bad_credentials: "wrong username or password",
+    err_throttled: "too many attempts — wait {secs} s",
+    err_setup_requires_token: "first-run setup needs the API key from the config — open the UI in a browser that already has it, or set the password over SSH",
+    err_already_configured: "web admin is already configured",
+    err_unauthorized: "session expired — sign in again",
+    err_unknown: "unknown error",
+    signed_in: "signed in as {user}",
+    theme_auto: "theme: follow system", theme_light: "theme: light", theme_dark: "theme: dark",
+    lang_next: "switch language",
+    "data is stale": "data is stale",
+    delete_confirm: "Delete {n} records and their directories from disk?",
+    delete_toast: "{title}: {parts}",
+    deleted_n: "deleted {n}", dirs_removed: "directories removed {n}",
+    active_skipped: "active skipped {n}", not_found: "not found {n}", failed_n: "failed {n}",
+    delete_failed: "delete failed: {err}",
+    cancel_confirm: "Cancel download \"{name}\"?",
+    retry_confirm: "Retry download \"{name}\"?",
+    cancelled: "download cancelled", already_finished: "download already finished ({state}) — nothing to cancel",
+    cancel_failed: "cancel failed: {err}", paused: "download paused", pause_failed: "pause failed: {err}",
+    resumed: "download resumed — queued", resume_failed: "resume failed: {err}",
+    priority_set: "priority {p}", priority_failed: "priority failed: {err}",
+    queue_reordered: "queue reordered", reorder_failed: "reorder failed: {err}",
+    retry_started: "retry started", retry_failed: "retry failed: {err}",
+    folder_queued: "folder queued: {parts}", ordered_n: "ordered {n}",
+    already_active_n: "already active {n}",
+    queued_from: "queued from {user}: {name}",
+    select_one_first: "select at least one file first",
+    queued_n: "queued {ok} of {total}", failed_suffix: ", failed {failed}",
+    search_action_failed: "search action failed: {err}",
+    auto_pick: "auto-pick: order {id}", auto_pick_failed: "auto-pick failed: {err}",
+    upload_record_removed: "upload record removed", upload_cancelled: "upload cancelled",
+    upload_failed: "upload action failed: {err}",
+    peers_failed: "peers failed: {err}", peer_banned: "peer banned: {user}",
+    peer_unbanned: "peer unbanned: {user}", peer_failed: "peer action failed: {err}",
+    uploads_failed: "uploads failed: {err}",
+    stream_unsupported: "streaming is not supported by this browser",
+  },
+};
+
+let LANG = localStorage.getItem("slskrd-lang") || "";
+if (LANG !== "ru" && LANG !== "en") {
+  LANG = String(navigator.language || "en").toLowerCase().startsWith("ru") ? "ru" : "en";
+}
+
+function t(key, vars) {
+  const table = I18N[LANG] || I18N.en;
+  let text = table[key] ?? I18N.en[key] ?? key;
+  if (vars) {
+    text = text.replace(/\{(\w+)\}/g, (_, name) => (vars[name] == null ? "" : String(vars[name])));
+  }
+  return text;
+}
+
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmtBytes = (n) => !Number.isFinite(n) || n <= 0 ? "—" :
   n >= 1073741824 ? (n / 1073741824).toFixed(2) + " GB" :
@@ -268,20 +534,78 @@ const fmtSpeed = (n) => n ? fmtBytes(n) + "/s" : "—";
 const fmtUptime = (s) => {
   if (!Number.isFinite(s) || s <= 0) return "—";
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  return (d ? d + " d " : "") + (h ? h + " h " : "") + m + " min";
+  return (d ? d + " d " : "") + (h ? h + " h " : "") + m + " " + t("unit_min");
 };
-const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " ago";
+const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " " + t("ago");
 const basename = (p) => String(p || "").split(/[\\/]/).pop() || p || "—";
-const STATUS_LABEL = { running: "running", queued: "queued", paused: "paused", succeeded: "succeeded", failed: "failed", cancelled: "cancelled" };
+const statusLabel = (status) => t("status_" + status) || status;
+const STATUS_LABEL = new Proxy({}, { get: (_, status) => statusLabel(status) });
 
-// Единая точка запроса: токен из localStorage, проверка HTTP-статуса,
-// человекочитаемая ошибка из JSON-тела, отдельное сообщение для 401.
+// ---------- тема и язык ----------
+function resolvedTheme(mode) {
+  if (mode === "light" || mode === "dark") return mode;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
+function applyTheme(mode) {
+  const saved = mode || localStorage.getItem("slskrd-theme") || "auto";
+  document.documentElement.dataset.themeMode = saved;
+  document.documentElement.dataset.theme = resolvedTheme(saved);
+  const title = saved === "auto" ? t("theme_auto") : saved === "light" ? t("theme_light") : t("theme_dark");
+  document.querySelectorAll('[data-act="theme"]').forEach((b) => {
+    b.title = title;
+    b.textContent = saved === "auto" ? "◐" : saved === "light" ? "☀" : "☾";
+  });
+}
+function cycleTheme() {
+  const order = ["auto", "light", "dark"];
+  const current = document.documentElement.dataset.themeMode || "auto";
+  const next = order[(order.indexOf(current) + 1) % order.length];
+  localStorage.setItem("slskrd-theme", next);
+  applyTheme(next);
+}
+if (window.matchMedia) {
+  const mq = window.matchMedia("(prefers-color-scheme: light)");
+  const onChange = () => { if ((document.documentElement.dataset.themeMode || "auto") === "auto") applyTheme("auto"); };
+  if (mq.addEventListener) mq.addEventListener("change", onChange);
+  else if (mq.addListener) mq.addListener(onChange);
+}
+
+function applyLang() {
+  document.documentElement.lang = LANG;
+  document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
+  document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll('[data-act="lang"]').forEach((b) => {
+    b.textContent = LANG === "ru" ? "EN" : "RU";
+    b.title = t("lang_next");
+  });
+  applyTheme();
+  // Динамика: перерисовать всё, что уже показано, без перезагрузки страницы.
+  lastData = "";
+  uploadsLastSig = "";
+  if (lastStatus) renderMeta(lastStatus, lastList);
+  if (lastList) renderDownloads(lastList.downloads || []);
+  if (lastUploads) renderUploads(lastUploads);
+  if (lastSearchPayload) renderSearchResults(lastSearchPayload);
+  if (activeTab === "peers" && appRunning) loadPeers();
+  renderAuthTexts();
+}
+function setLang(next) {
+  if (next !== "ru" && next !== "en") return;
+  LANG = next;
+  localStorage.setItem("slskrd-lang", next);
+  applyLang();
+}
+
+// ---------- запросы ----------
+// Единая точка: cookie-сессия (браузер шлёт её сам), проверка HTTP-статуса,
+// человекочитаемая ошибка из JSON-тела. Bearer — только для миграции старого
+// ключа и для первичной настройки.
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  const token = localStorage.getItem("slskrd-token");
-  if (token) headers["Authorization"] = "Bearer " + token;
+  if (opts.bearer) headers["Authorization"] = "Bearer " + opts.bearer;
   if (opts.body) headers["Content-Type"] = "application/json";
-  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  const r = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
   if (!r.ok) {
     // Деградация: /api/status на ошибку персистенции отвечает 503, но телом
     // остаётся валидный статус. Такой ответ — данные, а не потеря связи.
@@ -293,18 +617,151 @@ async function api(path, opts = {}) {
     try { err.detail = (await r.json()).error || null; } catch (_) {}
     throw err;
   }
+  if (r.status === 204) return null;
   return r.json();
 }
-const failText = (e) => e && e.status === 401 ? "API token required (slskrd-token in localStorage)" :
-  (e && e.detail) || (e && e.message) || "unknown error";
+const failText = (e) => {
+  if (e && e.status === 401) return t("err_unauthorized");
+  if (e && e.status === 429) {
+    const secs = (e.detail && e.detail.retry_after) || (e.retry_after ?? 30);
+    return t("err_throttled", { secs });
+  }
+  return (e && e.detail) || (e && e.message) || t("err_unknown");
+};
 
-// ---------- темы ----------
-document.documentElement.dataset.theme = localStorage.getItem("slskrd-theme") || "dark";
-document.getElementById("theme-btn").addEventListener("click", () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  localStorage.setItem("slskrd-theme", next);
+// ---------- вход ----------
+const authBox = document.getElementById("auth");
+const authForm = document.getElementById("auth-form");
+const authTitle = document.getElementById("auth-title");
+const authHint = document.getElementById("auth-hint");
+const authUser = document.getElementById("auth-user");
+const authPass = document.getElementById("auth-pass");
+const authPass2 = document.getElementById("auth-pass2");
+const authRepeatRow = document.getElementById("auth-repeat-row");
+const authSoulseekRow = document.getElementById("auth-soulseek-row");
+const authSoulseek = document.getElementById("auth-soulseek");
+const authSoulseekWarn = document.getElementById("auth-soulseek-warn");
+const authError = document.getElementById("auth-error");
+const authSubmit = document.getElementById("auth-submit");
+const appHeader = document.getElementById("app-header");
+const appMain = document.getElementById("app-main");
+const whoLabel = document.getElementById("who");
+
+let authState = { configured: false, authenticated: false };
+let legacyToken = localStorage.getItem("slskrd-token") || "";
+let appRunning = false;
+
+function renderAuthTexts() {
+  const setup = !authState.configured;
+  authTitle.textContent = t(setup ? "auth_setup_title" : "auth_login_title");
+  authHint.textContent = t(setup ? "auth_setup_hint" : "auth_login_hint");
+  authSubmit.textContent = t(setup ? "auth_submit_setup" : "auth_submit_login");
+  authPass.autocomplete = setup ? "new-password" : "current-password";
+  authRepeatRow.hidden = !setup;
+  authSoulseekRow.hidden = !setup;
+  if (!setup) {
+    authSoulseek.checked = false;
+    authPass.disabled = false;
+    authPass2.disabled = false;
+  }
+  authSoulseekWarn.hidden = !(setup && authSoulseek.checked);
+  applyTheme();
+}
+
+function showAuth(state) {
+  authState = state || { configured: true, authenticated: false };
+  appRunning = false;
+  appHeader.hidden = true;
+  appMain.hidden = true;
+  authBox.hidden = false;
+  authError.hidden = true;
+  if (!authState.configured) {
+    if (!authUser.value && authState.suggested_username) authUser.value = authState.suggested_username;
+    authUser.placeholder = authState.suggested_username || "";
+  }
+  renderAuthTexts();
+  authSubmit.disabled = false;
+  authPass.focus();
+}
+
+function hideAuth() {
+  authBox.hidden = true;
+  appHeader.hidden = false;
+  appMain.hidden = false;
+}
+
+function showAuthError(message) {
+  authError.hidden = !message;
+  authError.textContent = message || "";
+}
+
+authSoulseek.addEventListener("change", () => {
+  authSoulseekWarn.hidden = !authSoulseek.checked;
+  authPass.disabled = authSoulseek.checked;
+  authPass2.disabled = authSoulseek.checked;
 });
+
+authForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  showAuthError("");
+  const setup = !authState.configured;
+  const user = authUser.value.trim();
+  const password = authPass.value;
+  authSubmit.disabled = true;
+  try {
+    if (setup) {
+      if (!authSoulseek.checked) {
+        if (password !== authPass2.value) throw new Error(t("err_password_mismatch"));
+        if ([...password].length < 8) throw new Error(t("err_password_short"));
+      }
+      await api("/api/setup", {
+        method: "POST",
+        bearer: legacyToken || undefined,
+        body: JSON.stringify({ username: user, password, use_soulseek_password: authSoulseek.checked }),
+      });
+    } else {
+      await api("/api/login", {
+        method: "POST",
+        body: JSON.stringify({ username: user, password }),
+      });
+    }
+    localStorage.removeItem("slskrd-token");
+    legacyToken = "";
+    authPass.value = "";
+    authPass2.value = "";
+    startApp({ configured: true, authenticated: true, username: user });
+  } catch (err) {
+    const code = err && err.status;
+    let message = (err && err.message && !/^HTTP \d+$/.test(err.message)) ? err.message : "";
+    if (!message) {
+      if (code === 401) message = setup ? t("err_setup_requires_token") : t("err_bad_credentials");
+      else if (code === 429) message = failText(err);
+      else if (code === 409) message = t("err_already_configured");
+      else message = failText(err);
+    }
+    showAuthError(message);
+  } finally {
+    authSubmit.disabled = false;
+  }
+});
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-act]");
+  if (!btn) return;
+  const act = btn.dataset.act;
+  if (act === "lang") setLang(LANG === "ru" ? "en" : "ru");
+  else if (act === "theme") cycleTheme();
+  else if (act === "logout") logout();
+});
+
+async function logout() {
+  try { await api("/api/logout", { method: "POST" }); } catch (_) {}
+  appRunning = false;
+  lastStatus = null; lastList = null; lastUploads = null; lastSearchPayload = null;
+  authState = { configured: true, authenticated: false };
+  authPass.value = "";
+  showAuth(authState);
+}
 
 // ---------- вкладки ----------
 let activeTab = null;
@@ -321,7 +778,7 @@ function showTab(name) {
   if (name === "peers") loadPeers();
   if (name === "uploads") loadUploads();
 }
-window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
+window.addEventListener("hashchange", () => { if (appRunning) showTab(location.hash.slice(1)); });
 // Навигация мышью: у кнопок нет встроенных действий, hashchange от клика не срабатывает.
 document.querySelector("nav.tabs").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-tab]");
@@ -417,7 +874,7 @@ function renderDownloads(items) {
   let placedAny = false;
   for (const d of rows) {
     const id = String(d.id);
-    const contentSig = [d.status, d.error || "", d.user || "", d.remote_path || "", d.created_at || 0, d.priority ?? 5].join("\u0001");
+    const contentSig = [d.status, d.error || "", d.user || "", d.remote_path || "", d.created_at || 0, d.priority ?? 5, LANG].join("\u0001");
     const progSig = [d.bytes_downloaded || 0, d.size || 0].join("\u0001");
     let tr = dlRows.querySelector('tr[data-id="' + CSS.escape(id) + '"]');
     if (!tr) {
@@ -475,26 +932,26 @@ function rowCells(d) {
     : `<td class="pick"></td>`;
   const prio = Math.max(0, Math.min(9, Number(d.priority ?? 5)));
   const prioCell = `<td class="num mono">P${prio}
-    <button class="ghost" data-act="prio-up" data-id="${esc(d.id)}" data-priority="${prio}" title="raise priority">▲</button><button class="ghost" data-act="prio-down" data-id="${esc(d.id)}" data-priority="${prio}" title="lower priority">▼</button></td>`;
+    <button class="ghost" data-act="prio-up" data-id="${esc(d.id)}" data-priority="${prio}" title="${esc(t("priority_up"))}">▲</button><button class="ghost" data-act="prio-down" data-id="${esc(d.id)}" data-priority="${prio}" title="${esc(t("priority_down"))}">▼</button></td>`;
   const id = esc(d.id), path = esc(d.remote_path || "");
   let actions = "";
   if (d.status === "running") {
-    actions = `<button class="ghost" data-act="pause" data-id="${id}" data-path="${path}">pause</button>` +
-      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">cancel</button>`;
+    actions = `<button class="ghost" data-act="pause" data-id="${id}" data-path="${path}">${esc(t("pause"))}</button>` +
+      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">${esc(t("cancel"))}</button>`;
   } else if (d.status === "queued") {
-    actions = `<button class="ghost" data-act="pause" data-id="${id}" data-path="${path}">pause</button>` +
-      `<button class="ghost" data-act="queue-up" data-id="${id}" title="move earlier">↑</button>` +
-      `<button class="ghost" data-act="queue-down" data-id="${id}" title="move later">↓</button>` +
-      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">cancel</button>`;
+    actions = `<button class="ghost" data-act="pause" data-id="${id}" data-path="${path}">${esc(t("pause"))}</button>` +
+      `<button class="ghost" data-act="queue-up" data-id="${id}" title="${esc(t("move_earlier"))}">↑</button>` +
+      `<button class="ghost" data-act="queue-down" data-id="${id}" title="${esc(t("move_later"))}">↓</button>` +
+      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">${esc(t("cancel"))}</button>`;
   } else if (paused) {
-    actions = `<button class="ghost ok" data-act="resume" data-id="${id}" data-path="${path}">resume</button>` +
-      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">cancel</button>`;
+    actions = `<button class="ghost ok" data-act="resume" data-id="${id}" data-path="${path}">${esc(t("resume"))}</button>` +
+      `<button class="ghost danger" data-act="cancel" data-id="${id}" data-path="${path}">${esc(t("cancel"))}</button>`;
   } else if (d.status === "failed") {
-    actions = `<button class="ghost ok" data-act="retry" data-id="${id}" data-path="${path}">retry</button>`;
+    actions = `<button class="ghost ok" data-act="retry" data-id="${id}" data-path="${path}">${esc(t("retry"))}</button>`;
   }
   return `${pick}<td class="mono">${esc(d.user)}</td>
     <td class="path mono">${esc(d.remote_path)}<div class="pct">${fmtAgo(d.created_at)}</div></td>
-    <td><span class="pill ${esc(d.status)}">${esc(STATUS_LABEL[d.status] || d.status)}</span>${err}</td>
+    <td><span class="pill ${esc(d.status)}">${esc(statusLabel(d.status))}</span>${err}</td>
     ${prioCell}
     <td><div class="${barClass}"><i style="width:${pct}%"></i></div>
         <div class="pct pct-line">${pct}% · ${fmtBytes(done)} / ${fmtBytes(total)}</div></td>
@@ -508,16 +965,16 @@ async function deleteRows(ids, title) {
       method: "POST",
       body: JSON.stringify({ ids, files: true }),
     });
-    const parts = [`deleted ${(r.deleted || []).length}`];
-    if (r.files_removed) parts.push(`directories removed ${r.files_removed}`);
-    if ((r.skipped_active || []).length) parts.push(`active skipped ${r.skipped_active.length}`);
-    if ((r.missing || []).length) parts.push(`not found ${r.missing.length}`);
-    if ((r.failed || []).length) parts.push(`failed ${r.failed.length}`);
-    toast(`${title}: ${parts.join(", ")}`, (r.failed || []).length ? "bad" : "ok");
+    const parts = [t("deleted_n", { n: (r.deleted || []).length })];
+    if (r.files_removed) parts.push(t("dirs_removed", { n: r.files_removed }));
+    if ((r.skipped_active || []).length) parts.push(t("active_skipped", { n: r.skipped_active.length }));
+    if ((r.missing || []).length) parts.push(t("not_found", { n: r.missing.length }));
+    if ((r.failed || []).length) parts.push(t("failed_n", { n: r.failed.length }));
+    toast(t("delete_toast", { title, parts: parts.join(", ") }), (r.failed || []).length ? "bad" : "ok");
     ids.forEach((id) => dlPick.delete(String(id)));
     lastData = "";
   } catch (err) {
-    toast("delete failed: " + failText(err), "bad");
+    toast(t("delete_failed", { err: failText(err) }), "bad");
   }
   syncPickUi();
 }
@@ -546,8 +1003,8 @@ dlDelSelected.addEventListener("click", async () => {
     .filter((box) => box.checked)
     .map((box) => box.dataset.id);
   if (!ids.length) return;
-  if (!confirm(`Delete ${ids.length} records and their directories from disk?`)) return;
-  await deleteRows(ids, "delete selected");
+  if (!confirm(t("delete_confirm", { n: ids.length }))) return;
+  await deleteRows(ids, t("delete_selected"));
 });
 
 dlRows.addEventListener("click", async (e) => {
@@ -555,24 +1012,24 @@ dlRows.addEventListener("click", async (e) => {
   if (!btn) return;
   const id = btn.dataset.id;
   if (btn.dataset.act === "cancel") {
-    if (!confirm("Cancel download \"" + basename(btn.dataset.path) + "»?")) return;
+    if (!confirm(t("cancel_confirm", { name: basename(btn.dataset.path) }))) return;
     try {
       const r = await api("/api/downloads/" + encodeURIComponent(id), { method: "DELETE" });
       if (r && r.outcome === "already_finished")
-        toast("download already finished (" + (STATUS_LABEL[r.state] || r.state) + ") — nothing to cancel");
-      else toast("download cancelled", "ok");
+        toast(t("already_finished", { state: statusLabel(r.state) || r.state }));
+      else toast(t("cancelled"), "ok");
     }
-    catch (err) { toast("cancel failed: " + failText(err), "bad"); }
+    catch (err) { toast(t("cancel_failed", { err: failText(err) }), "bad"); }
   } else if (btn.dataset.act === "pause") {
     try {
       await api("/api/downloads/" + encodeURIComponent(id) + "/pause", { method: "POST" });
-      toast("download paused", "ok");
-    } catch (err) { toast("pause failed: " + failText(err), "bad"); }
+      toast(t("paused"), "ok");
+    } catch (err) { toast(t("pause_failed", { err: failText(err) }), "bad"); }
   } else if (btn.dataset.act === "resume") {
     try {
       await api("/api/downloads/" + encodeURIComponent(id) + "/resume", { method: "POST" });
-      toast("download resumed — queued", "ok");
-    } catch (err) { toast("resume failed: " + failText(err), "bad"); }
+      toast(t("resumed"), "ok");
+    } catch (err) { toast(t("resume_failed", { err: failText(err) }), "bad"); }
   } else if (btn.dataset.act === "prio-up" || btn.dataset.act === "prio-down") {
     const current = Number(btn.dataset.priority ?? 5);
     const next = Math.max(0, Math.min(9, current + (btn.dataset.act === "prio-up" ? 1 : -1)));
@@ -581,8 +1038,8 @@ dlRows.addEventListener("click", async (e) => {
         await api("/api/downloads/" + encodeURIComponent(id) + "/priority", {
           method: "POST", body: JSON.stringify({ priority: next }),
         });
-        toast("priority " + next, "ok");
-      } catch (err) { toast("priority failed: " + failText(err), "bad"); }
+        toast(t("priority_set", { p: next }), "ok");
+      } catch (err) { toast(t("priority_failed", { err: failText(err) }), "bad"); }
     }
   } else if (btn.dataset.act === "queue-up" || btn.dataset.act === "queue-down") {
     try {
@@ -593,16 +1050,16 @@ dlRows.addEventListener("click", async (e) => {
       if (at >= 0 && to >= 0 && to < ids.length) {
         [ids[at], ids[to]] = [ids[to], ids[at]];
         await api("/api/queue/reorder", { method: "POST", body: JSON.stringify({ ids }) });
-        toast("queue reordered", "ok");
+        toast(t("queue_reordered"), "ok");
       }
-    } catch (err) { toast("reorder failed: " + failText(err), "bad"); }
+    } catch (err) { toast(t("reorder_failed", { err: failText(err) }), "bad"); }
   } else if (btn.dataset.act === "retry") {
     // Путь в окне подтверждения — та же страховка от клика мимо строки, что и
     // у отмены: повтор уводит к другому пиру, промах кончается лишней загрузкой.
-    if (!confirm("Retry download \"" + basename(btn.dataset.path || "") + "»?")) return;
+    if (!confirm(t("retry_confirm", { name: basename(btn.dataset.path || "") }))) return;
     try { await api("/api/downloads/" + encodeURIComponent(id) + "/retry", { method: "POST" });
-      toast("retry started", "ok"); }
-    catch (err) { toast("retry failed: " + failText(err), "bad"); }
+      toast(t("retry_started"), "ok"); }
+    catch (err) { toast(t("retry_failed", { err: failText(err) }), "bad"); }
   }
   lastData = "";
 });
@@ -669,10 +1126,10 @@ function renderSearchResults(payload) {
   lastSearchPayload = payload;
   const complete = payload.complete !== false;
   searchNote.textContent =
-    `found ${payload.returned ?? 0} of ${payload.total_found ?? 0}` +
-    (payload.truncated ? " · showing the best" : "") +
-    (complete ? "" : " · searching…") +
-    " · grouped by peer and folder";
+    t("found", { found: payload.returned ?? 0, total: payload.total_found ?? 0 }) +
+    (payload.truncated ? t("showing_best") : "") +
+    (complete ? "" : t("still_searching")) +
+    t("grouped");
   searchBest.disabled = !(complete && (payload.returned ?? 0) > 0);
   const groups = groupSearchHits(payload.results || []);
   searchRows.innerHTML = groups.map((g) => {
@@ -681,16 +1138,16 @@ function renderSearchResults(payload) {
     const id = encodeURIComponent(g.key);
     const user = esc(g.user), folder = esc(g.folder);
     let out = `<tr class="group-row">
-      <td class="path mono"><button class="ghost" data-sact="toggle" data-key="${id}">${open ? "▾" : "▸"}</button> ${esc(g.folder || "(root)")}<div class="pct">${g.hits.length} file${g.hits.length === 1 ? "" : "s"} · ${fmtBytes(g.totalSize)}</div></td>
+      <td class="path mono"><button class="ghost" data-sact="toggle" data-key="${id}">${open ? "▾" : "▸"}</button> ${esc(g.folder || t("folder_root"))}<div class="pct">${t("files_count", { n: g.hits.length })} · ${fmtBytes(g.totalSize)}</div></td>
       <td class="mono">${user}</td>
       <td class="num mono">${fmtBytes(g.totalSize)}</td>
       <td class="num mono">${fmtSpeed(g.speed)}</td>
-      <td>${g.free ? '<span class="pill succeeded">free</span>' : '<span class="pill cancelled">busy</span>'}</td>
-      <td><button class="ghost ok" data-sact="folder" data-user="${user}" data-folder="${folder}">download folder</button></td>
+      <td>${g.free ? `<span class="pill succeeded">${esc(t("free"))}</span>` : `<span class="pill cancelled">${esc(t("busy"))}</span>`}</td>
+      <td><button class="ghost ok" data-sact="folder" data-user="${user}" data-folder="${folder}">${esc(t("download_folder"))}</button></td>
     </tr>`;
     if (!open) return out;
     if (st.loading) {
-      return out + `<tr class="sub-row"><td colspan="6" class="pct">loading folder contents…</td></tr>`;
+      return out + `<tr class="sub-row"><td colspan="6" class="pct">${esc(t("loading_contents"))}</td></tr>`;
     }
     if (st.error) {
       return out + `<tr class="sub-row"><td colspan="6" class="errline">${esc(st.error)}</td></tr>`;
@@ -705,14 +1162,14 @@ function renderSearchResults(payload) {
       <td class="num mono">${fmtBytes(f.size)}</td>
       <td class="num mono">${f.bitrate_kbps != null ? esc(String(f.bitrate_kbps)) + " kbps" : ""}${f.bitrate_kbps != null && f.duration_seconds != null ? " · " : ""}${f.duration_seconds != null ? esc(String(f.duration_seconds)) + " s" : ""}</td>
       <td></td>
-      <td><button class="ghost ok" data-sact="file" data-user="${user}" data-folder="${folder}" data-name="${esc(f.name)}" data-size="${f.size ?? 0}" data-attribs="${esc(JSON.stringify(folderAttribs(f)))}">download</button></td>
+      <td><button class="ghost ok" data-sact="file" data-user="${user}" data-folder="${folder}" data-name="${esc(f.name)}" data-size="${f.size ?? 0}" data-attribs="${esc(JSON.stringify(folderAttribs(f)))}">${esc(t("download"))}</button></td>
     </tr>`).join("");
     if (audio.length === 0) {
-      return out + `<tr class="sub-row"><td colspan="6" class="pct">no audio files in this folder</td></tr>`;
+      return out + `<tr class="sub-row"><td colspan="6" class="pct">${esc(t("no_audio"))}</td></tr>`;
     }
     return out + `<tr class="sub-row"><td colspan="6">
-      <label class="check"><input type="checkbox" data-sact="pickall" data-key="${id}"> select all (${audio.length})</label>
-      <button class="ghost ok" data-sact="selected" data-user="${user}" data-folder="${folder}" data-key="${id}">download selected (<span class="sel-count" data-key="${id}">${chosen}</span>)</button>
+      <label class="check"><input type="checkbox" data-sact="pickall" data-key="${id}"> ${esc(t("select_all_count", { n: audio.length }))}</label>
+      <button class="ghost ok" data-sact="selected" data-user="${user}" data-folder="${folder}" data-key="${id}">${esc(t("download_selected"))} (<span class="sel-count" data-key="${id}">${chosen}</span>)</button>
     </td></tr>`;
   }).join("");
   document.getElementById("search-empty").hidden = (payload.returned ?? 0) > 0;
@@ -748,20 +1205,18 @@ async function runLiveSearch(query) {
   if (searchAbort) searchAbort.abort();
   const controller = new AbortController();
   searchAbort = controller;
-  const headers = {};
-  const token = localStorage.getItem("slskrd-token");
-  if (token) headers["Authorization"] = "Bearer " + token;
+  // Cookie сессии уходит сама (same-origin), отдельного заголовка не нужно.
   const params = new URLSearchParams({
     query, limit: "50",
     dedupe: String(searchDedupe.checked),
     lossless_only: String(searchLoss.checked),
     free_slot_only: "false",
   });
-  searchNote.textContent = "searching…";
+  searchNote.textContent = t("searching");
   searchBest.disabled = true;
   try {
     const r = await fetch("/api/searches/stream?" + params.toString(), {
-      headers, signal: controller.signal,
+      credentials: "same-origin", signal: controller.signal,
     });
     if (!r.ok) {
       const err = new Error("HTTP " + r.status);
@@ -769,7 +1224,7 @@ async function runLiveSearch(query) {
       try { err.detail = (await r.json()).error || null; } catch (_) {}
       throw err;
     }
-    if (!r.body) throw new Error("streaming is not supported by this browser");
+    if (!r.body) throw new Error(t("stream_unsupported"));
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -793,14 +1248,14 @@ async function runLiveSearch(query) {
         if (name === "results" || name === "done") {
           renderSearchResults(payload);
         } else if (name === "error") {
-          searchNote.textContent = "search failed: " + (payload.error || "unknown");
+          searchNote.textContent = t("search_failed", { err: payload.error || t("err_unknown") });
           searchBest.disabled = true;
         }
       }
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    searchNote.textContent = "search failed: " + failText(err);
+    searchNote.textContent = t("search_failed", { err: failText(err) });
   } finally {
     if (searchAbort === controller) {
       searchAbort = null;
@@ -844,21 +1299,21 @@ searchRows.addEventListener("click", async (e) => {
       const r = await api("/api/users/" + encodeURIComponent(btn.dataset.user) + "/folder-order", {
         method: "POST", body: JSON.stringify({ folder: btn.dataset.folder }),
       });
-      const parts = [`ordered ${r.ordered ?? 0}`];
-      if (r.already_active) parts.push(`already active ${r.already_active}`);
-      if (r.failed) parts.push(`failed ${r.failed}`);
-      toast("folder queued: " + parts.join(", "), (r.failed ?? 0) ? "bad" : "ok");
+      const parts = [t("ordered_n", { n: r.ordered ?? 0 })];
+      if (r.already_active) parts.push(t("already_active_n", { n: r.already_active }));
+      if (r.failed) parts.push(t("failed_n", { n: r.failed }));
+      toast(t("folder_queued", { parts: parts.join(", ") }), (r.failed ?? 0) ? "bad" : "ok");
       btn.disabled = false;
     } else if (act === "file") {
       const attribs = JSON.parse(btn.dataset.attribs || "{}");
       await queueRemoteFile(btn.dataset.user, btn.dataset.folder, btn.dataset.name, btn.dataset.size, attribs);
-      toast("queued from " + btn.dataset.user + ": " + btn.dataset.name, "ok");
+      toast(t("queued_from", { user: btn.dataset.user, name: btn.dataset.name }), "ok");
     } else if (act === "selected") {
       const key = decodeURIComponent(btn.dataset.key);
       const st = searchGroupState.get(key) || {};
       const sel = st.selected || new Set();
       const files = (st.files || []).filter((f) => AUDIO_RE.test(f.name) && sel.has(f.name));
-      if (!files.length) { toast("select at least one file first", "bad"); return; }
+      if (!files.length) { toast(t("select_one_first"), "bad"); return; }
       btn.disabled = true;
       let ok = 0, failed = 0;
       for (const f of files) {
@@ -868,9 +1323,9 @@ searchRows.addEventListener("click", async (e) => {
         } catch (_) { failed++; }
       }
       btn.disabled = false;
-      toast("queued " + ok + " of " + files.length + (failed ? ", failed " + failed : ""), failed ? "bad" : "ok");
+      toast(t("queued_n", { ok, total: files.length }) + (failed ? t("failed_suffix", { failed }) : ""), failed ? "bad" : "ok");
     }
-  } catch (err) { toast("search action failed: " + failText(err), "bad"); btn.disabled = false; }
+  } catch (err) { toast(t("search_action_failed", { err: failText(err) }), "bad"); btn.disabled = false; }
 });
 
 searchRows.addEventListener("change", (e) => {
@@ -900,9 +1355,9 @@ searchBest.addEventListener("click", async () => {
     const r = await api("/api/fetch", { method: "POST", body: JSON.stringify({
       query: lastQuery, lossless: searchLoss.checked, wait_seconds: 0,
     })});
-    toast("auto-pick: order " + (r.id || r.downloadId || ""), "ok");
+    toast(t("auto_pick", { id: r.id || r.downloadId || "" }), "ok");
     showTab("downloads");
-  } catch (err) { toast("auto-pick failed: " + failText(err), "bad"); }
+  } catch (err) { toast(t("auto_pick_failed", { err: failText(err) }), "bad"); }
   finally { searchBest.disabled = false; }
 });
 
@@ -912,12 +1367,14 @@ const upText = document.getElementById("up-text");
 const upRows = document.getElementById("upload-rows");
 const UP_PILL = { in_progress: "running", completed: "succeeded" };
 const UP_LABEL = {
-  in_progress: "in progress", queued: "queued", completed: "completed",
-  cancelled: "cancelled", failed: "failed",
+  in_progress: "status_in_progress", queued: "status_queued", completed: "status_completed",
+  cancelled: "status_cancelled", failed: "status_failed",
 };
 let uploadsLastSig = "";
+let lastUploads = null;
 
 function renderUploads(items) {
+  lastUploads = items;
   const fl = upFilter.value, text = upText.value.trim().toLowerCase();
   const filtered = items.filter((u) =>
     (fl === "all" || u.status === fl) &&
@@ -932,11 +1389,9 @@ function renderUploads(items) {
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   });
   document.getElementById("uploads-empty").hidden = filtered.length > 0;
-  document.getElementById("uploads-note").textContent =
-    `${items.length} upload${items.length === 1 ? "" : "s"}` +
-    (filtered.length !== items.length ? ` (showing ${filtered.length})` : "");
+  document.getElementById("uploads-note").textContent = t("uploads_count", { n: items.length });
   const sig = filtered.map((u) => [u.username, u.filename, u.size, u.bytes_sent,
-    u.status, u.queue_position, u.error || "", u.speed_bytes_per_sec || 0].join("\u0001")).join("\n");
+    u.status, u.queue_position, u.error || "", u.speed_bytes_per_sec || 0, LANG].join("\u0001")).join("\n");
   if (sig === uploadsLastSig) return;
   uploadsLastSig = sig;
   upRows.innerHTML = filtered.map((u) => {
@@ -945,11 +1400,11 @@ function renderUploads(items) {
     const active = u.status === "in_progress" || u.status === "queued";
     const barClass = u.status === "completed" ? "bar done" : u.status === "failed" ? "bar err" : "bar";
     const pill = UP_PILL[u.status] || u.status;
-    const status = esc(UP_LABEL[u.status] || u.status) + (u.queue_position != null ? ` · #${u.queue_position}` : "");
+    const status = esc(t(UP_LABEL[u.status] || u.status)) + (u.queue_position != null ? ` · #${u.queue_position}` : "");
     const err = u.error ? `<div class="errline">${esc(u.error)}</div>` : "";
     const action = active
-      ? `<button class="ghost danger" data-up-act="cancel" data-user="${esc(u.username)}" data-file="${esc(u.filename)}">cancel</button>`
-      : `<button class="ghost" data-up-act="remove" data-user="${esc(u.username)}" data-file="${esc(u.filename)}">remove</button>`;
+      ? `<button class="ghost danger" data-up-act="cancel" data-user="${esc(u.username)}" data-file="${esc(u.filename)}">${esc(t("cancel_upload"))}</button>`
+      : `<button class="ghost" data-up-act="remove" data-user="${esc(u.username)}" data-file="${esc(u.filename)}">${esc(t("remove_upload"))}</button>`;
     const speed = u.status === "in_progress" && u.speed_bytes_per_sec ? " · " + fmtSpeed(u.speed_bytes_per_sec) : "";
     return `<tr><td class="mono">${esc(u.username)}</td>
       <td class="path mono">${esc(u.filename)}</td>
@@ -966,7 +1421,7 @@ async function loadUploads() {
     const r = await api("/api/uploads");
     renderUploads(r.uploads || []);
   } catch (err) {
-    document.getElementById("uploads-note").textContent = "uploads failed: " + failText(err);
+    document.getElementById("uploads-note").textContent = t("uploads_failed", { err: failText(err) });
   }
 }
 
@@ -981,10 +1436,10 @@ upRows.addEventListener("click", async (e) => {
   });
   try {
     await api("/api/uploads?" + params.toString(), { method: "DELETE" });
-    toast(remove ? "upload record removed" : "upload cancelled", "ok");
+    toast(remove ? t("upload_record_removed") : t("upload_cancelled"), "ok");
     uploadsLastSig = "";
     loadUploads();
-  } catch (err) { toast("upload action failed: " + failText(err), "bad"); }
+  } catch (err) { toast(t("upload_failed", { err: failText(err) }), "bad"); }
 });
 
 // ---------- пиры: репутация и баны ----------
@@ -995,13 +1450,14 @@ const peerRows = document.getElementById("peer-rows");
 async function loadPeers() {
   try {
     const r = await api("/api/peers?limit=500" + (peersBannedOnly.checked ? "&banned_only=true" : ""));
-    peersNote.textContent = `${r.returned} of ${r.total} peers · ${r.banned} banned` + (r.truncated ? " · truncated" : "");
+    peersNote.textContent = t("peers_note", { returned: r.returned, total: r.total, banned: r.banned }) +
+      (r.truncated ? t("truncated") : "");
     peerRows.innerHTML = (r.peers || []).map((p) => {
       const rate = p.success_rate == null ? "—" : Math.round(p.success_rate * 100) + "%";
       const action = p.banned
-        ? `<button class="ghost ok" data-peer-act="unban" data-user="${esc(p.user)}">unban</button>`
-        : `<button class="ghost danger" data-peer-act="ban" data-user="${esc(p.user)}">ban</button>`;
-      const state = p.banned ? `banned: ${esc(p.ban_reason || "")}` : "ok";
+        ? `<button class="ghost ok" data-peer-act="unban" data-user="${esc(p.user)}">${esc(t("unban"))}</button>`
+        : `<button class="ghost danger" data-peer-act="ban" data-user="${esc(p.user)}">${esc(t("ban"))}</button>`;
+      const state = p.banned ? esc(t("state_banned", { reason: p.ban_reason || "" })) : esc(t("state_ok"));
       return `<tr><td class="mono">${esc(p.user)}</td>
         <td class="num">${p.attempts ?? 0}</td><td class="num">${p.succeeded ?? 0}</td>
         <td class="num">${p.failed ?? 0}</td><td class="num">${p.corrupt ?? 0}</td>
@@ -1010,7 +1466,7 @@ async function loadPeers() {
     }).join("");
     document.getElementById("peers-empty").hidden = (r.returned ?? 0) > 0;
   } catch (err) {
-    peersNote.textContent = "peers failed: " + failText(err);
+    peersNote.textContent = t("peers_failed", { err: failText(err) });
   }
 }
 
@@ -1021,28 +1477,51 @@ peerRows.addEventListener("click", async (e) => {
   const user = btn.dataset.user;
   try {
     if (btn.dataset.peerAct === "ban") {
-      const reason = prompt("Ban " + user + " — reason:", "manual ban");
+      const reason = prompt(t("prompt_ban", { user }), t("manual_ban"));
       if (reason === null) return;
       await api("/api/peers/" + encodeURIComponent(user) + "/ban", {
         method: "POST", body: JSON.stringify({ reason }),
       });
-      toast("peer banned: " + user, "ok");
+      toast(t("peer_banned", { user }), "ok");
     } else {
       await api("/api/peers/" + encodeURIComponent(user) + "/ban", { method: "DELETE" });
-      toast("peer unbanned: " + user, "ok");
+      toast(t("peer_unbanned", { user }), "ok");
     }
     loadPeers();
-  } catch (err) { toast("peer action failed: " + failText(err), "bad"); }
+  } catch (err) { toast(t("peer_failed", { err: failText(err) }), "bad"); }
 });
-
-// ---------- статус ----------
 
 // ---------- общий тик ----------
 let latest = 0;              // монотонный номер тика: устаревший ответ не перезаписывает свежий
 let lastData = "";
 let lastStatus = null; // последний снимок /api/status (деградация: остаётся валидным)
+let lastList = null;
+
+function renderMeta(status, list) {
+  const meta = document.getElementById("meta");
+  meta.classList.remove("bad");
+  // Шапка «Загрузок» = вся полезная сводка. Технические числа (потоки,
+  // память, разрывы) живут в /api/stats для агента, а не в UI: владельцу
+  // они ничего не говорят. Ошибки показываем ТОЛЬКО когда они есть.
+  meta.innerHTML =
+    `<span class="chip">${esc(t("chip_active"))} <b>${status.active_downloads ?? 0}</b> / ${status.max_active_downloads ?? "—"}</span>` +
+    `<span class="chip">${esc(t("chip_queued"))} <b>${status.pending ?? 0}</b></span>` +
+    `<span class="chip">${esc(t("chip_total"))} <b>${status.total_downloads ?? 0}</b></span>` +
+    `<span class="chip muted">${esc(t("chip_uptime"))} ${fmtUptime(status.uptime_seconds)}</span>` +
+    `<span class="chip muted">${esc(t("chip_updated"))} ${new Date().toTimeString().slice(0, 8)}</span>` +
+    (status.last_error
+      ? `<span class="chip bad">${esc(t("chip_last_error"))}: ${esc(status.last_error)}</span>`
+      : "") +
+    (status.degraded
+      ? `<span class="chip bad">${esc(t("chip_storage"))}: ${esc(status.persistence_error || "—")}</span>`
+      : "") +
+    (list && list.truncated
+      ? `<span class="chip muted">${esc(t("chip_showing", { shown: list.returned, total: list.total }))}</span>`
+      : "");
+}
 
 async function tick() {
+  if (!appRunning) return;
   try {
     const seq = ++latest;
     const jobs = [
@@ -1063,38 +1542,23 @@ async function tick() {
       const meta = document.getElementById("meta");
       meta.classList.add("bad");
       if (e && e.status === 401) {
-        meta.textContent =
-          "access denied: API token required (slskrd-token in localStorage)";
+        // Сессия истекла или демон перезапущен: сессии живут в памяти.
+        appRunning = false;
+        const state = await api("/api/session").catch(() => ({ configured: true, authenticated: false }));
+        if (!state.authenticated) { showAuth(state); return; }
+        appRunning = true;
       } else {
-        meta.textContent = "no connection to the daemon: " + failText(e) +
-          (lastData ? " · data is stale" : "");
+        meta.textContent = t("no_connection", { err: failText(e) }) +
+          (lastData ? " · " + t("stale") : "");
       }
       return;
     }
 
     const [status, list] = results.slice(0, 2).map((r) => r.value);
     lastStatus = status;
+    lastList = list;
     document.getElementById("version").textContent = status.version || "—";
-    const meta = document.getElementById("meta");
-    meta.classList.remove("bad");
-    // Шапка «Загрузок» = вся полезная сводка. Технические числа (потоки,
-    // память, разрывы) живут в /api/stats для агента, а не в UI: владельцу
-    // они ничего не говорят. Ошибки показываем ТОЛЬКО когда они есть.
-    meta.innerHTML =
-      `<span class="chip">active <b>${status.active_downloads ?? 0}</b> / ${status.max_active_downloads ?? "—"}</span>` +
-      `<span class="chip">queued <b>${status.pending ?? 0}</b></span>` +
-      `<span class="chip">total <b>${status.total_downloads ?? 0}</b></span>` +
-      `<span class="chip muted">uptime ${fmtUptime(status.uptime_seconds)}</span>` +
-      `<span class="chip muted">updated ${new Date().toTimeString().slice(0, 8)}</span>` +
-      (status.last_error
-        ? `<span class="chip bad">last error: ${esc(status.last_error)}</span>`
-        : "") +
-      (status.degraded
-        ? `<span class="chip bad">storage: ${esc(status.persistence_error || "not persisting")}</span>`
-        : "") +
-      (list.truncated
-        ? `<span class="chip muted">showing ${list.returned} of ${list.total}</span>`
-        : "");
+    renderMeta(status, list);
 
     const data = JSON.stringify([list, dlFilter.value, dlText.value, dlActiveFirst.checked]);
     if (data !== lastData) {
@@ -1104,23 +1568,60 @@ async function tick() {
     const upResult = results[2];
     if (upResult) {
       if (upResult.status === "fulfilled") renderUploads(upResult.value.uploads || []);
-      else document.getElementById("uploads-note").textContent = "uploads failed: " + failText(upResult.reason);
+      else document.getElementById("uploads-note").textContent = t("uploads_failed", { err: failText(upResult.reason) });
     }
   } catch (e) {
     // Сюда дожимаются только исключения вне запросов (защита рендера).
     const meta = document.getElementById("meta");
     meta.classList.add("bad");
-    meta.textContent = "no connection to the daemon: " + failText(e) +
-      (lastData ? " · data is stale" : "");
+    meta.textContent = t("no_connection", { err: failText(e) }) +
+      (lastData ? " · " + t("stale") : "");
   } finally {
     // Цепочка вместо setInterval: следующий тик только после завершения
     // предыдущего, параллельные опросы невозможны.
-    setTimeout(tick, 2000);
+    if (appRunning) setTimeout(tick, 2000);
   }
 }
 
-showTab((location.hash || "#downloads").slice(1));
-tick();
+function startApp(state) {
+  if (state) authState = state;
+  hideAuth();
+  whoLabel.textContent = authState.username ? t("signed_in", { user: authState.username }) : "";
+  if (!appRunning) {
+    appRunning = true;
+    showTab((location.hash || "#downloads").slice(1));
+    tick();
+  }
+}
+
+async function boot() {
+  applyLang();
+  try {
+    const state = await api("/api/session");
+    authState = state;
+    // Старые установки: ключ из localStorage одноразово меняется на сессию
+    // и удаляется — в JS-доступном хранилище секрет больше не живёт.
+    if (legacyToken && state.configured && !state.authenticated) {
+      try {
+        await api("/api/login", { method: "POST", body: JSON.stringify({ token: legacyToken }) });
+        localStorage.removeItem("slskrd-token");
+        legacyToken = "";
+        startApp({ configured: true, authenticated: true, username: state.username });
+        return;
+      } catch (_) {
+        localStorage.removeItem("slskrd-token");
+        legacyToken = "";
+      }
+    }
+    if (state.authenticated) startApp(state);
+    else showAuth(state);
+  } catch (err) {
+    showAuth({ configured: true, authenticated: false });
+    showAuthError(failText(err));
+  }
+}
+
+boot();
 </script>
 </body>
 </html>

@@ -66,8 +66,8 @@ mod tests {
             "техническая вкладка «Статус» не должна вернуться"
         );
         assert!(
-            INDEX.contains("chip\">active"),
-            "шапка обязана показывать сводку чипами"
+            INDEX.contains("class=\"chip\"") && INDEX.contains("chip_active"),
+            "шапка обязана показывать сводку чипами (ключи i18n chip_*)"
         );
         assert!(
             INDEX.contains("/api/searches"),
@@ -89,9 +89,16 @@ mod tests {
             INDEX.contains("confirm("),
             "разрушительное действие (отмена) требует подтверждения"
         );
+        // Вход в морду — серверная cookie-сессия, а не ключ в localStorage
+        // (ROADMAP п.0). Прежний guard требовал обратного; ключ остался
+        // только в одноразовой миграции старого `slskrd-token`.
         assert!(
-            INDEX.contains("slskrd-token"),
-            "токен должен браться из localStorage под прежним ключом"
+            INDEX.contains("/api/login") && INDEX.contains("/api/setup"),
+            "форма входа и мастер первого запуска обязаны звать /api/login и /api/setup"
+        );
+        assert!(
+            !INDEX.contains("localStorage.setItem(\"slskrd-token\""),
+            "токен нельзя снова класть в localStorage"
         );
         assert!(
             INDEX.contains("const esc ="),
@@ -182,7 +189,7 @@ mod tests {
             "503 от /api/status с телом статуса — данные о деградации, а не потеря связи"
         );
         assert!(
-            INDEX.contains("storage:"),
+            INDEX.contains("chip_storage") && INDEX.contains("status.degraded"),
             "оператор обязан видеть деградацию персистенции (чип в шапке)"
         );
         assert!(
@@ -204,6 +211,49 @@ mod tests {
         assert!(
             !INDEX.contains("finalizing"),
             "сервер никогда не отдаёт статус finalizing: мёртвые ветки удалены"
+        );
+    }
+
+    /// Вход и двуязычный UI (ROADMAP п.0, 21.12.2026): cookie-сессии вместо
+    /// ключа в localStorage, мастер первого запуска, RU/EN без перезагрузки,
+    /// тема `auto` из prefers-color-scheme.
+    #[test]
+    fn index_page_web_auth_lang_theme_guards() {
+        assert!(
+            INDEX.contains("id=\"auth-form\"") && INDEX.contains("auth-soulseek"),
+            "экран входа/мастера обязан существовать"
+        );
+        assert!(
+            INDEX.contains("/api/session") && INDEX.contains("/api/logout"),
+            "UI обязан спрашивать состояние сессии и уметь выходить"
+        );
+        assert!(
+            INDEX.contains("use_soulseek_password"),
+            "галочка «использовать пароль Soulseek» должна быть в мастере"
+        );
+        assert!(
+            INDEX.contains("prefers-color-scheme") && INDEX.contains("data-theme-mode"),
+            "тема по умолчанию — из системных настроек, с ручным override"
+        );
+        assert!(
+            INDEX.contains("slskrd-lang") && INDEX.contains("navigator.language"),
+            "язык: дефолт из браузера, ручной выбор в localStorage"
+        );
+        assert!(
+            INDEX.contains("const I18N =") && INDEX.contains("ru: {") && INDEX.contains("en: {"),
+            "словари RU/EN — единственный источник текстов"
+        );
+        assert!(
+            INDEX.contains("credentials: \"same-origin\""),
+            "cookie сессии должна уходить с запросами (same-origin)"
+        );
+        assert!(
+            INDEX.contains("data-i18n"),
+            "статические подписи должны переводиться через data-i18n"
+        );
+        assert!(
+            !INDEX.contains("localeCompare"),
+            "guard прежнего теста: сортировка без ICU-коллации"
         );
     }
 
