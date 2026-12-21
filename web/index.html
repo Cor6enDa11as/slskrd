@@ -211,6 +211,10 @@
     <label class="field" id="auth-repeat-row" hidden><span data-i18n="label_repeat"></span>
       <input id="auth-pass2" type="password" autocomplete="new-password">
     </label>
+    <label class="field" id="auth-token-row" hidden><span data-i18n="label_api_key"></span>
+      <input id="auth-token" type="password" autocomplete="off" spellcheck="false">
+    </label>
+    <p class="auth-warn" id="auth-token-warn" hidden data-i18n="api_key_warn"></p>
     <label class="check" id="auth-soulseek-row" hidden>
       <input type="checkbox" id="auth-soulseek"> <span data-i18n="use_soulseek_password"></span>
     </label>
@@ -376,6 +380,9 @@ const I18N = {
     unit_min: "мин", ago: "назад",
     show_password: "показать пароль",
     label_user: "Логин", label_password: "Пароль", label_repeat: "Повторите пароль",
+    label_api_key: "API-ключ (если задан в конфиге)",
+    api_key_warn: "Ключ нужен, чтобы первичную настройку не забрал кто-то другой в сети. Он лежит в конфиге (api_token) или в /root/.slskrd_api_token. В браузере не сохраняется.",
+    err_password_short_soulseek: "пароль Soulseek короче 8 символов — задайте отдельный пароль для веб-доступа",
     use_soulseek_password: "использовать пароль Soulseek",
     soulseek_warn: "Пароль веб-доступа станет тем же, что у аккаунта Soulseek: утечка одного = утечка обоих.",
     auth_setup_title: "Первичная настройка", auth_login_title: "Вход",
@@ -464,6 +471,9 @@ const I18N = {
     unit_min: "min", ago: "ago",
     show_password: "show password",
     label_user: "Username", label_password: "Password", label_repeat: "Repeat password",
+    label_api_key: "API key (when one is configured)",
+    api_key_warn: "The key proves you own the daemon, so first-run setup cannot be claimed by someone else on the network. It lives in the config (api_token) or /root/.slskrd_api_token; the browser does not store it.",
+    err_password_short_soulseek: "the Soulseek password is shorter than 8 characters — set a separate web password instead",
     use_soulseek_password: "use the Soulseek password",
     soulseek_warn: "The web password becomes the same secret as the Soulseek account: one leak exposes both.",
     auth_setup_title: "First-run setup", auth_login_title: "Sign in",
@@ -614,7 +624,11 @@ async function api(path, opts = {}) {
     }
     const err = new Error("HTTP " + r.status);
     err.status = r.status;
-    try { err.detail = (await r.json()).error || null; } catch (_) {}
+    try {
+      const body = await r.json();
+      err.detail = body.error || null;
+      err.code = body.code || null;
+    } catch (_) {}
     throw err;
   }
   if (r.status === 204) return null;
@@ -638,6 +652,9 @@ const authUser = document.getElementById("auth-user");
 const authPass = document.getElementById("auth-pass");
 const authPass2 = document.getElementById("auth-pass2");
 const authRepeatRow = document.getElementById("auth-repeat-row");
+const authTokenRow = document.getElementById("auth-token-row");
+const authToken = document.getElementById("auth-token");
+const authTokenWarn = document.getElementById("auth-token-warn");
 const authSoulseekRow = document.getElementById("auth-soulseek-row");
 const authSoulseek = document.getElementById("auth-soulseek");
 const authSoulseekWarn = document.getElementById("auth-soulseek-warn");
@@ -659,6 +676,8 @@ function renderAuthTexts() {
   authPass.autocomplete = setup ? "new-password" : "current-password";
   authRepeatRow.hidden = !setup;
   authSoulseekRow.hidden = !setup;
+  authTokenRow.hidden = !setup;
+  authTokenWarn.hidden = !setup;
   if (!setup) {
     authSoulseek.checked = false;
     authPass.disabled = false;
@@ -678,6 +697,8 @@ function showAuth(state) {
   if (!authState.configured) {
     if (!authUser.value && authState.suggested_username) authUser.value = authState.suggested_username;
     authUser.placeholder = authState.suggested_username || "";
+    // Старый localStorage-ключ или уже введённый ранее — подставляем в поле.
+    if (!authToken.value) authToken.value = legacyToken || "";
   }
   renderAuthTexts();
   authSubmit.disabled = false;
@@ -716,7 +737,7 @@ authForm.addEventListener("submit", async (e) => {
       }
       await api("/api/setup", {
         method: "POST",
-        bearer: legacyToken || undefined,
+        bearer: authToken.value.trim() || legacyToken || undefined,
         body: JSON.stringify({ username: user, password, use_soulseek_password: authSoulseek.checked }),
       });
     } else {
@@ -727,6 +748,7 @@ authForm.addEventListener("submit", async (e) => {
     }
     localStorage.removeItem("slskrd-token");
     legacyToken = "";
+    authToken.value = "";
     authPass.value = "";
     authPass2.value = "";
     startApp({ configured: true, authenticated: true, username: user });
@@ -735,6 +757,7 @@ authForm.addEventListener("submit", async (e) => {
     let message = (err && err.message && !/^HTTP \d+$/.test(err.message)) ? err.message : "";
     if (!message) {
       if (code === 401) message = setup ? t("err_setup_requires_token") : t("err_bad_credentials");
+      else if (err && err.code === "password_too_short" && setup && authSoulseek.checked) message = t("err_password_short_soulseek");
       else if (code === 429) message = failText(err);
       else if (code === 409) message = t("err_already_configured");
       else message = failText(err);

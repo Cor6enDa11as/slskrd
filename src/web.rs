@@ -232,6 +232,14 @@ mod tests {
             "галочка «использовать пароль Soulseek» должна быть в мастере"
         );
         assert!(
+            INDEX.contains("auth-token-row") && INDEX.contains("label_api_key"),
+            "мастер обязан принимать API-ключ: иначе чистый браузер не настроит админа"
+        );
+        assert!(
+            INDEX.contains("password_too_short") && INDEX.contains("err_password_short_soulseek"),
+            "короткий пароль Soulseek должен объясняться, а не тонуть в общем 400"
+        );
+        assert!(
             INDEX.contains("prefers-color-scheme") && INDEX.contains("data-theme-mode"),
             "тема по умолчанию — из системных настроек, с ручным override"
         );
