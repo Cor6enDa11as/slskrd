@@ -16,6 +16,7 @@ use futures_util::stream;
 use serde_json::json;
 
 use crate::engine::{self, Engine};
+use crate::webauth::{LoginError, SetupError};
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
@@ -28,6 +29,9 @@ use slskrd::state::{
 pub(crate) struct ApiState {
     engine: Arc<Engine>,
     token: Option<String>,
+    /// Админ веб-морды: argon2id-пароль, сессии в памяти, мастер первого
+    /// запуска. Отдельная сущность от API-ключа и от аккаунта Soulseek.
+    web: Arc<crate::webauth::WebAuth>,
     /// Состояние slskd-совместимого слоя: поиски, батчи, семафор поисков.
     v0: Arc<V0State>,
 }
@@ -48,6 +52,7 @@ pub(crate) mod folder_test_seams {
         State(super::ApiState {
             engine,
             token: None,
+            web: crate::api::test_web(),
             v0: super::new_v0_state(),
         })
     }
@@ -106,6 +111,7 @@ pub(crate) mod queue_test_seams {
         State(super::ApiState {
             engine,
             token: None,
+            web: crate::api::test_web(),
             v0: super::new_v0_state(),
         })
     }
@@ -161,6 +167,7 @@ pub(crate) mod peer_test_seams {
         State(super::ApiState {
             engine,
             token: None,
+            web: crate::api::test_web(),
             v0: super::new_v0_state(),
         })
     }
@@ -233,6 +240,7 @@ pub(crate) async fn lifecycle_test_request(
     let state = State(ApiState {
         engine,
         token: None,
+        web: crate::api::test_web(),
         v0: new_v0_state(),
     });
     if fetch_request {
@@ -269,6 +277,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
         State(ApiState {
             engine,
             token: None,
+            web: crate::api::test_web(),
             v0: new_v0_state(),
         }),
         HeaderMap::new(),
@@ -288,7 +297,11 @@ async fn healthz() -> Response {
     Json(json!({ "status": "ok" })).into_response()
 }
 
-pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
+pub fn router(
+    engine: Arc<Engine>,
+    config_token: Option<String>,
+    web: Arc<crate::webauth::WebAuth>,
+) -> Router {
     // Токен — из конфига, если задан; иначе из переменной окружения.
     // ⛔ Раньше читалась ТОЛЬКО переменная: `api_token` в slskrd.toml молча
     // игнорировался, и «токен в конфиге» не защищал ничего.
@@ -300,11 +313,22 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
     // `token` уходит в state. Хендлерам оставлен `authorized` второй линией;
     // сверяют через общий credential_ok, так что правила не разъезжаются.
     let gate_token: Option<Arc<String>> = token.clone().map(Arc::new);
+    let gate_web = web.clone();
     let state = ApiState {
         engine,
         token,
+        web,
         v0: new_v0_state(),
     };
+    // Вход, выход, мастер первого запуска и состояние сессии живут ВНЕ ворот:
+    // у браузера ещё нет ни cookie, ни ключа. Пароль админа и есть проверка;
+    // сам `/api/setup` требует API-ключ, если он задан.
+    let public_api = Router::new()
+        .route("/api/session", get(web_session))
+        .route("/api/login", post(web_login))
+        .route("/api/logout", post(web_logout))
+        .route("/api/setup", post(web_setup))
+        .with_state(state.clone());
     // Известные батчи восстанавливаем из истории: `batchId` есть в записи,
     // иначе повтор уже принятого id после рестарта проходил как новый заказ.
     restore_batches(&state.v0, &state.engine.state.downloads());
@@ -370,18 +394,20 @@ pub fn router(engine: Arc<Engine>, config_token: Option<String>) -> Router {
         )
         .route("/api/v0/users/:name/status", get(v0_user_status))
         .with_state(state)
-        // Слой СТРОГО на /api: морда на "/" должна открываться без токена
-        // (токен она вводит сама из localStorage после загрузки страницы).
+        // Слой СТРОГО на защищённые /api-роуты: морда на "/" и публичные
+        // вход/сессия/выход/мастер идут мимо ворот.
         .layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
                 let expected = gate_token.clone();
-                async move { token_gate(expected, req, next).await }
+                let web = gate_web.clone();
+                async move { token_gate(expected, web, req, next).await }
             },
         ));
 
     Router::new()
         .route("/", get(crate::web::index))
         .route("/healthz", get(healthz))
+        .merge(public_api)
         .merge(protected)
 }
 
@@ -399,6 +425,12 @@ fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
                 .and_then(|value| value.to_str().ok())
         });
     matches!(given, Some(value) if constant_time_eq(value.as_bytes(), expected.as_bytes()))
+}
+
+/// Фикстура для тестовых конструкторов `ApiState`: без файла и без кред.
+#[cfg(test)]
+fn test_web() -> Arc<crate::webauth::WebAuth> {
+    Arc::new(crate::webauth::WebAuth::in_memory())
 }
 
 /// Сравнение секрета за постоянное время (длина не скрывается; для токенов
@@ -420,15 +452,238 @@ fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
         .token
         .as_deref()
         .is_none_or(|expected| credential_ok(headers, expected))
+        || session_cookie_ok(&state.web, headers)
+}
+
+/// Сессионная cookie из заголовков. Внешний крейт не нужен: формат простой,
+/// нас интересует ровно одно имя.
+fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("cookie")?.to_str().ok()?;
+    raw.split(';').find_map(|part| {
+        let (name, value) = part.trim().split_once('=')?;
+        (name == crate::webauth::SESSION_COOKIE).then(|| value.trim().to_owned())
+    })
+}
+
+fn session_cookie_ok(web: &crate::webauth::WebAuth, headers: &HeaderMap) -> bool {
+    session_cookie(headers).is_some_and(|id| web.session_valid(&id))
+}
+
+fn set_session_cookie(id: &str) -> String {
+    format!(
+        "{}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+        crate::webauth::SESSION_COOKIE,
+        crate::webauth::SESSION_TTL_SECONDS
+    )
+}
+
+fn clear_session_cookie() -> String {
+    format!(
+        "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        crate::webauth::SESSION_COOKIE
+    )
+}
+
+/// 204 + cookie сессии: тело не нужно, браузер сам пошлёт cookie дальше.
+fn session_created(id: &str) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Ok(value) = set_session_cookie(id).parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::SET_COOKIE, value);
+    }
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().unwrap(),
+    );
+    response
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct WebLoginRequest {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    /// Одноразовая миграция старых установок: ключ, лежавший в localStorage,
+    /// меняется на cookie-сессию и забывается.
+    #[serde(default)]
+    token: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct WebSetupRequest {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    /// Осознанная галочка «использовать пароль Soulseek» (по умолчанию нет).
+    #[serde(default)]
+    use_soulseek_password: bool,
+}
+
+/// Состояние входа для UI: настроен ли админ и авторизован ли этот браузер.
+/// Публично by design — странице нужно решить, что показать: мастер, форму
+/// входа или интерфейс.
+async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    let configured = state.web.configured();
+    let authenticated = configured
+        && (session_cookie_ok(&state.web, &headers)
+            || state
+                .token
+                .as_deref()
+                .is_some_and(|expected| credential_ok(&headers, expected)));
+    let username = if authenticated {
+        state.web.username()
+    } else {
+        None
+    };
+    Json(json!({
+        "configured": configured,
+        "authenticated": authenticated,
+        "username": username,
+        // Подсказка для мастера: логин Soulseek, пока админ не создан.
+        "suggested_username": if configured { None } else { Some(state.web.default_username()) },
+    }))
+    .into_response()
+}
+
+async fn web_login(
+    State(state): State<ApiState>,
+    _headers: HeaderMap,
+    Json(body): Json<WebLoginRequest>,
+) -> Response {
+    let token_given = body.token.trim();
+    let session = if !token_given.is_empty() {
+        // Тот же уровень доступа, что и раньше: ключ давал полный API.
+        match state.token.as_deref() {
+            Some(expected) if constant_time_eq(token_given.as_bytes(), expected.as_bytes()) => {
+                state.web.session_for_api_key_holder()
+            }
+            _ => Err(LoginError::BadCredentials),
+        }
+    } else {
+        state.web.login(&body.username, &body.password)
+    };
+    match session {
+        Ok(id) => session_created(id.as_str()),
+        Err(LoginError::TooManyAttempts(seconds)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", seconds.to_string())],
+            Json(json!({
+                "error": "слишком много неудачных попыток — подождите",
+                "code": "login_throttled",
+                "retry_after": seconds,
+            })),
+        )
+            .into_response(),
+        Err(LoginError::NotConfigured) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "веб-админ ещё не создан", "code": "setup_required"})),
+        )
+            .into_response(),
+        Err(LoginError::BadCredentials) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "неверный логин или пароль", "code": "bad_credentials"})),
+        )
+            .into_response(),
+    }
+}
+
+async fn web_logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if let Some(id) = session_cookie(&headers) {
+        state.web.end_session(&id);
+    }
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Ok(value) = clear_session_cookie().parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// Мастер первого запуска. Если задан API-ключ, требует его: иначе первый, кто
+/// открыл морду в сети, назначил бы себя админом и получил доступ к аккаунту
+/// Soulseek (личный демон, публичной регистрации нет).
+async fn web_setup(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<WebSetupRequest>,
+) -> Response {
+    if state.web.configured() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "веб-админ уже настроен", "code": "already_configured"})),
+        )
+            .into_response();
+    }
+    if let Some(expected) = state.token.as_deref() {
+        if !credential_ok(&headers, expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "error": "для первичной настройки нужен API-ключ из конфига",
+                    "code": "setup_requires_token",
+                })),
+            )
+                .into_response();
+        }
+    }
+    let username = if body.username.trim().is_empty() {
+        state.web.default_username().to_owned()
+    } else {
+        body.username.clone()
+    };
+    let password = if body.use_soulseek_password {
+        state.web.soulseek_password().to_owned()
+    } else {
+        body.password.clone()
+    };
+    match state.web.setup(&username, &password) {
+        Ok(id) => session_created(id.as_str()),
+        Err(SetupError::AlreadyConfigured) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "веб-админ уже настроен", "code": "already_configured"})),
+        )
+            .into_response(),
+        Err(SetupError::UsernameRequired) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужен логин", "code": "username_required"})),
+        )
+            .into_response(),
+        Err(SetupError::PasswordTooShort) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("пароль короче {} символов", crate::webauth::MIN_PASSWORD_LEN),
+                "code": "password_too_short",
+            })),
+        )
+            .into_response(),
+        Err(SetupError::Storage(error)) => {
+            tracing::error!(event = "web_auth.persist_failed", error = %error);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("не удалось сохранить: {error}")})),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Ворота перед ВСЕМИ /api-роутами, ДО экстракторов: запрос без токена с
 /// невалидным JSON обязан получать 401, а не 422/415 от Json-экстрактора
 /// (ревью v3, №10: экстракторы axum выполняются раньше тела хендлера,
 /// где сидела прежняя проверка).
-async fn token_gate(expected: Option<Arc<String>>, req: Request, next: Next) -> Response {
+async fn token_gate(
+    expected: Option<Arc<String>>,
+    web: Arc<crate::webauth::WebAuth>,
+    req: Request,
+    next: Next,
+) -> Response {
     if let Some(expected) = expected.as_deref() {
-        if !credential_ok(req.headers(), expected) {
+        let headers = req.headers();
+        if !credential_ok(headers, expected) && !session_cookie_ok(&web, headers) {
             return unauthorized();
         }
     }
@@ -457,7 +712,7 @@ fn persistence_failure(error: &str) -> Option<Response> {
 fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        Json(json!({"error": "требуется токен API"})),
+        Json(json!({"error": "требуется вход или токен API", "code": "unauthorized"})),
     )
         .into_response()
 }
@@ -3920,6 +4175,10 @@ mod token_gate_tests {
     use tower::ServiceExt;
 
     fn gated(expected: Option<&str>) -> Router {
+        gated_with(expected, Arc::new(crate::webauth::WebAuth::in_memory()))
+    }
+
+    fn gated_with(expected: Option<&str>, web: Arc<crate::webauth::WebAuth>) -> Router {
         // Простейший роут с ТРЕБУЮЩИМ телом: сорвавшись раньше ворот, Json
         // экстрактор вернул бы 422 вместо 401.
         let expected = expected.map(str::to_owned).map(Arc::new);
@@ -3928,7 +4187,8 @@ mod token_gate_tests {
             .layer(axum::middleware::from_fn(
                 move |req: Request, next: Next| {
                     let expected = expected.clone();
-                    async move { token_gate(expected, req, next).await }
+                    let web = web.clone();
+                    async move { token_gate(expected, web, req, next).await }
                 },
             ))
     }
@@ -3983,5 +4243,47 @@ mod token_gate_tests {
     async fn no_configured_token_never_blocks() {
         let response = gated(None).oneshot(body()).await.unwrap();
         assert_ne!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Cookie-сессия — второй равноправный способ пройти ворота: Soulbeet/MCP
+    /// продолжают ходить по ключу, а браузер после входа — по cookie.
+    #[tokio::test]
+    async fn valid_session_cookie_passes_gate() {
+        let dir = std::env::temp_dir().join(format!("slskrd-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let web = Arc::new(crate::webauth::WebAuth::load(dir.to_str().unwrap(), "", ""));
+        let session = web.setup("admin", "longenough").unwrap();
+        let cookie = format!("{}={}", crate::webauth::SESSION_COOKIE, session);
+
+        let mut req = body();
+        req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        let response = gated_with(Some("secret"), web.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "cookie-сессия обязана доходить до экстрактора тела"
+        );
+
+        // Неизвестная сессия не пускает.
+        let mut req = body();
+        req.headers_mut()
+            .insert("cookie", "slskrd_session=nope".parse().unwrap());
+        let response = gated_with(Some("secret"), web.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // После logout та же cookie мертва.
+        web.end_session(&session);
+        let mut req = body();
+        req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        let response = gated_with(Some("secret"), web).oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

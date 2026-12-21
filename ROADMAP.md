@@ -18,7 +18,7 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 
 ### P0 — контракт Soulbeet / slskd API v0
 
-- ☐ **`queueLength` / `lockedFileCount` в `/api/v0`.** Upstream PR `michel/soulseek-rs#231` смержен в
+- ✅ **`queueLength` / `lockedFileCount` в `/api/v0`** (PR #27/#28: пин lib на git-rev `0b282a7`, поля в ответах, locked-only пиры). Upstream PR `michel/soulseek-rs#231` смержен в
   `develop` 19.12 (в nightly 20.12), на crates.io пока 22.0.0. Выпустить/закрепить lib (релиз или
   git-rev) и прокинуть поля в ответы поиска. Soulbeet использует `queue_length` в скоринге источника
   и фильтре `max_queue_length`, `lockedFileCount` — в диагностике.
@@ -28,13 +28,12 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 - ☐ **Аудит дрейфа контракта** после коммитов Soulbeet 17–18.12 (настраиваемый `searchTimeout`/inactivity,
   patient retry с повторным поиском и wildcards, снят min speed filter, drop live recordings):
   перечитывать `client.rs`/`shared/slskd.rs` перед изменением `/api/v0`.
-- ☐ **Presence** (`users/{user}/status`): сейчас всегда `Online`; решить, поднимать ли из peer book /
-  lib `WatchUser` (не блокирует P0, кандидат в P2).
+- ✅ **Presence** (`users/{user}/status`) — PR #35: `GetUserStatus` через lib (Online/Away/Offline), бан в peer book → 404, таймаут → fallback Online.
 - 🚫 Uploads-эндпоинты `/api/v0` — Soulbeet их не вызывает, не тратить время.
 
 ### P1 — упаковка, agent-first (MCP) и добор веб-морды
 
-- ☐ **GHCR-образ + healthcheck**, `examples/compose.yaml` (в т.ч. связка с Soulbeet), миграция
+- ✅ **GHCR-образ + healthcheck**, `examples/compose.yaml` (в т.ч. связка с Soulbeet), миграция
   slskd→slskrd (`SLSKD_URL`/`SLSKD_API_KEY`, общий downloads-каталог), установка на чистой машине.
 - ☐ **MCP в релизных артефактах:** внутри GHCR-образа и/или npm-пакет `slskrd-mcp` (`npx`), либо
   `slskrd mcp` в бинарнике — без локальной Node-сборки у пользователя.
@@ -44,10 +43,10 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 - ☐ **Единый источник правды для MCP:** имена/описания/схемы из одного реестра; синхронизировать
   README (сейчас 13 инструментов), SKILL-реф (7) и фактический список (22); контрактный тест через
   stdio (`slskrd-mcp-probe.py`).
-- ☐ **Агентские доки:** `SKILL.md` / `AGENTS.md` со сценариями + рецепт «Soulbeet MCP решает *что*
+- ✅ **Агентские доки:** `SKILL.md` / `AGENTS.md` со сценариями + рецепт «Soulbeet MCP решает *что*
   качать, slskrd MCP — *как* и отдаёт диагностику».
 - ☐ **Измеримость MCP:** счётчик вызовов/ошибок по инструментам, чтобы видеть мёртвые.
-- ☐ **Веб-морда (политика проекта):** вкладка Uploads (API `/api/uploads` уже есть — кто качает,
+- ✅ **Веб-морда (политика проекта):** вкладка Uploads (API `/api/uploads` уже есть — кто качает,
   очередь, слоты, cancel/remove); папки/альбомы в Search UI (группировка по «пир + папка»,
   раскрытие, «скачать выбранные»/«скачать папку»).
 
@@ -104,7 +103,14 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 
 ## Продукт (по приоритету)
 
-0. ☐ **Вход в веб-морду + двуязычный UI — блокер юзабилити (владелец, 21.12.2026).**
+0. ✅ **Вход в веб-морду + двуязычный UI — блокер юзабилити (владелец, 21.12.2026).**
+   *Сделано (PR «feat(web): login, sessions, RU/EN, auto theme»): `src/webauth.rs` — argon2id
+   в `<state_dir>/web_auth.json` (0600), сессии uuid v4 в памяти TTL 30 дней, лимит попыток с
+   нарастающей паузой; публичные `/api/session|login|logout|setup` вне `token_gate`,
+   `authorized()` и ворота принимают Bearer **или** cookie; мастер первого запуска требует
+   API-ключ, если он задан; UI — экраны настройки/входа, «Выйти», одноразовая миграция
+   `localStorage["slskrd-token"]`, словари RU/EN (дефолт — язык браузера), тема `auto` из
+   `prefers-color-scheme` с ручным override.*
    При заданном `api_token` (обязателен, если `http_bind` не на loopback) страница `/` читает
    Bearer-токен из `localStorage["slskrd-token"]`, но **поля ввода в UI нет**: в чистом браузере
    или на новом устройстве пользователь видит `access denied: API token required` и дальше только

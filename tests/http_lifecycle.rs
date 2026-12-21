@@ -24,6 +24,8 @@ pub mod state;
 pub mod store;
 #[path = "../src/track.rs"]
 pub mod track;
+#[path = "../src/webauth.rs"]
+pub mod webauth;
 // The index page is unrelated to command admission or HTTP drain.
 mod web {
     pub async fn index() -> &'static str {
@@ -510,7 +512,11 @@ mod engine {
             banned.path = "banned.flac".into();
             let allowed = hit();
             let engine = f.start(move || Ok(vec![banned.clone(), allowed.clone()]));
-            let app = crate::api::router(engine.clone(), None);
+            let app = crate::api::router(
+                engine.clone(),
+                None,
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory()),
+            );
             let response = app
                 .clone()
                 .oneshot(
@@ -645,7 +651,11 @@ mod engine {
 
             let f = Fixture::new();
             let engine = f.start(|| Ok(vec![hit()]));
-            let app = crate::api::router(engine.clone(), None);
+            let app = crate::api::router(
+                engine.clone(),
+                None,
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory()),
+            );
             let response = app
                 .oneshot(
                     Request::builder()

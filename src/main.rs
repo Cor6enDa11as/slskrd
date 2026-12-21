@@ -20,6 +20,7 @@ mod api;
 mod audio;
 mod track;
 mod web;
+mod webauth;
 
 use slskrd::config::Config;
 use slskrd::engine;
@@ -147,7 +148,17 @@ async fn main() {
     };
 
     let api_token = (!config.api_token.trim().is_empty()).then(|| config.api_token.clone());
-    let app = api::router(engine.clone(), api_token);
+    // Админ веб-морды — отдельная сущность: свой пароль (argon2id) в
+    // state_dir, аккаунт Soulseek и API-ключ остаются как были.
+    let web_auth = Arc::new(webauth::WebAuth::load(
+        &config.state_dir,
+        &config.username,
+        &config.password,
+    ));
+    if !web_auth.configured() {
+        info!("веб-админ не настроен — первый вход откроет мастер настройки");
+    }
+    let app = api::router(engine.clone(), api_token, web_auth);
     let bind = config.http_bind.clone();
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(listener) => listener,
