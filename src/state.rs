@@ -512,18 +512,6 @@ pub struct Inner {
     pub last_error: Option<String>,
     /// Репутация и баны пиров; сериализуется в state.json вместе с историей.
     pub peers: BTreeMap<String, PeerStats>,
-    /// Сколько раз агент вызывал каждый MCP-инструмент: по этому видно, какие
-    /// инструменты мертвы. Живёт с процессом, как и `session_drops`.
-    pub mcp_calls: BTreeMap<String, McpCallStat>,
-}
-
-/// Счётчик вызовов одного MCP-инструмента.
-#[derive(Debug, Default, Clone)]
-pub struct McpCallStat {
-    pub calls: u64,
-    pub errors: u64,
-    /// Unix-время последнего вызова.
-    pub last_at: u64,
 }
 
 /// Общее состояние демона. Один мьютекс на всё — состояние маленькое,
@@ -850,32 +838,6 @@ impl State {
     pub fn session_drops(&self) -> u64 {
         self.session_drops
             .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Учитывает вызов MCP-инструмента. Имя уже провалидировано API.
-    pub fn record_mcp_call(&self, tool: &str, ok: bool) {
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = inner.mcp_calls.entry(tool.to_owned()).or_default();
-        entry.calls = entry.calls.saturating_add(1);
-        if !ok {
-            entry.errors = entry.errors.saturating_add(1);
-        }
-        entry.last_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-    }
-
-    /// Счётчики по инструментам: сначала самые вызываемые, затем по имени.
-    pub fn mcp_calls(&self) -> Vec<(String, u64, u64, u64)> {
-        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let mut rows: Vec<(String, u64, u64, u64)> = inner
-            .mcp_calls
-            .iter()
-            .map(|(tool, stat)| (tool.clone(), stat.calls, stat.errors, stat.last_at))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        rows
     }
 }
 

@@ -44,8 +44,6 @@ documented "local owner" mode, refused for non-loopback binds.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/status` | version, uptime, active/pending/total, `last_error`, persistence degradation |
-| GET | `/api/mcp/calls` | MCP tool usage counters: calls, errors, last_at per tool |
-| POST | `/api/mcp/calls` | The MCP adapter reports one tool call (`{tool, ok}`) → `204` |
 | GET | `/api/stats` | counters: searches, transfers, bytes, peers, slots |
 | GET | `/api/diagnostics` | failures by code, recent failures, top failing peers, search/session/persistence detail |
 | GET | `/api/metrics` | Prometheus text format |

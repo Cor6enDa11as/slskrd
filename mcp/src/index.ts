@@ -17,6 +17,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 // Версия адаптера — из package.json, не константой: иначе npx показывает старую.
 import pkg from "../package.json";
+import registry from "../tools.json";
 import { z } from "zod";
 
 const env = process.env;
@@ -259,6 +260,17 @@ function noteCall(tool: string, ok: boolean): void {
 
 // Обёртка вокруг registerTool вместо правки 22 обработчиков: имя инструмента
 // и исход известны в одном месте.
+// Поверхность инструментов: `core` — восемь для обычного агентского цикла,
+// `all` — весь набор (по умолчанию, как было). Разрушающие инструменты можно
+// выключить отдельно: SLSKRD_MCP_ALLOW_DESTRUCTIVE=0.
+const surface = (process.env.SLSKRD_MCP_SURFACE ?? "all").toLowerCase();
+const allowDestructive = (process.env.SLSKRD_MCP_ALLOW_DESTRUCTIVE ?? "1") !== "0";
+function toolAllowed(name: string): boolean {
+  if (surface === "core" && !registry.core.includes(name)) return false;
+  if (!allowDestructive && registry.destructive.includes(name)) return false;
+  return true;
+}
+
 {
   const register = server.registerTool.bind(server);
   type Register = typeof server.registerTool;
@@ -266,8 +278,9 @@ function noteCall(tool: string, ok: boolean): void {
     name: string,
     config: Parameters<Register>[1],
     handler: (...args: never[]) => Promise<unknown>,
-  ) =>
-    register(name as never, config, (async (...args: never[]) => {
+  ) => {
+    if (!toolAllowed(name)) return undefined as never;
+    return register(name as never, config, (async (...args: never[]) => {
       try {
         const result = await handler(...args);
         noteCall(name, !(result as { isError?: boolean } | undefined)?.isError);
@@ -276,7 +289,8 @@ function noteCall(tool: string, ok: boolean): void {
         noteCall(name, false);
         throw error;
       }
-    }) as never)) as Register;
+    }) as never);
+  }) as Register;
   (server as unknown as { registerTool: Register }).registerTool = wrapped;
 }
 
