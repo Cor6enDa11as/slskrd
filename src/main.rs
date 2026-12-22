@@ -134,16 +134,17 @@ async fn main() {
             .unwrap_or_else(|| "/etc/slskrd/slskrd.toml".to_owned())
     };
 
-    let config = match Config::load(&config_path) {
-        Ok(config) => config,
-        Err(error) => {
-            error!("не удалось прочитать конфиг {config_path}: {error}");
-            std::process::exit(2);
-        }
-    };
-
+    // Раньше загрузки полного конфига: подкоманде нужен только state_dir, а
+    // Soulseek-креды могут жить в env systemd, которого у root-шелла нет.
     if reset_password {
-        match webauth::reset_password_to_temp(&config.state_dir, "admin") {
+        let state_dir = match Config::state_dir_from_config(&config_path) {
+            Ok(dir) => dir,
+            Err(error) => {
+                eprintln!("не удалось прочитать {config_path}: {error}");
+                std::process::exit(2);
+            }
+        };
+        match webauth::reset_password_to_temp(&state_dir, "admin") {
             Ok(password) => {
                 println!("Новый пароль веб-морды: {password}");
                 println!(
@@ -157,6 +158,14 @@ async fn main() {
             }
         }
     }
+
+    let config = match Config::load(&config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            error!("не удалось прочитать конфиг {config_path}: {error}");
+            std::process::exit(2);
+        }
+    };
 
     info!(
         "slskrd {} — сервер {}, порт прослушивания {}",

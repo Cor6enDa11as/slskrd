@@ -1,6 +1,6 @@
 [package]
 name = "slskrd"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Dima <Cor6enDa11as@users.noreply.github.com>", "Hermes Agent (Nous Research)"]
