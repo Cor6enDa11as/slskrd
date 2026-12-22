@@ -229,8 +229,12 @@ async fn main() {
     // Tailscale или обратный прокси; сертификат и ключ — PEM из конфига.
     let https_bind = config.https_bind.trim().to_owned();
     if !https_bind.is_empty() {
-        // Провайдер TLS — ring (см. Cargo.toml): rustls требует явной установки,
-        // когда фича aws-lc-rs не включена.
+        // Провайдер TLS — ring (см. Cargo.toml): rustls требует явной
+        // установки, когда фича aws-lc-rs не включена. Функция помечена
+        // deprecated из-за отсутствия пост-квантовых алгоритмов у ring — это
+        // осознанный компромисс: aws-lc-rs не собирается под aarch64-musl без
+        // cmake/nasm, а TLS здесь транспортный, не PQ-критичный.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let addr: std::net::SocketAddr = match https_bind.parse() {
             Ok(addr) => addr,

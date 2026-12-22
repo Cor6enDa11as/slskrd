@@ -4353,7 +4353,7 @@ mod token_gate_tests {
     #[tokio::test]
     async fn valid_session_cookie_passes_gate() {
         let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
-        let session = web.login("admin", "longenough").unwrap();
+        let session = web.login(None, "admin", "longenough").unwrap();
         let cookie = format!("{}={}", crate::webauth::SESSION_COOKIE, session);
 
         let mut req = body();

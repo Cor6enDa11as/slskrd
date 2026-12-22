@@ -127,6 +127,9 @@ jobs:
     name: cargo audit
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
 
     steps:
       - name: Check out repository
@@ -138,3 +141,7 @@ jobs:
         uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2025-0134: rustls-pemfile не поддерживается, но это
+          # транзитивная зависимость axum-server без уязвимости; замены у
+          # апстрима пока нет. Уязвимости (vulnerability) не игнорируются.
+          ignore: RUSTSEC-2025-0134
