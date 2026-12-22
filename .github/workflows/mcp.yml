@@ -130,3 +130,7 @@ jobs:
             exit 0
           fi
           npm publish --provenance --access public
+          # Staged-токен успевает поставить `latest` на placeholder 0.0.0-stage:
+          # возвращаем тег на реально опубликованную версию.
+          VERSION=$(node -p "require('./package.json').version")
+          npm dist-tag add "slskrd-mcp@$VERSION" latest
