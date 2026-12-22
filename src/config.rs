@@ -53,6 +53,15 @@ pub struct Config {
     /// тот же каталог).
     #[serde(default)]
     pub v0_download_dir: String,
+    /// Логин веб-морды. Пусто — берётся логин Soulseek (`username`), как в
+    /// slskd: одни и те же поля конфига, без мастера настройки.
+    #[serde(default)]
+    pub web_username: String,
+    /// Пароль веб-морды. Пусто — `SLSKRD_WEB_PASSWORD`; если и там пусто,
+    /// демон генерирует пароль при старте и кладёт в `<state_dir>/web_password`
+    /// (0600). В конфиг и логи значение из файла не попадает.
+    #[serde(default, skip_serializing)]
+    pub web_password: String,
     /// URL-ы HTTP-webhook'ов (POST JSON при завершении загрузки).
     #[serde(default)]
     pub webhook_urls: Vec<String>,

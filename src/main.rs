@@ -150,14 +150,24 @@ async fn main() {
     let api_token = (!config.api_token.trim().is_empty()).then(|| config.api_token.clone());
     // Админ веб-морды — отдельная сущность: свой пароль (argon2id) в
     // state_dir, аккаунт Soulseek и API-ключ остаются как были.
+    // Веб-вход — как в slskd: логин/пароль из конфига (web_username/
+    // web_password или SLSKRD_WEB_*); если пароль не задан — сгенерированный
+    // файл в state_dir, чтобы страница не осталась открытой.
+    let web_username = if config.web_username.trim().is_empty() {
+        config.username.as_str()
+    } else {
+        config.web_username.as_str()
+    };
     let web_auth = Arc::new(webauth::WebAuth::load(
         &config.state_dir,
-        &config.username,
-        &config.password,
+        web_username,
+        &config.web_password,
     ));
-    if !web_auth.configured() {
-        info!("веб-админ не настроен — первый вход откроет мастер настройки");
-    }
+    info!(
+        event = "web_auth.ready",
+        user = %web_auth.username(),
+        "вход в веб-морду включён (логин из конфига)"
+    );
     let app = api::router(engine.clone(), api_token, web_auth);
     let bind = config.http_bind.clone();
     let listener = match tokio::net::TcpListener::bind(&bind).await {

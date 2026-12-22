@@ -515,7 +515,7 @@ mod engine {
             let app = crate::api::router(
                 engine.clone(),
                 None,
-                std::sync::Arc::new(crate::webauth::WebAuth::in_memory()),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
             );
             let response = app
                 .clone()
@@ -654,7 +654,7 @@ mod engine {
             let app = crate::api::router(
                 engine.clone(),
                 None,
-                std::sync::Arc::new(crate::webauth::WebAuth::in_memory()),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
             );
             let response = app
                 .oneshot(

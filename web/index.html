@@ -208,17 +208,6 @@
     <label class="field"><span data-i18n="label_password"></span>
       <input id="auth-pass" type="password" autocomplete="current-password">
     </label>
-    <label class="field" id="auth-repeat-row" hidden><span data-i18n="label_repeat"></span>
-      <input id="auth-pass2" type="password" autocomplete="new-password">
-    </label>
-    <label class="field" id="auth-token-row" hidden><span data-i18n="label_api_key"></span>
-      <input id="auth-token" type="password" autocomplete="off" spellcheck="false">
-    </label>
-    <p class="auth-warn" id="auth-token-warn" hidden data-i18n="api_key_warn"></p>
-    <label class="check" id="auth-soulseek-row" hidden>
-      <input type="checkbox" id="auth-soulseek"> <span data-i18n="use_soulseek_password"></span>
-    </label>
-    <p class="auth-warn" id="auth-soulseek-warn" hidden data-i18n="soulseek_warn"></p>
     <div class="errline" id="auth-error" hidden></div>
     <button class="primary" type="submit" id="auth-submit"></button>
     <div class="auth-foot">
@@ -379,22 +368,13 @@ const I18N = {
     no_connection: "нет связи с демоном: {err}", stale: "данные устарели",
     unit_min: "мин", ago: "назад",
     show_password: "показать пароль",
-    label_user: "Логин", label_password: "Пароль", label_repeat: "Повторите пароль",
-    label_api_key: "API-ключ (если задан в конфиге)",
-    api_key_warn: "Ключ нужен, чтобы первичную настройку не забрал кто-то другой в сети. Он лежит в конфиге (api_token) или в /root/.slskrd_api_token. В браузере не сохраняется.",
-    err_password_short_soulseek: "пароль Soulseek короче 8 символов — задайте отдельный пароль для веб-доступа",
-    use_soulseek_password: "использовать пароль Soulseek",
-    soulseek_warn: "Пароль веб-доступа станет тем же, что у аккаунта Soulseek: утечка одного = утечка обоих.",
-    auth_setup_title: "Первичная настройка", auth_login_title: "Вход",
-    auth_setup_hint: "Создайте админа веб-морды. Логин Soulseek и API-ключ остаются отдельными секретами.",
-    auth_login_hint: "Войдите, чтобы управлять загрузками.",
-    auth_submit_setup: "Создать и войти", auth_submit_login: "Войти",
-    err_password_mismatch: "пароли не совпадают",
-    err_password_short: "пароль короче 8 символов",
+    label_user: "Логин", label_password: "Пароль",
+    auth_login_title: "Вход",
+    auth_login_hint: "Логин и пароль задаются в конфиге (web_username / web_password), как в slskd.",
+    auth_submit_login: "Войти",
     err_bad_credentials: "неверный логин или пароль",
     err_throttled: "слишком много попыток — подождите {secs} с",
-    err_setup_requires_token: "для первичной настройки нужен API-ключ из конфига — откройте морду в браузере, где он уже сохранён, или задайте пароль через SSH",
-    err_already_configured: "веб-админ уже настроен",
+    err_web_login_disabled: "вход в веб-морду выключен: в конфиге нет пароля (web_password)",
     err_unauthorized: "сессия истекла — войдите заново",
     err_unknown: "неизвестная ошибка",
     signed_in: "вы: {user}",
@@ -470,22 +450,13 @@ const I18N = {
     no_connection: "no connection to the daemon: {err}", stale: "data is stale",
     unit_min: "min", ago: "ago",
     show_password: "show password",
-    label_user: "Username", label_password: "Password", label_repeat: "Repeat password",
-    label_api_key: "API key (when one is configured)",
-    api_key_warn: "The key proves you own the daemon, so first-run setup cannot be claimed by someone else on the network. It lives in the config (api_token) or /root/.slskrd_api_token; the browser does not store it.",
-    err_password_short_soulseek: "the Soulseek password is shorter than 8 characters — set a separate web password instead",
-    use_soulseek_password: "use the Soulseek password",
-    soulseek_warn: "The web password becomes the same secret as the Soulseek account: one leak exposes both.",
-    auth_setup_title: "First-run setup", auth_login_title: "Sign in",
-    auth_setup_hint: "Create the web admin. The Soulseek login and the API key stay separate secrets.",
-    auth_login_hint: "Sign in to manage downloads.",
-    auth_submit_setup: "Create and sign in", auth_submit_login: "Sign in",
-    err_password_mismatch: "passwords do not match",
-    err_password_short: "password is shorter than 8 characters",
+    label_user: "Username", label_password: "Password",
+    auth_login_title: "Sign in",
+    auth_login_hint: "The username and password come from the config (web_username / web_password), like slskd.",
+    auth_submit_login: "Sign in",
     err_bad_credentials: "wrong username or password",
     err_throttled: "too many attempts — wait {secs} s",
-    err_setup_requires_token: "first-run setup needs the API key from the config — open the UI in a browser that already has it, or set the password over SSH",
-    err_already_configured: "web admin is already configured",
+    err_web_login_disabled: "web sign-in is off: no web_password in the config",
     err_unauthorized: "session expired — sign in again",
     err_unknown: "unknown error",
     signed_in: "signed in as {user}",
@@ -650,56 +621,33 @@ const authTitle = document.getElementById("auth-title");
 const authHint = document.getElementById("auth-hint");
 const authUser = document.getElementById("auth-user");
 const authPass = document.getElementById("auth-pass");
-const authPass2 = document.getElementById("auth-pass2");
-const authRepeatRow = document.getElementById("auth-repeat-row");
-const authTokenRow = document.getElementById("auth-token-row");
-const authToken = document.getElementById("auth-token");
-const authTokenWarn = document.getElementById("auth-token-warn");
-const authSoulseekRow = document.getElementById("auth-soulseek-row");
-const authSoulseek = document.getElementById("auth-soulseek");
-const authSoulseekWarn = document.getElementById("auth-soulseek-warn");
 const authError = document.getElementById("auth-error");
 const authSubmit = document.getElementById("auth-submit");
 const appHeader = document.getElementById("app-header");
 const appMain = document.getElementById("app-main");
 const whoLabel = document.getElementById("who");
 
-let authState = { configured: false, authenticated: false };
+let authState = { authenticated: false };
 let legacyToken = localStorage.getItem("slskrd-token") || "";
 let appRunning = false;
 
 function renderAuthTexts() {
-  const setup = !authState.configured;
-  authTitle.textContent = t(setup ? "auth_setup_title" : "auth_login_title");
-  authHint.textContent = t(setup ? "auth_setup_hint" : "auth_login_hint");
-  authSubmit.textContent = t(setup ? "auth_submit_setup" : "auth_submit_login");
-  authPass.autocomplete = setup ? "new-password" : "current-password";
-  authRepeatRow.hidden = !setup;
-  authSoulseekRow.hidden = !setup;
-  authTokenRow.hidden = !setup;
-  authTokenWarn.hidden = !setup;
-  if (!setup) {
-    authSoulseek.checked = false;
-    authPass.disabled = false;
-    authPass2.disabled = false;
-  }
-  authSoulseekWarn.hidden = !(setup && authSoulseek.checked);
+  authTitle.textContent = t("auth_login_title");
+  authHint.textContent = t("auth_login_hint");
+  authSubmit.textContent = t("auth_submit_login");
+  authPass.autocomplete = "current-password";
   applyTheme();
 }
 
 function showAuth(state) {
-  authState = state || { configured: true, authenticated: false };
+  authState = state || { authenticated: false };
   appRunning = false;
   appHeader.hidden = true;
   appMain.hidden = true;
   authBox.hidden = false;
   authError.hidden = true;
-  if (!authState.configured) {
-    if (!authUser.value && authState.suggested_username) authUser.value = authState.suggested_username;
-    authUser.placeholder = authState.suggested_username || "";
-    // Старый localStorage-ключ или уже введённый ранее — подставляем в поле.
-    if (!authToken.value) authToken.value = legacyToken || "";
-  }
+  // Логин из конфига (как у slskd): подставляем, чтобы не вспоминать.
+  if (!authUser.value && authState.suggested_username) authUser.value = authState.suggested_username;
   renderAuthTexts();
   authSubmit.disabled = false;
   authPass.focus();
@@ -716,52 +664,27 @@ function showAuthError(message) {
   authError.textContent = message || "";
 }
 
-authSoulseek.addEventListener("change", () => {
-  authSoulseekWarn.hidden = !authSoulseek.checked;
-  authPass.disabled = authSoulseek.checked;
-  authPass2.disabled = authSoulseek.checked;
-});
-
 authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   showAuthError("");
-  const setup = !authState.configured;
   const user = authUser.value.trim();
   const password = authPass.value;
   authSubmit.disabled = true;
   try {
-    if (setup) {
-      if (!authSoulseek.checked) {
-        if (password !== authPass2.value) throw new Error(t("err_password_mismatch"));
-        if ([...password].length < 8) throw new Error(t("err_password_short"));
-      }
-      await api("/api/setup", {
-        method: "POST",
-        bearer: authToken.value.trim() || legacyToken || undefined,
-        body: JSON.stringify({ username: user, password, use_soulseek_password: authSoulseek.checked }),
-      });
-    } else {
-      await api("/api/login", {
-        method: "POST",
-        body: JSON.stringify({ username: user, password }),
-      });
-    }
+    await api("/api/login", {
+      method: "POST",
+      body: JSON.stringify({ username: user, password }),
+    });
     localStorage.removeItem("slskrd-token");
     legacyToken = "";
-    authToken.value = "";
     authPass.value = "";
-    authPass2.value = "";
-    startApp({ configured: true, authenticated: true, username: user });
+    startApp({ authenticated: true, username: user });
   } catch (err) {
-    const code = err && err.status;
-    let message = (err && err.message && !/^HTTP \d+$/.test(err.message)) ? err.message : "";
-    if (!message) {
-      if (code === 401) message = setup ? t("err_setup_requires_token") : t("err_bad_credentials");
-      else if (err && err.code === "password_too_short" && setup && authSoulseek.checked) message = t("err_password_short_soulseek");
-      else if (code === 429) message = failText(err);
-      else if (code === 409) message = t("err_already_configured");
-      else message = failText(err);
-    }
+    let message = "";
+    if (err && err.status === 401) message = t("err_bad_credentials");
+    else if (err && err.status === 429) message = failText(err);
+    else if (err && err.code === "web_login_disabled") message = t("err_web_login_disabled");
+    else message = (err && err.detail) || failText(err);
     showAuthError(message);
   } finally {
     authSubmit.disabled = false;
@@ -781,7 +704,7 @@ async function logout() {
   try { await api("/api/logout", { method: "POST" }); } catch (_) {}
   appRunning = false;
   lastStatus = null; lastList = null; lastUploads = null; lastSearchPayload = null;
-  authState = { configured: true, authenticated: false };
+  authState = { authenticated: false };
   authPass.value = "";
   showAuth(authState);
 }
@@ -1567,7 +1490,7 @@ async function tick() {
       if (e && e.status === 401) {
         // Сессия истекла или демон перезапущен: сессии живут в памяти.
         appRunning = false;
-        const state = await api("/api/session").catch(() => ({ configured: true, authenticated: false }));
+        const state = await api("/api/session").catch(() => ({ authenticated: false }));
         if (!state.authenticated) { showAuth(state); return; }
         appRunning = true;
       } else {
@@ -1624,12 +1547,12 @@ async function boot() {
     authState = state;
     // Старые установки: ключ из localStorage одноразово меняется на сессию
     // и удаляется — в JS-доступном хранилище секрет больше не живёт.
-    if (legacyToken && state.configured && !state.authenticated) {
+    if (legacyToken && !state.authenticated) {
       try {
         await api("/api/login", { method: "POST", body: JSON.stringify({ token: legacyToken }) });
         localStorage.removeItem("slskrd-token");
         legacyToken = "";
-        startApp({ configured: true, authenticated: true, username: state.username });
+        startApp({ authenticated: true, username: state.username });
         return;
       } catch (_) {
         localStorage.removeItem("slskrd-token");
@@ -1639,7 +1562,7 @@ async function boot() {
     if (state.authenticated) startApp(state);
     else showAuth(state);
   } catch (err) {
-    showAuth({ configured: true, authenticated: false });
+    showAuth({ authenticated: false });
     showAuthError(failText(err));
   }
 }
