@@ -53,6 +53,17 @@ pub struct Config {
     /// тот же каталог).
     #[serde(default)]
     pub v0_download_dir: String,
+    /// HTTPS-адрес веб-морды (например `0.0.0.0:5031`). Пусто — только HTTP:
+    /// TLS может терминировать Tailscale/обратный прокси. Если задан, нужны
+    /// `https_cert` и `https_key` (PEM), иначе демон откажется стартовать.
+    #[serde(default)]
+    pub https_bind: String,
+    /// PEM-сертификат (цепочка) для HTTPS.
+    #[serde(default)]
+    pub https_cert: String,
+    /// PEM-ключ для HTTPS.
+    #[serde(default)]
+    pub https_key: String,
     /// Логин веб-морды. Пусто — берётся логин Soulseek (`username`), как в
     /// slskd: одни и те же поля конфига, без мастера настройки.
     #[serde(default)]
@@ -196,5 +207,42 @@ impl Config {
             download_dir: &self.download_dir,
             max_active_downloads: self.max_active_downloads,
         }
+    }
+}
+
+#[cfg(test)]
+mod https_config_tests {
+    use super::*;
+
+    fn write_config(name: &str, body: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "slskrd-{name}-{}-{}.toml",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn https_bind_without_certificate_is_refused() {
+        let path = write_config(
+            "tls",
+            "username = \"u\"\npassword = \"p\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"127.0.0.1:5031\"\n",
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("https_cert"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn https_bind_with_cert_and_key_is_accepted() {
+        let path = write_config(
+            "tls-ok",
+            "username = \"u\"\npassword = \"p\"\nhttps_bind = \"127.0.0.1:5031\"\nhttps_cert = \"/tmp/c.pem\"\nhttps_key = \"/tmp/k.pem\"\n",
+        );
+        let config = Config::load(&path).expect("конфиг с TLS принимается");
+        assert_eq!(config.https_bind, "127.0.0.1:5031");
+        std::fs::remove_file(path).ok();
     }
 }

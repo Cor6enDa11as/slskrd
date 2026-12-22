@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::engine::{self, Engine};
 use crate::webauth::{CredentialsError, LoginError};
+use axum::extract::ConnectInfo;
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
@@ -24,6 +25,7 @@ use slskrd::state::{
     SlskdSearchFile, SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile,
     SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
+use std::net::SocketAddr;
 
 /// Безопасная часть конфигурации для страницы «Настройки»: без секретов,
 /// только «есть/нет» и пути.
@@ -41,7 +43,9 @@ pub struct SettingsInfo {
 #[derive(Clone)]
 pub(crate) struct ApiState {
     engine: Arc<Engine>,
-    token: Option<String>,
+    /// Действующий API-ключ. Меняется на лету («Настройки» → перегенерация),
+    /// поэтому за RwLock, а не копией на старте.
+    token: Arc<std::sync::RwLock<Option<String>>>,
     /// Админ веб-морды: argon2id-пароль, сессии в памяти, мастер первого
     /// запуска. Отдельная сущность от API-ключа и от аккаунта Soulseek.
     web: Arc<crate::webauth::WebAuth>,
@@ -65,7 +69,7 @@ pub(crate) mod folder_test_seams {
     pub(crate) fn folder_test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            token: None,
+            token: Arc::new(std::sync::RwLock::new(None)),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -125,7 +129,7 @@ pub(crate) mod queue_test_seams {
     fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            token: None,
+            token: Arc::new(std::sync::RwLock::new(None)),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -182,7 +186,7 @@ pub(crate) mod peer_test_seams {
     fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            token: None,
+            token: Arc::new(std::sync::RwLock::new(None)),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -256,7 +260,7 @@ pub(crate) async fn lifecycle_test_request(
 ) -> Response {
     let state = State(ApiState {
         engine,
-        token: None,
+        token: Arc::new(std::sync::RwLock::new(None)),
         web: crate::api::test_web(),
         settings: crate::api::test_settings(),
         v0: new_v0_state(),
@@ -294,7 +298,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
     status(
         State(ApiState {
             engine,
-            token: None,
+            token: Arc::new(std::sync::RwLock::new(None)),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: new_v0_state(),
@@ -332,7 +336,8 @@ pub fn router(
     // Токен для ворот — отдельная Arc-копия: слой захватывает clone, а сам
     // `token` уходит в state. Хендлерам оставлен `authorized` второй линией;
     // сверяют через общий credential_ok, так что правила не разъезжаются.
-    let gate_token: Option<Arc<String>> = token.clone().map(Arc::new);
+    let token = Arc::new(std::sync::RwLock::new(token));
+    let gate_token = token.clone();
     let gate_web = web.clone();
     let state = ApiState {
         engine,
@@ -382,6 +387,8 @@ pub fn router(
         .route("/api/metrics", get(metrics))
         .route("/api/settings", get(api_settings))
         .route("/api/credentials", post(change_credentials))
+        .route("/api/apikey", get(get_api_key))
+        .route("/api/apikey/rotate", post(rotate_api_key))
         .route("/api/fetch", post(fetch))
         .route("/api/users/:name/folders", get(user_folders))
         .route(
@@ -431,6 +438,7 @@ pub fn router(
         .route("/healthz", get(healthz))
         .merge(public_api)
         .merge(protected)
+        .layer(axum::middleware::from_fn(security_headers))
 }
 
 /// Проверка предъявленного секрета (Bearer или x-api-key) против ожидаемого.
@@ -475,11 +483,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn token_snapshot(state: &ApiState) -> Option<String> {
+    state.token.read().ok().and_then(|token| token.clone())
+}
+
+/// Предъявленный секрет (Bearer/X-Api-Key) совпадает с текущим ключом.
+fn token_matches(state: &ApiState, headers: &HeaderMap) -> bool {
+    token_snapshot(state).is_some_and(|expected| credential_ok(headers, &expected))
+}
+
 fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
-    state
-        .token
-        .as_deref()
-        .is_none_or(|expected| credential_ok(headers, expected))
+    token_snapshot(state).is_none()
+        || token_matches(state, headers)
         || session_cookie_ok(&state.web, headers)
 }
 
@@ -573,10 +588,13 @@ async fn change_credentials(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    match state
-        .web
-        .change_credentials(&body.current_password, &body.username, &body.password)
-    {
+    let keep = session_cookie(&headers);
+    match state.web.change_credentials(
+        &body.current_password,
+        &body.username,
+        &body.password,
+        keep.as_deref(),
+    ) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(CredentialsError::BadCurrent) => (
             StatusCode::UNAUTHORIZED,
@@ -607,6 +625,49 @@ async fn change_credentials(
     }
 }
 
+/// Действующий API-ключ для машин. Отдаётся только авторизованной сессии или
+/// по самому ключу: он и так лежит в конфиге/файле 0600.
+async fn get_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let mut response = Json(json!({ "apiKey": token_snapshot(&state) })).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().unwrap(),
+    );
+    response
+}
+
+/// Перегенерация API-ключа: новый 32-символьный токен пишется в
+/// `<state_dir>/api_token` (0600) и действует сразу; старый умирает. Soulbeet и
+/// MCP после этого нужно обновить — им вернётся 401.
+async fn rotate_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    let path = std::path::Path::new(&state.settings.state_dir).join("api_token");
+    if let Err(error) = crate::webauth::write_private_file(&path, &key) {
+        tracing::error!(event = "api_key.persist_failed", error = %error);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("не удалось сохранить ключ: {error}") })),
+        )
+            .into_response();
+    }
+    if let Ok(mut token) = state.token.write() {
+        *token = Some(key.clone());
+    }
+    tracing::warn!(event = "api_key.rotated", path = %path.display(), "API-ключ перегенерён");
+    let mut response = Json(json!({ "apiKey": key })).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().unwrap(),
+    );
+    response
+}
+
 /// Read-only «Настройки»: версия, аптайм, логин Soulseek без пароля, пути и
 /// состояние API-ключа. Секретов не отдаёт.
 async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -631,20 +692,23 @@ async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Resp
 
 async fn web_login(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     _headers: HeaderMap,
     Json(body): Json<WebLoginRequest>,
 ) -> Response {
     let token_given = body.token.trim();
     let session = if !token_given.is_empty() {
         // Тот же уровень доступа, что и раньше: ключ давал полный API.
-        match state.token.as_deref() {
+        match token_snapshot(&state) {
             Some(expected) if constant_time_eq(token_given.as_bytes(), expected.as_bytes()) => {
                 state.web.session_for_api_key_holder()
             }
             _ => Err(LoginError::BadCredentials),
         }
     } else {
-        state.web.login(&body.username, &body.password)
+        state
+            .web
+            .login(Some(peer.ip()), &body.username, &body.password)
     };
     match session {
         Ok(id) => session_created(id.as_str()),
@@ -684,14 +748,15 @@ async fn web_logout(State(state): State<ApiState>, headers: HeaderMap) -> Respon
 /// (ревью v3, №10: экстракторы axum выполняются раньше тела хендлера,
 /// где сидела прежняя проверка).
 async fn token_gate(
-    expected: Option<Arc<String>>,
+    expected: Arc<std::sync::RwLock<Option<String>>>,
     web: Arc<crate::webauth::WebAuth>,
     req: Request,
     next: Next,
 ) -> Response {
-    if let Some(expected) = expected.as_deref() {
+    let current = expected.read().ok().and_then(|token| token.clone());
+    if let Some(current) = current {
         let headers = req.headers();
-        if !credential_ok(headers, expected) && !session_cookie_ok(&web, headers) {
+        if !credential_ok(headers, &current) && !session_cookie_ok(&web, headers) {
             return unauthorized();
         }
     }
@@ -715,6 +780,33 @@ fn persistence_failure(error: &str) -> Option<Response> {
         )
             .into_response(),
     )
+}
+
+/// Заголовки безопасности на всех ответах: запрет внешних скриптов и фреймов,
+/// `no-store` для чувствительных маршрутов. CSP допускает inline-скрипты, потому
+/// что вся морда — один встроенный файл без внешних ресурсов.
+async fn security_headers(req: Request, next: Next) -> Response {
+    const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+    let path = req.uri().path().to_owned();
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert("content-security-policy", CSP.parse().unwrap());
+    headers.insert("x-frame-options", "DENY".parse().unwrap());
+    headers.insert("x-content-type-options", "nosniff".parse().unwrap());
+    headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+    if path.starts_with("/api/session")
+        || path.starts_with("/api/login")
+        || path.starts_with("/api/credentials")
+        || path.starts_with("/api/apikey")
+    {
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            "no-store".parse().unwrap(),
+        );
+    }
+    response
 }
 
 fn unauthorized() -> Response {
@@ -4192,7 +4284,7 @@ mod token_gate_tests {
     fn gated_with(expected: Option<&str>, web: Arc<crate::webauth::WebAuth>) -> Router {
         // Простейший роут с ТРЕБУЮЩИМ телом: сорвавшись раньше ворот, Json
         // экстрактор вернул бы 422 вместо 401.
-        let expected = expected.map(str::to_owned).map(Arc::new);
+        let expected = Arc::new(std::sync::RwLock::new(expected.map(str::to_owned)));
         Router::new()
             .route("/j", post(|_: Json<FolderOrderRequest>| async { "ok" }))
             .layer(axum::middleware::from_fn(

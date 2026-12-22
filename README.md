@@ -473,6 +473,14 @@ repository unit's example value is 256; adjust it for your workload).
 - `web_username`/`web_password` (or `SLSKRD_WEB_USERNAME`/`SLSKRD_WEB_PASSWORD`) still
   work as an initial override for scripted installs; once credentials are changed in the
   UI, the stored hash wins.
+- **HTTPS** is optional and off by default: set `https_bind` (for example
+  `0.0.0.0:5031`) plus `https_cert`/`https_key` (PEM) and the daemon serves both
+  listeners — plain HTTP on `http_bind`, TLS on `https_bind`. A missing certificate with a
+  set `https_bind` is a startup error, not a silent downgrade. When TLS is already
+  terminated by Tailscale, nginx or Caddy, leave `https_bind` empty.
+- **Forgot the password?** `sudo slskrd reset-password /etc/slskrd/slskrd.toml` writes a
+  one-time password for `admin` (hashed, 0600) and prints it once to stdout; restart the
+  daemon and change it in Settings. Nothing is emailed, no recovery questions.
 - Sign-in returns an `HttpOnly`, `SameSite=Strict` session cookie (30 days, in memory:
   a daemon restart asks again). Failed attempts are throttled with a growing pause.
 - API clients (Soulbeet, MCP, scripts) keep using the bearer token / `X-API-Key`

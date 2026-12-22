@@ -92,6 +92,7 @@
   .auth-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 2px; }
   .auth-foot .theme-btn { padding: 5px 9px; }
   .auth-card .primary { width: 100%; padding: 10px 14px; }
+  .auth-forgot { margin: 0; color: var(--faint); font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
 
   .meta { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; min-height: 18px; }
   .meta.bad { color: var(--bad); font-weight: 600; }
@@ -180,6 +181,8 @@
   .info-table td { border-bottom: 1px solid var(--line); padding: 7px 4px; vertical-align: top; }
   .info-table td:first-child { color: var(--muted); width: 40%; }
   .info-table tr:last-child td { border-bottom: 0; }
+  .apikey-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .apikey-row input { flex: 1 1 240px; min-width: 160px; font-family: ui-monospace, monospace; }
   .errline { color: var(--bad); font-size: 12px; margin-top: 2px; }
 
   #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column;
@@ -216,6 +219,7 @@
     </label>
     <div class="errline" id="auth-error" hidden></div>
     <button class="primary" type="submit" id="auth-submit"></button>
+    <p class="auth-forgot" data-i18n="forgot_hint"></p>
     <div class="auth-foot">
       <button type="button" class="theme-btn" data-act="lang">EN</button>
       <button type="button" class="theme-btn" data-act="theme" title="">◐</button>
@@ -353,6 +357,18 @@
     </div>
 
     <div class="panel">
+      <h2 data-i18n="api_key_title"></h2>
+      <p class="meta" data-i18n="api_key_note"></p>
+      <div class="apikey-row">
+        <input id="apikey-value" type="text" readonly value="" data-i18n-ph="api_key_hidden">
+        <button type="button" class="ghost" id="apikey-reveal" data-i18n="reveal"></button>
+        <button type="button" class="ghost" id="apikey-copy" data-i18n="copy"></button>
+        <button type="button" class="ghost danger" id="apikey-rotate" data-i18n="rotate"></button>
+      </div>
+      <div class="errline" id="apikey-error" hidden></div>
+    </div>
+
+    <div class="panel">
       <h2 data-i18n="info_title"></h2>
       <table class="info-table"><tbody>
         <tr><td data-i18n="info_version"></td><td class="mono" id="s-version">—</td></tr>
@@ -401,6 +417,13 @@ const I18N = {
     info_listen_port: "Порт прослушивания", info_http_bind: "HTTP-адрес",
     info_share_dirs: "Расшаренных папок", info_api_key: "API-ключ",
     api_key_set: "задан", api_key_unset: "не задан",
+    api_key_title: "API-ключ (Soulbeet, MCP, скрипты)",
+    api_key_note: "Ключ показан только этой сессии. После перегенерации старый умирает сразу — обновите его в Soulbeet и MCP-сервере, иначе они получат 401.",
+    api_key_hidden: "скрыт — нажмите «Показать»",
+    reveal: "Показать", copy: "Копировать", rotate: "Перегенерировать",
+    copied: "ключ скопирован", copy_manual: "браузер не дал доступ к буферу — скопируйте вручную",
+    rotate_confirm: "Выпустить новый API-ключ? Старый перестанет работать немедленно, Soulbeet и MCP нужно будет обновить.",
+    rotated_warning: "новый API-ключ выпущен — обновите Soulbeet и MCP",
     logout: "Выйти",
     loading: "загрузка…",
     filter_all_opt: "все статусы", filter_ph: "фильтр: путь или пир", active_first: "активные первыми",
@@ -444,6 +467,7 @@ const I18N = {
     auth_login_title: "Вход",
     auth_login_hint: "При первом запуске — admin/admin; сменить можно в «Настройках».",
     auth_submit_login: "Войти",
+    forgot_hint: "Забыли пароль? На сервере: sudo slskrd reset-password /etc/slskrd/slskrd.toml — напечатает временный пароль, затем смените его в «Настройках».",
     err_bad_credentials: "неверный логин или пароль",
     err_throttled: "слишком много попыток — подождите {secs} с",
     err_web_login_disabled: "вход в веб-морду выключен: в конфиге нет пароля (web_password)",
@@ -503,6 +527,13 @@ const I18N = {
     info_listen_port: "Listen port", info_http_bind: "HTTP bind",
     info_share_dirs: "Shared folders", info_api_key: "API key",
     api_key_set: "set", api_key_unset: "not set",
+    api_key_title: "API key (Soulbeet, MCP, scripts)",
+    api_key_note: "The key is shown to this session only. Rotating kills the old one immediately — update it in Soulbeet and the MCP server or they will get 401.",
+    api_key_hidden: "hidden — press Reveal",
+    reveal: "Reveal", copy: "Copy", rotate: "Rotate",
+    copied: "key copied", copy_manual: "the browser blocked clipboard access — copy manually",
+    rotate_confirm: "Issue a new API key? The old one stops working immediately and Soulbeet/MCP must be updated.",
+    rotated_warning: "new API key issued — update Soulbeet and MCP",
     logout: "Log out",
     loading: "loading…",
     filter_all_opt: "all statuses", filter_ph: "filter: path or peer", active_first: "active first",
@@ -546,6 +577,7 @@ const I18N = {
     auth_login_title: "Sign in",
     auth_login_hint: "First run uses admin/admin; change it in Settings.",
     auth_submit_login: "Sign in",
+    forgot_hint: "Forgot the password? On the server: sudo slskrd reset-password /etc/slskrd/slskrd.toml — prints a temporary password; change it in Settings afterwards.",
     err_bad_credentials: "wrong username or password",
     err_throttled: "too many attempts — wait {secs} s",
     err_web_login_disabled: "web sign-in is off: no web_password in the config",
@@ -1561,6 +1593,7 @@ async function loadSettings() {
     document.getElementById("s-share-dirs").textContent = s.share_dirs ?? "—";
     document.getElementById("s-api-key").textContent = s.api_key_set ? t("api_key_set") : t("api_key_unset");
     if (!credUser.value) credUser.value = s.web_username || "";
+    apikeyValue.value = "";
     showDefaultBanner(!!s.default_password);
   } catch (err) {
     document.getElementById("s-version").textContent = failText(err);
@@ -1607,6 +1640,46 @@ credForm.addEventListener("submit", async (e) => {
       : (err && err.detail) || failText(err);
   } finally {
     credSubmit.disabled = false;
+  }
+});
+
+// ---------- API-ключ ----------
+const apikeyValue = document.getElementById("apikey-value");
+const apikeyError = document.getElementById("apikey-error");
+
+document.getElementById("apikey-reveal").addEventListener("click", async () => {
+  apikeyError.hidden = true;
+  try {
+    const r = await api("/api/apikey");
+    apikeyValue.value = r.apiKey || t("api_key_unset");
+  } catch (err) {
+    apikeyError.hidden = false;
+    apikeyError.textContent = failText(err);
+  }
+});
+
+document.getElementById("apikey-copy").addEventListener("click", async () => {
+  if (!apikeyValue.value) return;
+  try {
+    await navigator.clipboard.writeText(apikeyValue.value);
+    toast(t("copied"), "ok");
+  } catch (_) {
+    apikeyValue.select();
+    toast(t("copy_manual"), "bad");
+  }
+});
+
+document.getElementById("apikey-rotate").addEventListener("click", async () => {
+  if (!confirm(t("rotate_confirm"))) return;
+  apikeyError.hidden = true;
+  try {
+    const r = await api("/api/apikey/rotate", { method: "POST" });
+    apikeyValue.value = r.apiKey || "";
+    toast(t("rotated_warning"), "ok");
+    loadSettings();
+  } catch (err) {
+    apikeyError.hidden = false;
+    apikeyError.textContent = failText(err);
   }
 });
 
