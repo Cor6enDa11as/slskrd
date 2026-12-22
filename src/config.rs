@@ -128,6 +128,21 @@ impl Config {
         }
         // Токен можно задать переменной окружения — так он не попадает в
         // конфиг (важно для контейнеров: конфиг монтируется, секрет — в env).
+        // Веб-креды — тоже из окружения: пароль не попадает в файл конфига.
+        if config.web_username.trim().is_empty() {
+            if let Ok(name) = std::env::var("SLSKRD_WEB_USERNAME") {
+                if !name.trim().is_empty() {
+                    config.web_username = name;
+                }
+            }
+        }
+        if config.web_password.trim().is_empty() {
+            if let Ok(password) = std::env::var("SLSKRD_WEB_PASSWORD") {
+                if !password.trim().is_empty() {
+                    config.web_password = password;
+                }
+            }
+        }
         if config.api_token.trim().is_empty() {
             if let Ok(token) = std::env::var("SLSKRD_API_TOKEN") {
                 if !token.trim().is_empty() {
