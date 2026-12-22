@@ -465,16 +465,16 @@ repository unit's example value is 256; adjust it for your workload).
 - **Binding to a non-loopback address without `api_token` is refused at startup.**
 - Put the Soulseek password and API token in the environment, not world-readable files;
   `deploy/install.sh` writes `/etc/slskrd/env` with mode `0600`.
-- The web UI asks for a username and password, the way slskd does: set
-  `web_username`/`web_password` in the config or `SLSKRD_WEB_USERNAME`/
-  `SLSKRD_WEB_PASSWORD` in the environment (recommended — the secret stays out of the
-  file). `web_username` defaults to the Soulseek username; the API key stays a separate
-  secret for machines. There is no public sign-up and no first-run wizard: if no web
-  password is configured, the daemon generates one at startup and writes it to
-  `<state_dir>/web_password` (mode `0600`), so the page is never open to the network.
-- Sign-in returns an `HttpOnly`, `SameSite=Strict` session cookie; sessions live in
-  memory and expire after 30 days, so a daemon restart asks for the password again.
-  Failed attempts are throttled with a growing pause.
+- The web UI **starts with `admin`/`admin`**, the same first-run pair slskd ships:
+  sign in and change the username and password on the **Settings** tab. Until you do, the
+  UI shows a red warning and the daemon logs one at startup — anyone who can reach the
+  daemon could open it. Changed credentials are stored as an `argon2id` hash in
+  `<state_dir>/web_auth.json` (mode `0600`); no plaintext password is written.
+- `web_username`/`web_password` (or `SLSKRD_WEB_USERNAME`/`SLSKRD_WEB_PASSWORD`) still
+  work as an initial override for scripted installs; once credentials are changed in the
+  UI, the stored hash wins.
+- Sign-in returns an `HttpOnly`, `SameSite=Strict` session cookie (30 days, in memory:
+  a daemon restart asks again). Failed attempts are throttled with a growing pause.
 - API clients (Soulbeet, MCP, scripts) keep using the bearer token / `X-API-Key`
   unchanged; `/api/session`, `/api/login`, `/api/logout` and `/api/setup` are the only
   unauthenticated endpoints (setup additionally requires the API key, see above).

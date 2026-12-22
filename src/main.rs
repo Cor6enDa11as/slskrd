@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::field::{Field, Visit};
 use tracing::subscriber::Subscriber;
 use tracing::Event;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::fmt::format::{self, FormatEvent, FormatFields};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
@@ -163,12 +163,24 @@ async fn main() {
         web_username,
         &config.web_password,
     ));
-    info!(
-        event = "web_auth.ready",
-        user = %web_auth.username(),
-        "вход в веб-морду включён (логин из конфига)"
-    );
-    let app = api::router(engine.clone(), api_token, web_auth);
+    info!(event = "web_auth.ready", user = %web_auth.username(), "вход в веб-морду включён");
+    if web_auth.is_default_password() {
+        // Не молчим: admin/admin — только для первого входа, меняется в «Настройках».
+        warn!(
+            event = "web_auth.default_password",
+            "вход в веб-морду — стандартная пара admin/admin; смените логин и пароль в «Настройках»"
+        );
+    }
+    let settings = Arc::new(api::SettingsInfo {
+        soulseek_username: config.username.clone(),
+        download_dir: config.download_dir.clone(),
+        state_dir: config.state_dir.clone(),
+        listen_port: config.listen_port,
+        http_bind: config.http_bind.clone(),
+        share_dirs: config.share_dirs.len(),
+        api_key_set: !config.api_token.trim().is_empty(),
+    });
+    let app = api::router(engine.clone(), api_token, web_auth, settings);
     let bind = config.http_bind.clone();
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(listener) => listener,

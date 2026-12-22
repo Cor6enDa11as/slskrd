@@ -59,6 +59,7 @@
   .theme-btn { border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
     border-radius: 10px; padding: 7px 10px; cursor: pointer; transition: .15s ease; }
   .theme-btn:hover { color: var(--text); }
+  .warn-btn { color: var(--warn); border-color: var(--warn); }
   .who { color: var(--faint); font-size: 12px; }
 
   main { max-width: 1080px; margin: 0 auto; padding: 20px; }
@@ -174,6 +175,11 @@
   .pct { color: var(--muted); font-size: 11.5px; margin-top: 3px; white-space: nowrap; }
 
   .empty { color: var(--faint); padding: 28px 0; text-align: center; }
+  .cred-form { display: grid; gap: 10px; max-width: 360px; }
+  .cred-form .primary { justify-self: start; }
+  .info-table td { border-bottom: 1px solid var(--line); padding: 7px 4px; vertical-align: top; }
+  .info-table td:first-child { color: var(--muted); width: 40%; }
+  .info-table tr:last-child td { border-bottom: 0; }
   .errline { color: var(--bad); font-size: 12px; margin-top: 2px; }
 
   #toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column;
@@ -225,7 +231,9 @@
     <button data-tab="uploads" data-i18n="tab_uploads"></button>
     <button data-tab="search" data-i18n="tab_search"></button>
     <button data-tab="peers" data-i18n="tab_peers"></button>
+    <button data-tab="settings" data-i18n="tab_settings"></button>
   </nav>
+  <button class="theme-btn warn-btn" id="default-banner" hidden data-i18n="default_pass_short"></button>
   <span class="who" id="who"></span>
   <button class="theme-btn" data-act="lang" title="RU / EN">EN</button>
   <button class="theme-btn" data-act="theme" title="">◐</button>
@@ -316,6 +324,50 @@
       <div class="empty" id="peers-empty" hidden data-i18n="empty_peers"></div>
     </div>
   </section>
+
+  <!-- НАСТРОЙКИ -->
+  <section id="tab-settings" class="tab-page" hidden>
+    <div class="panel" id="default-pass-banner" hidden>
+      <h2 data-i18n="security_title"></h2>
+      <p class="meta" data-i18n="default_pass_warning"></p>
+    </div>
+
+    <div class="panel">
+      <h2 data-i18n="credentials_title"></h2>
+      <form id="cred-form" class="cred-form">
+        <label class="field"><span data-i18n="label_current_password"></span>
+          <input id="cred-current" type="password" autocomplete="current-password">
+        </label>
+        <label class="field"><span data-i18n="label_new_login"></span>
+          <input id="cred-user" type="text" autocomplete="username" autocapitalize="off" spellcheck="false">
+        </label>
+        <label class="field"><span data-i18n="label_new_password"></span>
+          <input id="cred-pass" type="password" autocomplete="new-password">
+        </label>
+        <label class="field"><span data-i18n="label_repeat"></span>
+          <input id="cred-pass2" type="password" autocomplete="new-password">
+        </label>
+        <div class="errline" id="cred-error" hidden></div>
+        <button class="primary" type="submit" id="cred-submit" data-i18n="save_credentials"></button>
+      </form>
+    </div>
+
+    <div class="panel">
+      <h2 data-i18n="info_title"></h2>
+      <table class="info-table"><tbody>
+        <tr><td data-i18n="info_version"></td><td class="mono" id="s-version">—</td></tr>
+        <tr><td data-i18n="chip_uptime"></td><td class="mono" id="s-uptime">—</td></tr>
+        <tr><td data-i18n="info_web_login"></td><td class="mono" id="s-web-user">—</td></tr>
+        <tr><td data-i18n="info_soulseek_login"></td><td class="mono" id="s-soulseek-user">—</td></tr>
+        <tr><td data-i18n="info_download_dir"></td><td class="mono" id="s-download-dir">—</td></tr>
+        <tr><td data-i18n="info_state_dir"></td><td class="mono" id="s-state-dir">—</td></tr>
+        <tr><td data-i18n="info_listen_port"></td><td class="mono" id="s-listen-port">—</td></tr>
+        <tr><td data-i18n="info_http_bind"></td><td class="mono" id="s-http-bind">—</td></tr>
+        <tr><td data-i18n="info_share_dirs"></td><td class="mono" id="s-share-dirs">—</td></tr>
+        <tr><td data-i18n="info_api_key"></td><td class="mono" id="s-api-key">—</td></tr>
+      </tbody></table>
+    </div>
+  </section>
 </main>
 
 <div id="toasts"></div>
@@ -329,6 +381,26 @@
 const I18N = {
   ru: {
     tab_downloads: "Загрузки", tab_uploads: "Отдача", tab_search: "Поиск", tab_peers: "Пиры",
+    tab_settings: "Настройки",
+    security_title: "Безопасность",
+    default_pass_warning: "Вы вошли со стандартной парой admin/admin. Пока пароль не сменён, морду может открыть любой, кто дотянется до демона: задайте свой логин и пароль ниже.",
+    default_pass_short: "admin/admin — сменить",
+    credentials_title: "Логин и пароль веб-морды",
+    label_current_password: "Текущий пароль",
+    label_new_login: "Новый логин",
+    label_new_password: "Новый пароль (от 8 символов)",
+    label_repeat: "Повторите пароль",
+    save_credentials: "Сохранить",
+    credentials_saved: "логин и пароль обновлены",
+    err_password_mismatch: "пароли не совпадают",
+    err_password_short: "пароль короче 8 символов",
+    err_bad_current_password: "текущий пароль неверен",
+    info_title: "О сервисе",
+    info_version: "Версия", info_web_login: "Вход в морду", info_soulseek_login: "Логин Soulseek",
+    info_download_dir: "Каталог загрузок", info_state_dir: "Каталог состояния",
+    info_listen_port: "Порт прослушивания", info_http_bind: "HTTP-адрес",
+    info_share_dirs: "Расшаренных папок", info_api_key: "API-ключ",
+    api_key_set: "задан", api_key_unset: "не задан",
     logout: "Выйти",
     loading: "загрузка…",
     filter_all_opt: "все статусы", filter_ph: "фильтр: путь или пир", active_first: "активные первыми",
@@ -370,7 +442,7 @@ const I18N = {
     show_password: "показать пароль",
     label_user: "Логин", label_password: "Пароль",
     auth_login_title: "Вход",
-    auth_login_hint: "Логин и пароль задаются в конфиге (web_username / web_password), как в slskd.",
+    auth_login_hint: "При первом запуске — admin/admin; сменить можно в «Настройках».",
     auth_submit_login: "Войти",
     err_bad_credentials: "неверный логин или пароль",
     err_throttled: "слишком много попыток — подождите {secs} с",
@@ -411,6 +483,26 @@ const I18N = {
   },
   en: {
     tab_downloads: "Downloads", tab_uploads: "Uploads", tab_search: "Search", tab_peers: "Peers",
+    tab_settings: "Settings",
+    security_title: "Security",
+    default_pass_warning: "You are signed in with the default admin/admin pair. Until it is changed, anyone who can reach the daemon can open the UI: set your own username and password below.",
+    default_pass_short: "admin/admin — change it",
+    credentials_title: "Web username and password",
+    label_current_password: "Current password",
+    label_new_login: "New username",
+    label_new_password: "New password (8+ characters)",
+    label_repeat: "Repeat password",
+    save_credentials: "Save",
+    credentials_saved: "username and password updated",
+    err_password_mismatch: "passwords do not match",
+    err_password_short: "password is shorter than 8 characters",
+    err_bad_current_password: "the current password is wrong",
+    info_title: "About",
+    info_version: "Version", info_web_login: "Web sign-in", info_soulseek_login: "Soulseek login",
+    info_download_dir: "Download directory", info_state_dir: "State directory",
+    info_listen_port: "Listen port", info_http_bind: "HTTP bind",
+    info_share_dirs: "Shared folders", info_api_key: "API key",
+    api_key_set: "set", api_key_unset: "not set",
     logout: "Log out",
     loading: "loading…",
     filter_all_opt: "all statuses", filter_ph: "filter: path or peer", active_first: "active first",
@@ -452,7 +544,7 @@ const I18N = {
     show_password: "show password",
     label_user: "Username", label_password: "Password",
     auth_login_title: "Sign in",
-    auth_login_hint: "The username and password come from the config (web_username / web_password), like slskd.",
+    auth_login_hint: "First run uses admin/admin; change it in Settings.",
     auth_submit_login: "Sign in",
     err_bad_credentials: "wrong username or password",
     err_throttled: "too many attempts — wait {secs} s",
@@ -569,6 +661,7 @@ function applyLang() {
   if (lastUploads) renderUploads(lastUploads);
   if (lastSearchPayload) renderSearchResults(lastSearchPayload);
   if (activeTab === "peers" && appRunning) loadPeers();
+  if (activeTab === "settings" && appRunning) loadSettings();
   renderAuthTexts();
 }
 function setLang(next) {
@@ -679,6 +772,7 @@ authForm.addEventListener("submit", async (e) => {
     legacyToken = "";
     authPass.value = "";
     startApp({ authenticated: true, username: user });
+    api("/api/session").then((st) => showDefaultBanner(!!st.default_password)).catch(() => {});
   } catch (err) {
     let message = "";
     if (err && err.status === 401) message = t("err_bad_credentials");
@@ -712,7 +806,7 @@ async function logout() {
 // ---------- вкладки ----------
 let activeTab = null;
 function showTab(name) {
-  if (!["downloads", "uploads", "search", "peers"].includes(name)) name = "downloads";
+  if (!["downloads", "uploads", "search", "peers", "settings"].includes(name)) name = "downloads";
   if (activeTab === name) return; // повторный вызов (эхо от установки hash) — без новых запросов
   activeTab = name;
   document.querySelectorAll(".tab-page").forEach((s) => s.hidden = s.id !== "tab-" + name);
@@ -723,6 +817,7 @@ function showTab(name) {
   if (name === "search") document.getElementById("search-query").focus();
   if (name === "peers") loadPeers();
   if (name === "uploads") loadUploads();
+  if (name === "settings") loadSettings();
 }
 window.addEventListener("hashchange", () => { if (appRunning) showTab(location.hash.slice(1)); });
 // Навигация мышью: у кнопок нет встроенных действий, hashchange от клика не срабатывает.
@@ -1437,6 +1532,84 @@ peerRows.addEventListener("click", async (e) => {
   } catch (err) { toast(t("peer_failed", { err: failText(err) }), "bad"); }
 });
 
+// ---------- настройки ----------
+const credForm = document.getElementById("cred-form");
+const credCurrent = document.getElementById("cred-current");
+const credUser = document.getElementById("cred-user");
+const credPass = document.getElementById("cred-pass");
+const credPass2 = document.getElementById("cred-pass2");
+const credError = document.getElementById("cred-error");
+const credSubmit = document.getElementById("cred-submit");
+const defaultBanner = document.getElementById("default-banner");
+
+function showDefaultBanner(on) {
+  defaultBanner.hidden = !on;
+  document.getElementById("default-pass-banner").hidden = !on;
+}
+
+async function loadSettings() {
+  try {
+    const s = await api("/api/settings");
+    document.getElementById("s-version").textContent = s.version || "—";
+    document.getElementById("s-uptime").textContent = fmtUptime(s.uptime_seconds);
+    document.getElementById("s-web-user").textContent = s.web_username || "—";
+    document.getElementById("s-soulseek-user").textContent = s.soulseek_username || "—";
+    document.getElementById("s-download-dir").textContent = s.download_dir || "—";
+    document.getElementById("s-state-dir").textContent = s.state_dir || "—";
+    document.getElementById("s-listen-port").textContent = s.listen_port ?? "—";
+    document.getElementById("s-http-bind").textContent = s.http_bind || "—";
+    document.getElementById("s-share-dirs").textContent = s.share_dirs ?? "—";
+    document.getElementById("s-api-key").textContent = s.api_key_set ? t("api_key_set") : t("api_key_unset");
+    if (!credUser.value) credUser.value = s.web_username || "";
+    showDefaultBanner(!!s.default_password);
+  } catch (err) {
+    document.getElementById("s-version").textContent = failText(err);
+  }
+}
+
+defaultBanner.addEventListener("click", () => showTab("settings"));
+
+credForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  credError.hidden = true;
+  const password = credPass.value;
+  if (password !== credPass2.value) {
+    credError.hidden = false;
+    credError.textContent = t("err_password_mismatch");
+    return;
+  }
+  if ([...password].length < 8) {
+    credError.hidden = false;
+    credError.textContent = t("err_password_short");
+    return;
+  }
+  credSubmit.disabled = true;
+  try {
+    await api("/api/credentials", {
+      method: "POST",
+      body: JSON.stringify({
+        current_password: credCurrent.value,
+        username: credUser.value.trim(),
+        password,
+      }),
+    });
+    toast(t("credentials_saved"), "ok");
+    credCurrent.value = "";
+    credPass.value = "";
+    credPass2.value = "";
+    const s = await api("/api/session").catch(() => null);
+    if (s && s.username) whoLabel.textContent = t("signed_in", { user: s.username });
+    loadSettings();
+  } catch (err) {
+    credError.hidden = false;
+    credError.textContent = err && err.status === 401
+      ? t("err_bad_current_password")
+      : (err && err.detail) || failText(err);
+  } finally {
+    credSubmit.disabled = false;
+  }
+});
+
 // ---------- общий тик ----------
 let latest = 0;              // монотонный номер тика: устаревший ответ не перезаписывает свежий
 let lastData = "";
@@ -1559,7 +1732,7 @@ async function boot() {
         legacyToken = "";
       }
     }
-    if (state.authenticated) startApp(state);
+    if (state.authenticated) { startApp(state); showDefaultBanner(!!state.default_password); }
     else showAuth(state);
   } catch (err) {
     showAuth({ authenticated: false });

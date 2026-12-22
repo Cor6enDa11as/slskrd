@@ -516,6 +516,7 @@ mod engine {
                 engine.clone(),
                 None,
                 std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
             );
             let response = app
                 .clone()
@@ -655,6 +656,7 @@ mod engine {
                 engine.clone(),
                 None,
                 std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
             );
             let response = app
                 .oneshot(

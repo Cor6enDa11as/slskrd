@@ -229,7 +229,19 @@ mod tests {
         );
         assert!(
             INDEX.contains("suggested_username"),
-            "форма входа подставляет логин из конфига"
+            "форма входа подставляет действующий логин"
+        );
+        assert!(
+            INDEX.contains("data-tab=\"settings\"") && INDEX.contains("id=\"cred-form\""),
+            "вкладка «Настройки» со сменой логина и пароля обязательна"
+        );
+        assert!(
+            INDEX.contains("/api/credentials") && INDEX.contains("/api/settings"),
+            "UI обязан звать /api/credentials и /api/settings"
+        );
+        assert!(
+            INDEX.contains("default_password"),
+            "пока действует admin/admin, UI показывает предупреждение"
         );
         assert!(
             !INDEX.contains("/api/setup"),
