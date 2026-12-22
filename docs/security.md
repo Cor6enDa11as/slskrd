@@ -96,6 +96,6 @@ Out of scope:
 | API key leaked | Settings → rotate; update every client (401 until then) |
 | `read_only` key leaked | remove its `[api_keys.*]` block from the config, restart |
 | Web password leaked | Settings → change password (revokes all other sessions) |
-| Web password lost | `slskrd reset-password` over SSH, restart, set a new pair |
+| Web password lost | `slskrd reset-password` over SSH, sign in with the printed password, set a new pair |
 | Suspicious peer behaviour | Peers tab → ban, or `POST /api/peers/{user}/ban` |
 | Host compromised | Treat all secrets as burned: rotate the Soulseek password, API keys, web pair; restore from a backup predating the compromise |

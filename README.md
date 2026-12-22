@@ -467,7 +467,8 @@ The short version; the full model is in [docs/security.md](docs/security.md).
   (argon2id hash in `<state_dir>/web_auth.json`, 0600, cookie session 30 days in memory).
   A red banner and a startup WARN stay until it is changed.
 - Forgot the password: `slskrd reset-password /etc/slskrd/slskrd.toml` prints a one-time
-  password; restart and change it.
+  password; it takes effect immediately and signs out existing sessions — change it in
+  Settings.
 - Machine keys carry roles: the primary `api_token` is an administrator, `[api_keys.*]`
   default to `read_only` (read + order downloads) with optional `cidr`.
 - Changing credentials and revealing/rotating the API key work **only from the browser

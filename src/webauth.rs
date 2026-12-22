@@ -37,8 +37,10 @@ const MAX_BLOCK_SECONDS: u64 = 300;
 const ATTEMPT_TTL: Duration = Duration::from_secs(15 * 60);
 /// Потолок размера карты адресов (защита от наплыва уникальных IP).
 const MAX_TRACKED_IPS: usize = 1024;
+/// Потолок числа живых сессий; старейшая вытесняется.
+const MAX_SESSIONS: usize = 64;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
     username: String,
     password_hash: String,
@@ -62,8 +64,11 @@ enum Snapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
-    modified: Option<SystemTime>,
     len: u64,
+    modified: Option<SystemTime>,
+    /// (dev, ino, ctime_sec, ctime_nsec) — на Unix ловит замену файла в том же
+    /// тике mtime при той же длине (tmp+rename меняет inode и ctime).
+    identity: Option<(u64, u64, i64, i64)>,
 }
 
 #[derive(Default)]
@@ -84,6 +89,8 @@ pub struct WebAuth {
     config_user: Option<String>,
     config_password: Option<String>,
     inner: Mutex<Inner>,
+    /// Сериализует запись файла кредов (UI и CLI не должны перетирать tmp).
+    persist: Mutex<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,13 +111,15 @@ pub enum CredentialsError {
 /// Сравнение за постоянное время без раннего выхода по длине: разница длин
 /// входит в аккумулятор, байты читаются с нулевым заполнением.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = (a.len() ^ b.len()) as u8;
+    // Длина в usize: XOR, усечённый до u8, принимал бы a+"\0"*256 за равное.
+    let len_diff = a.len() ^ b.len();
+    let mut diff = 0u8;
     for index in 0..a.len().max(b.len()) {
         let x = a.get(index).copied().unwrap_or(0);
         let y = b.get(index).copied().unwrap_or(0);
         diff |= x ^ y;
     }
-    diff == 0
+    len_diff == 0 && diff == 0
 }
 
 impl WebAuth {
@@ -141,7 +150,9 @@ impl WebAuth {
         // Пара из конфига действует только ЦЕЛИКОМ: логин без пароля не должен
         // переименовывать встроенного admin, иначе мастер «Настройки» просит
         // текущий пароль у несуществующего пользователя.
-        let config_password = (!password.trim().is_empty()).then(|| password.trim().to_owned());
+        // Пароль из конфига НЕ тримим: иначе пробелы на концах молча меняют
+        // секрет и набранный вручную пароль не подходит.
+        let config_password = (!password.trim().is_empty()).then(|| password.to_owned());
         let config_user = config_password.as_ref().and_then(|_| {
             let name = username.trim();
             (!name.is_empty()).then(|| name.to_owned())
@@ -155,6 +166,7 @@ impl WebAuth {
                 stamp,
                 ..Inner::default()
             }),
+            persist: Mutex::new(()),
         })
     }
 
@@ -166,6 +178,7 @@ impl WebAuth {
             config_user: Some(username.to_owned()),
             config_password: Some(password.to_owned()),
             inner: Mutex::new(Inner::default()),
+            persist: Mutex::new(()),
         }
     }
 
@@ -177,6 +190,7 @@ impl WebAuth {
             config_user: None,
             config_password: None,
             inner: Mutex::new(Inner::default()),
+            persist: Mutex::new(()),
         }
     }
 
@@ -202,7 +216,22 @@ impl WebAuth {
             Err(_) => true,
         }
     }
+}
 
+/// Ключ для счётчика попыток: у IPv6 берём /64 — один хост иначе получает по
+/// пять попыток на каждый из 2^64 адресов, и лимит не значит ничего.
+fn attempt_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(address) => {
+            let mut octets = address.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+        other => other,
+    }
+}
+
+impl WebAuth {
     /// Вход. Неудачи считаются по адресу клиента: один шумный источник не
     /// блокирует остальных. Argon2 проверяется ВНЕ блокировки, иначе любой
     /// поток попыток входа останавливал бы cookie-аутентификацию всех запросов.
@@ -212,7 +241,7 @@ impl WebAuth {
         username: &str,
         password: &str,
     ) -> Result<String, LoginError> {
-        let key = ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
         let snapshot = {
             let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
             self.reload_if_changed(&mut inner);
@@ -275,14 +304,18 @@ impl WebAuth {
         if password.chars().count() < MIN_PASSWORD_LEN {
             return Err(CredentialsError::PasswordTooShort);
         }
-        let (snapshot, current_user) = {
+        let (snapshot, current_user, stamp) = {
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| CredentialsError::Storage("web auth lock poisoned".to_owned()))?;
             self.reload_if_changed(&mut inner);
             let snapshot = self.snapshot(&inner);
-            (snapshot, effective_username(&self.config_user, &inner))
+            (
+                snapshot,
+                effective_username(&self.config_user, &inner),
+                inner.stamp,
+            )
         };
         let Some(snapshot) = snapshot else {
             return Err(CredentialsError::Storage(
@@ -302,13 +335,35 @@ impl WebAuth {
             username: username.to_owned(),
             password_hash: hash,
         };
+        // Запись сериализуем отдельным мьютексом: два писателя (UI и
+        // reset-password из другого процесса) не должны перетирать tmp-файлы,
+        // а fsync не должен держать `inner` — его берёт каждый cookie-запрос.
+        let _writing = self
+            .persist
+            .lock()
+            .map_err(|_| CredentialsError::Storage("persist lock poisoned".to_owned()))?;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| CredentialsError::Storage("web auth lock poisoned".to_owned()))?;
+            self.reload_if_changed(&mut inner);
+            // Пока считался argon2, креды могли сменить снаружи (reset-password).
+            // Затирать чужой сброс паролем, проверенным против старого секрета,
+            // нельзя — пусть владелец повторит.
+            if inner.stamp != stamp {
+                return Err(CredentialsError::Storage(
+                    "креды изменились во время смены — повторите вход".to_owned(),
+                ));
+            }
+        }
+        if let Err(error) = self.persist(&stored) {
+            return Err(CredentialsError::Storage(error));
+        }
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| CredentialsError::Storage("web auth lock poisoned".to_owned()))?;
-        if let Err(error) = self.persist(&stored) {
-            return Err(CredentialsError::Storage(error));
-        }
         inner.stored = Some(stored);
         inner.stamp = stamp_of(&self.path);
         inner.broken = None;
@@ -333,8 +388,15 @@ impl WebAuth {
         match std::fs::read(&self.path) {
             Ok(bytes) => match serde_json::from_slice::<Stored>(&bytes) {
                 Ok(stored) => {
+                    // Внешняя смена кредов (reset-password — рычаг восстановления
+                    // после компрометации) обязана убить и украденные cookie:
+                    // иначе сессия живёт ещё месяц.
+                    if inner.stored.as_ref() != Some(&stored) {
+                        inner.sessions.clear();
+                    }
                     inner.stored = Some(stored);
                     inner.broken = None;
+                    inner.stamp = current;
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -343,6 +405,8 @@ impl WebAuth {
                         path = %self.path.display()
                     );
                     inner.broken = Some(format!("{error}"));
+                    // Отпечаток НЕ запоминаем: иначе починка файла (chmod/замена
+                    // без смены mtime+len) не будет замечена — вечная блокировка.
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -353,6 +417,7 @@ impl WebAuth {
                 } else {
                     inner.stored = None;
                     inner.broken = None;
+                    inner.stamp = current;
                 }
             }
             Err(error) => {
@@ -364,7 +429,6 @@ impl WebAuth {
                 inner.broken = Some(format!("{error}"));
             }
         }
-        inner.stamp = current;
     }
 
     fn snapshot(&self, inner: &Inner) -> Option<Snapshot> {
@@ -424,9 +488,17 @@ fn verify_snapshot(snapshot: &Snapshot, username: &str, password: &str) -> bool 
 
 fn stamp_of(path: &std::path::Path) -> Option<Stamp> {
     let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let identity = None;
     Some(Stamp {
-        modified: meta.modified().ok(),
         len: meta.len(),
+        modified: meta.modified().ok(),
+        identity,
     })
 }
 
@@ -454,8 +526,14 @@ pub fn write_private_file(path: &std::path::Path, contents: &str) -> Result<(), 
 /// подложенный симлинк или старый файл с мягкими правами не перехватил секрет;
 /// 0600 ставится явно и ошибка прав не игнорируется.
 fn write_secret(tmp: &std::path::Path, bytes: &[u8], path: &std::path::Path) -> Result<(), String> {
-    // Остатки прошлой неудачной записи не должны диктовать режим.
-    let _ = std::fs::remove_file(tmp);
+    // Уникальное имя tmp: два писателя (UI и reset-password из другого
+    // процесса) не должны перетирать файлы друг друга.
+    let unique = tmp.with_extension(format!(
+        "{}.{}",
+        tmp.extension().and_then(|e| e.to_str()).unwrap_or("tmp"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let tmp = unique.as_path();
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -464,21 +542,48 @@ fn write_secret(tmp: &std::path::Path, bytes: &[u8], path: &std::path::Path) -> 
         options.mode(0o600);
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options
-        .open(tmp)
-        .map_err(|error| format!("open {}: {error}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("chmod {}: {error}", tmp.display()))?;
-    }
-    file.write_all(bytes)
-        .map_err(|error| format!("write {}: {error}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("fsync {}: {error}", tmp.display()))?;
+    let mut file = match options.open(tmp) {
+        Ok(file) => file,
+        Err(error) => return Err(format!("open {}: {error}", tmp.display())),
+    };
+    // Любая неудача после создания tmp убирает его: иначе в каталоге состояния
+    // копятся мусорные файлы с секретами.
+    let written = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("chmod {}: {error}", tmp.display()))?;
+        }
+        file.write_all(bytes)
+            .map_err(|error| format!("write {}: {error}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("fsync {}: {error}", tmp.display()))
+    })();
     drop(file);
-    std::fs::rename(tmp, path).map_err(|error| format!("rename {}: {error}", path.display()))
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("rename {}: {error}", path.display()));
+    }
+    // Без fsync каталога после rename запись может пропасть при отключении
+    // питания — и тогда отсутствие web_auth.json означало бы admin/admin.
+    if let Some(parent) = path.parent() {
+        match std::fs::File::open(parent) {
+            Ok(dir) => {
+                if let Err(error) = dir.sync_all() {
+                    tracing::warn!(event = "secret.dir_sync_failed", error = %error);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(event = "secret.dir_open_failed", error = %error);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// «Забыл пароль» для SSH-доступа: выключает веб-креды из конфига и кладёт
@@ -538,20 +643,27 @@ fn register_failure(inner: &mut Inner, key: IpAddr) {
 }
 
 /// Убирает старые записи и ограничивает карту: иначе поток входов с разных
-/// адресов (особенно IPv6) тихо съедает память.
+/// адресов (особенно IPv6) тихо съедает память. При переполнении вытесняем
+/// САМЫЕ СТАРЫЕ записи по одной: нельзя сбрасывать неблокированные счётчики
+/// целиком — атакующий «смыл» бы свой счётчик наплывом чужих адресов.
 fn prune_attempts(inner: &mut Inner, now: Instant) {
-    if inner.attempts.len() > MAX_TRACKED_IPS {
-        inner
-            .attempts
-            .retain(|_, attempt| matches!(attempt.blocked_until, Some(until) if until > now));
-    }
-    if inner.attempts.is_empty() {
-        return;
-    }
     inner.attempts.retain(|_, attempt| {
         matches!(attempt.blocked_until, Some(until) if until > now)
             || now.saturating_duration_since(attempt.last) < ATTEMPT_TTL
     });
+    if inner.attempts.len() <= MAX_TRACKED_IPS {
+        return;
+    }
+    let mut ages: Vec<(IpAddr, Instant)> = inner
+        .attempts
+        .iter()
+        .map(|(key, attempt)| (*key, attempt.last))
+        .collect();
+    ages.sort_by_key(|(_, last)| *last);
+    let excess = inner.attempts.len() - MAX_TRACKED_IPS;
+    for (key, _) in ages.into_iter().take(excess) {
+        inner.attempts.remove(&key);
+    }
 }
 
 fn effective_username(config_user: &Option<String>, inner: &Inner) -> String {
@@ -567,6 +679,19 @@ fn new_session(inner: &mut Inner) -> String {
     inner
         .sessions
         .retain(|_, created| created.elapsed().as_secs() < SESSION_TTL_SECONDS);
+    while inner.sessions.len() >= MAX_SESSIONS {
+        let oldest = inner
+            .sessions
+            .iter()
+            .min_by_key(|(_, created)| **created)
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) => {
+                inner.sessions.remove(&id);
+            }
+            None => break,
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     inner.sessions.insert(id.clone(), Instant::now());
     id
@@ -610,8 +735,10 @@ mod tests {
             WebAuth::load(dir.to_str().unwrap(), "", "").is_err(),
             "повреждённый файл не должен трактоваться как первый запуск"
         );
-        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap_err();
-        assert!(auth.contains("повреждён"), "{auth}");
+        let error = WebAuth::load(dir.to_str().unwrap(), "", "")
+            .err()
+            .expect("битый файл обязан вернуть ошибку");
+        assert!(error.contains("повреждён"), "{error}");
 
         // Живой перезапуск: файл испортился уже после старта — вход закрыт.
         let clean = temp_dir("corrupt-live");
@@ -790,5 +917,91 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(constant_time_eq(b"", b""));
+    }
+    #[test]
+    fn constant_time_compare_rejects_nul_padding() {
+        // Регресс: XOR длин, усечённый до u8, принимал пароль с 256 NUL.
+        let base = b"admin";
+        let mut padded = base.to_vec();
+        padded.extend_from_slice(&[0u8; 256]);
+        assert!(!constant_time_eq(base, &padded));
+        let mut padded512 = base.to_vec();
+        padded512.extend_from_slice(&[0u8; 512]);
+        assert!(!constant_time_eq(base, &padded512));
+        assert!(!constant_time_eq(b"", &vec![0u8; 256]));
+    }
+
+    #[test]
+    fn reset_kills_live_sessions() {
+        let dir = temp_dir("reset-sessions");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        let session = auth.login(None, "admin", "admin").unwrap();
+        assert!(auth.session_valid(&session));
+        let temp = reset_password_to_temp(dir.to_str().unwrap(), "admin").unwrap();
+        // Первый же вход после сброса перечитывает файл и убивает старые cookie.
+        assert_eq!(
+            auth.login(None, "admin", "admin").unwrap_err(),
+            LoginError::BadCredentials
+        );
+        assert!(
+            !auth.session_valid(&session),
+            "украденная cookie должна умереть"
+        );
+        assert!(auth.login(None, "admin", &temp).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn broken_file_is_retried_after_repair() {
+        // Отпечаток не запоминается при ошибке разбора: после порчи файла вход
+        // закрыт, а восстановление того же файла снова пускает — без рестарта.
+        let dir = temp_dir("repair");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let path = dir.join("web_auth.json");
+        let good = std::fs::read(&path).unwrap();
+        assert!(auth.login(None, "dima", "newpassword1").is_ok());
+
+        std::fs::write(&path, b"garbage").unwrap();
+        assert_eq!(
+            auth.login(None, "dima", "newpassword1").unwrap_err(),
+            LoginError::BadCredentials
+        );
+
+        std::fs::write(&path, &good).unwrap();
+        assert!(
+            auth.login(None, "dima", "newpassword1").is_ok(),
+            "починенный файл должен снова пускать"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sessions_are_capped() {
+        let auth = WebAuth::in_memory_default();
+        let mut ids = vec![];
+        for _ in 0..MAX_SESSIONS + 5 {
+            ids.push(auth.login(None, "admin", "admin").unwrap());
+        }
+        assert!(auth.session_valid(ids.last().unwrap()));
+        assert!(!auth.session_valid(&ids[0]), "старейшая сессия вытеснена");
+    }
+    #[test]
+    fn ipv6_attempts_are_counted_per_64() {
+        let auth = WebAuth::in_memory_default();
+        let first: IpAddr = "2001:db8:0:1::1".parse().unwrap();
+        let sibling: IpAddr = "2001:db8:0:1::ffff".parse().unwrap();
+        let other: IpAddr = "2001:db8:0:2::1".parse().unwrap();
+        for _ in 0..MAX_FAILED_BEFORE_BLOCK {
+            let _ = auth.login(Some(first), "admin", "wrong");
+        }
+        // Другой адрес того же /64 — тот же счётчик.
+        match auth.login(Some(sibling), "admin", "admin") {
+            Err(LoginError::TooManyAttempts(_)) => {}
+            other_result => panic!("ожидалась пауза для /64, получено {other_result:?}"),
+        }
+        // Другой /64 не страдает.
+        assert!(auth.login(Some(other), "admin", "admin").is_ok());
     }
 }

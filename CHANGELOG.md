@@ -3,6 +3,40 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.10.1
+
+Security review of 0.10.0 (independent model, two rounds). No new features.
+
+- Fixed: `https_bind` outside loopback without any key passed the "no unauthenticated
+  exposure" guard, which only looked at `http_bind`.
+- Fixed: `POST /api/login` exchanged the administrator machine key for a session, so a
+  leaked key still reached session-only operations (credential change, key reveal,
+  rotation). The exchange is gone from the API and the UI.
+- Fixed: an unreadable or corrupt `web_auth.json` was treated as a first run and silently
+  re-enabled `admin/admin`. Only a missing file is a first run now; anything else refuses
+  startup, and a file that breaks at runtime denies sign-in until repaired.
+- Fixed: `slskrd reset-password` left the running daemon on the old hash, so the old
+  password kept working. Credentials are re-read when the file changes; a reset also
+  revokes live sessions.
+- Fixed: sign-in throttling had a global counter that never decayed (five wrong passwords
+  from anywhere locked the owner out indefinitely) and an unbounded per-address map.
+  Throttling is per address, pruned, with a hard cap and oldest-first eviction.
+- Fixed: Argon2 verification and credential file writes ran under the auth mutex, so login
+  bursts stalled every cookie-authenticated request. Hashing and the write are outside it.
+- Fixed: keys with `cidr` answered 401 on every handler because the second-line check lost
+  the peer address; the gate remains the place where the network is enforced.
+- Fixed: a password of eight spaces passed the policy.
+- Fixed: constant-time comparison truncated the length difference to one byte, so a
+  password padded with 256 NUL bytes compared equal.
+- Fixed: `api_key_set` in `/api/settings` ignored a rotated key; `/api/session` told
+  anonymous clients that the default password was active.
+- Fixed: rotation reported success when the in-memory swap failed; a poisoned key lock
+  failed open; TLS listener bind errors were logged while the daemon kept serving plain
+  HTTP; secret temp files could inherit a stale 0644 mode.
+- Tests: positive CIDR case, session-beats-read-only-key, key-cannot-mint-session,
+  session-only 403s, rotation kills the old key, corrupt/removed credentials file, reset
+  without restart, NUL padding, duplicate and colliding keys, exposed https bind.
+
 ## 0.10.0 — 2026-12-22
 
 - **API key roles.** Extra machine keys can be declared in the TOML with

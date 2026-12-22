@@ -290,7 +290,10 @@ async fn main() {
                 .serve(tls_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
             {
+                // Молча жить дальше на голом HTTP нельзя: оператору уже
+                // сказали, что HTTPS поднят.
                 error!("HTTPS-сервер завершился с ошибкой: {error}");
+                std::process::exit(7);
             }
         });
         info!("HTTPS API на https://{https_bind}");

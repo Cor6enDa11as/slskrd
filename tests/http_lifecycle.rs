@@ -747,18 +747,18 @@ mod engine {
             );
 
             // 1. Обмен ключа на сессию закрыт: поле token больше не принимается.
-            let response = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/login")
-                        .header("content-type", "application/json")
-                        .body(Body::from(format!(r#"{{"token":"{old_key}"}}"#)))
-                        .unwrap(),
-                )
-                .await
+            let mut login = Request::builder()
+                .method("POST")
+                .uri("/api/login")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"token":"{old_key}"}}"#)))
                 .unwrap();
+            // В живом демоне адрес клиента даёт ConnectInfo; в юнит-запросе его
+            // нужно положить руками, иначе экстрактор ответит 500.
+            login.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:44444".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let response = app.clone().oneshot(login).await.unwrap();
             assert_eq!(response.status(), 401, "ключ не должен давать сессию");
 
             // 2. session-only маршруты недоступны машинному ключу.
@@ -804,7 +804,7 @@ mod engine {
                 .await
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let new_key = body["api_key"].as_str().expect("новый ключ").to_owned();
+            let new_key = body["apiKey"].as_str().expect("новый ключ").to_owned();
             assert_ne!(new_key, old_key);
 
             let old = app

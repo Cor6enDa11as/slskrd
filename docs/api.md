@@ -29,7 +29,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/session` | `{authenticated, username, suggested_username, default_password}` |
-| POST | `/api/login` | `{username, password}` → `204` + cookie; or `{token}` to exchange an API key for a session |
+| POST | `/api/login` | `{username, password}` → `204` + cookie. No API-key exchange: machine keys cannot mint a session |
 | POST | `/api/logout` | `204`, clears the cookie and drops the session |
 | GET | `/api/settings` | version, uptime, Soulseek login (no password), dirs, ports, `api_key_set`, `machine_keys`, `default_password` |
 | POST | `/api/credentials` | `{current_password, username, password}` → `204`; revokes other sessions |

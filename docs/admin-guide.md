@@ -192,4 +192,5 @@ tag; `ghcr.io/cor6enda11as/slskrd:latest` is a multi-arch container image.
 - Keep `/etc/slskrd/env` 0600; do not put secrets in `slskrd.toml`.
 - Prefer a `read_only` key for Soulbeet and the MCP server.
 - Rotate the administrator key if a container with the old one is retired or leaked.
-- Restart after config edits; `reset-password` needs a restart to take effect.
+- Restart after config edits. `reset-password` needs no restart: the daemon notices the
+  new `web_auth.json` and revokes existing sessions on the next sign-in.
