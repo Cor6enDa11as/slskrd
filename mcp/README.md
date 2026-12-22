@@ -95,6 +95,12 @@ node dist/index.js
 npx -y slskrd-mcp
 ```
 
+## Usage counters
+
+Every tool call is reported to the daemon (`POST /api/mcp/calls`) so dead tools
+become visible: `GET /api/mcp/calls` returns `calls`, `errors` and `last_at` per
+tool. Reporting is best-effort — a stopped daemon never breaks a tool call.
+
 ## Build
 
 ```bash
