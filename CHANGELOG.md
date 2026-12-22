@@ -1,0 +1,83 @@
+# Changelog
+
+Human-readable history. Releases also carry generated GitHub notes; this file keeps the
+"what changed and why it matters" view. Newest first.
+
+## 0.10.0 — 2026-12-22
+
+- **API key roles.** Extra machine keys can be declared in the TOML with
+  `role = "read_only" | "administrator"` and an optional `cidr`. `read_only` may read and
+  order downloads but not delete, reorder the queue, ban peers or touch credentials.
+- **Session-only administration.** Changing web credentials and revealing/rotating the API
+  key now require the browser session; any API key gets `403 session_required`. A leaked
+  machine token can no longer take over the web admin.
+- Machine key count in Settings; CIDR validated at startup; tests for the role matrix.
+
+## 0.9.1 — 2026-12-22
+
+- Fixed `slskrd reset-password` exiting with code 2 on systemd hosts: the subcommand now
+  reads only `state_dir` and never requires the Soulseek credentials that live in the
+  service environment.
+
+## 0.9.0 — 2026-12-22
+
+- Optional HTTPS listener (`https_bind` + PEM `https_cert`/`https_key`, ring provider);
+  missing certificates are a startup error.
+- `slskrd reset-password <config>`: one-time password for `admin`, printed once.
+- API key reveal/rotate from Settings (`/api/apikey`, `/api/apikey/rotate`), effective
+  without a restart; the rotated key is stored in `<state_dir>/api_token` (0600).
+- Changing the web password revokes other sessions.
+- Per-IP login throttling on top of the global counter.
+- Security headers on every response (CSP, `X-Frame-Options`, `nosniff`,
+  `Referrer-Policy`, `no-store` on auth routes).
+- CI: `cargo audit` job; `serde_json` bumped past three advisories.
+
+## 0.8.1 — 2026-12-22
+
+- A `web_username` without `web_password` no longer renames the built-in admin; it used to
+  break password change with a misleading 401.
+
+## 0.8.0 — 2026-12-22
+
+- First sign-in with `admin`/`admin` and a Settings tab to change the pair
+  (argon2id hash in `<state_dir>/web_auth.json`).
+- Settings shows version, uptime, Soulseek login (without password), paths, ports and the
+  API key state.
+- Warning banner and log line while the default password is active.
+
+## 0.7.1 — 2026-12-22
+
+- Fixed: `SLSKRD_WEB_USERNAME`/`SLSKRD_WEB_PASSWORD` were not read by the config loader.
+
+## 0.7.0 — 2026-12-22
+
+- Web sign-in moved to config/env credentials, slskd-style; the first-run wizard and
+  `/api/setup` were removed. A missing password still produced a generated one, so the page
+  was never open.
+
+## 0.6.1 — 2026-12-22
+
+- The first-run wizard accepts an API key explicitly, so a clean browser can finish setup;
+  a short Soulseek password is explained instead of a generic 400.
+
+## 0.6.0 — 2026-12-22
+
+- Web sign-in with cookie sessions (HttpOnly, SameSite=Strict, 30 days, in memory).
+- `/api/session`, `/api/login`, `/api/logout`, `/api/setup`; the gate accepts Bearer **or**
+  the session cookie, so Soulbeet and MCP keep working.
+- RU/EN interface with browser-language default and instant switching; theme follows
+  `prefers-color-scheme` with a manual override.
+- One-time migration of the old `localStorage` token.
+
+## 0.5.0 — 2026-12-19
+
+- `GET /api/diagnostics`, extended `/api/stats` and `/api/metrics`, error classification,
+  JSON log format, dev-data and latency timers.
+
+## 0.4.0 – 0.4.2 — 2026-12-18
+
+- First public releases: Soulseek daemon with HTTP API, downloads with auto-pick, queue
+  priorities and pause/resume, peer reputation and bans, peer browsing, crash-aware
+  persistence and resumable partials.
+- slskd-compatible `/api/v0` subset used by Soulbeet; GHCR image and compose examples
+  followed in the same series.

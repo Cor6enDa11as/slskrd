@@ -1,0 +1,111 @@
+# Architecture
+
+How the daemon is put together, where to add a feature, and which invariants must not be
+broken. Code references are to `src/` at v0.10.x.
+
+## Crates and modules
+
+One package, two targets. `src/lib.rs` declares the reusable modules; `src/main.rs` declares
+the same ones plus the HTTP-facing modules. This duplication is deliberate — integration
+tests link the modules through `#[path]`, and `id`-based code must refer to them as
+`crate::state`, never `slskrd::state`, because the binary tree has no second name.
+
+| Module | Crate | Responsibility |
+| --- | --- | --- |
+| `config` | lib | TOML + environment parsing, validation, defaults |
+| `engine` | lib | background worker, queues, search/transfer orchestration, `Config` access |
+| `state` | lib | in-memory model: downloads, pending queue, peer book, bans, counters |
+| `store` | lib | atomic `state.json` snapshots, recovery, migrations |
+| `partial_identity` | lib | `.part` manifest: which peer/path/size produced a partial file |
+| `slskd_dest` | lib | mapping of `/api/v0` batches into `<v0_download_dir>/<destination>` |
+| `audio`, `track` | lib | audio metadata/tag helpers for folder orders |
+| `api` | bin | axum router, auth gate, all HTTP/v0 handlers |
+| `webauth` | bin | web credentials, argon2id, sessions, password reset, file writers |
+| `web` | bin | the embedded single-file UI (`web/index.html` via `include_str!`) |
+
+## Request path
+
+```
+HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
+           ──► security_headers (CSP, XFO, no-store on auth routes)
+           ──► handler (authorized() second line)
+           ──► Engine: SyncSender<Queued> (urgent for downloads, normal for searches)
+           ──► worker thread ──► soulseek-rs client ──► State + Store snapshot
+```
+
+- Two bounded `sync_channel`s (`tx_urgent`, `tx_normal`) feed a single worker thread; a
+  full channel is back-pressure, not an error.
+- `max_active_downloads` (default 3) gates concurrency; the rest waits in `State::pending`.
+- Priority `0..=9` (default 5) decides which pending download starts next; ties are FIFO,
+  and `POST /api/queue/reorder` rewrites the order inside a priority.
+- Transfers are admitted with `openat`/`flock` on the destination file — hence the Unix-only
+  `compile_error!` in both crates.
+
+## Persistence
+
+- `Store` writes `<state_dir>/state.json` through a temp file + `fsync` + `rename`, so a
+  crash leaves either the old or the new snapshot, never a torn one. A failed commit is
+  reported to the client as `503 persistence_failed` with the download id, and `/api/status`
+  shows `degraded`.
+- `.part` files carry a manifest (`partial_identity`) of peer, remote path and size; on
+  restart the engine restores resumable downloads and marks orphans `failed` instead of
+  silently overwriting them.
+- `web_auth.json` and `api_token` are separate 0600 files, written atomically by
+  `webauth::persist_to` / `webauth::write_private_file`.
+- `/api/v0` staging: batches copy/land under `<v0_download_dir>/<destination>/<basename>` so
+  a client can mount that directory as its `DOWNLOAD_PATH`.
+
+## Invariants
+
+1. **Truncate after sorting.** Limits are applied after ordering and keep the head (best
+   first). Slicing before sorting ships the worst N to agents.
+2. **One credential check.** A presented secret is matched by `KeyStore::role_for`;
+   handlers call `authorized()` as a second line, never a second implementation.
+3. **Session-only administration.** Credentials and API-key reveal/rotation require the
+   cookie session; no key path may reach them.
+4. **`read_only` allowlist.** New mutating routes are denied to read-only keys by default;
+   adding one to `readonly_allows` is an explicit decision.
+5. **No secrets in logs or `localStorage`.** Passwords and keys are never serialized into
+   events; the UI holds a cookie, nothing else.
+6. **Config pairs are applied whole.** `web_username` without `web_password` must not rename
+   the built-in admin.
+7. **Pinned upstream.** `soulseek-rs-lib` is pinned to a git revision until the needed
+   protocol fixes reach crates.io; bump it deliberately and re-run the protocol tests.
+
+## Adding a feature
+
+The project policy is: **API → UI → MCP → guard test.**
+
+1. Handler in `src/api.rs`, registered in `protected` (or `public_api` only for auth
+   bootstrap routes), with `authorized()`/`session_only()` as required.
+2. Tab or control in `web/index.html`; strings go into the `I18N` dictionary (RU + EN) and
+   static labels use `data-i18n`; add a marker assertion to the relevant `src/web.rs` guard
+   test.
+3. MCP tool in `mcp/src` with an honest description; destructive operations behind an
+   explicit flag (`files:true`).
+4. Tests: unit tests next to the code, integration tests in `tests/` where the engine is
+   exercised offline.
+
+## Build, test, release
+
+- Development machines and CI build with Rust 1.91+; the production host never compiles —
+  only `rustfmt` is allowed there.
+- CI (`ci.yml`): formatting of changed files, `cargo clippy --all-targets --locked -D
+  warnings`, `cargo test --all-targets --locked`, release build, MSRV 1.91 check, MCP
+  adapter typecheck/build, and `cargo audit` (rustsec).
+- `release.yml` builds `aarch64`/`x86_64` musl binaries plus `SHA256SUMS` for a `v*` tag;
+  `docker.yml` publishes the multi-arch GHCR image.
+- Deploy: back up binary/state/config/env, verify the asset against `SHA256SUMS`,
+  `install -m 0755`, restart, check `/healthz`, `/api/status` and the UI sign-in. Never
+  rotate or reset credentials on production just to test — do it with a temporary key and
+  remove it afterwards.
+
+## Test seams worth knowing
+
+- `tests/http_lifecycle.rs` includes `src/api.rs` and friends via `#[path]`, so every new
+  binary module must be declared there too, and `api::router(...)` call sites must be
+  updated.
+- `ApiState` construction seams need `keys: crate::api::KeyStore::default()`,
+  `web: crate::api::test_web()` and `settings: crate::api::test_settings()`.
+- Gate tests build their own `KeyStore` and drive `token_gate` directly; sessions come from
+  `WebAuth::in_memory(...)`.

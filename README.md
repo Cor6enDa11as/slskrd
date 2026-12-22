@@ -53,21 +53,19 @@ peer reputation and bans, an HTTP/SSE API, a built-in status page, and an option
   page at `/`, Prometheus metrics at `/api/metrics`, upload listing/cancel, and HTTP
   webhooks on terminal download states.
 
-## Why another Soulseek daemon?
+## Documentation
 
-Self-hosted Soulseek clients already exist (`slskd`, `slskr`). Three practical problems
-drove this one:
-
-- **Dead sessions were silent.** The daemon kept answering `/api/status` while searches
-  returned zero results. `slskrd` supervises the session, reconnects, and exits for
-  systemd to restart if the server refuses re-login.
-- **Peer actor threads accumulated.** The library keeps a thread per peer that answered a
-  search until its idle window expires; hundreds of peers per search can exhaust thread
-  limits. `slskrd` tracks peers and re-requests them lazily so stale actors retire. See
-  [Resource usage](#resource-usage-measured) for measurements, including the temporary
-  spike during live searches.
-- **Auto-picking was missing.** `POST /api/downloads` without `user` searches, prefers
-  lossless files, ranks candidates and retries another peer when a transfer fails.
+- [Administration guide](docs/admin-guide.md) — sign-in, password reset, machine keys and
+  roles, HTTPS, backups, diagnostics, common errors.
+- [Security model](docs/security.md) — three secrets, what is enforced, what is
+  deliberately not, incident response.
+- [HTTP API reference](docs/api.md) — every route with its access level, error codes,
+  curl examples.
+- [Architecture](docs/architecture.md) — modules, queues, persistence, invariants, how to
+  add a feature.
+- [Agent guide](docs/agent-guide.md) — the same operations as agent workflows (HTTP + MCP).
+- [Changelog](CHANGELOG.md).
+- Russian: [README.ru.md](README.ru.md), [руководство администратора](docs/admin-guide.ru.md).
 
 ## Quick start
 
@@ -460,50 +458,24 @@ repository unit's example value is 256; adjust it for your workload).
 
 ## Security
 
-- `http_bind` defaults to loopback (`127.0.0.1:5030`).
-- Set `api_token` (or `SLSKRD_API_TOKEN`) to require a bearer token on `/api/*`.
-- **Binding to a non-loopback address without `api_token` is refused at startup.**
-- Put the Soulseek password and API token in the environment, not world-readable files;
-  `deploy/install.sh` writes `/etc/slskrd/env` with mode `0600`.
-- The web UI **starts with `admin`/`admin`**, the same first-run pair slskd ships:
-  sign in and change the username and password on the **Settings** tab. Until you do, the
-  UI shows a red warning and the daemon logs one at startup — anyone who can reach the
-  daemon could open it. Changed credentials are stored as an `argon2id` hash in
-  `<state_dir>/web_auth.json` (mode `0600`); no plaintext password is written.
-- `web_username`/`web_password` (or `SLSKRD_WEB_USERNAME`/`SLSKRD_WEB_PASSWORD`) still
-  work as an initial override for scripted installs; once credentials are changed in the
-  UI, the stored hash wins.
-- **HTTPS** is optional and off by default: set `https_bind` (for example
-  `0.0.0.0:5031`) plus `https_cert`/`https_key` (PEM) and the daemon serves both
-  listeners — plain HTTP on `http_bind`, TLS on `https_bind`. A missing certificate with a
-  set `https_bind` is a startup error, not a silent downgrade. When TLS is already
-  terminated by Tailscale, nginx or Caddy, leave `https_bind` empty.
-- **Forgot the password?** `sudo slskrd reset-password /etc/slskrd/slskrd.toml` writes a
-  one-time password for `admin` (hashed, 0600) and prints it once to stdout; restart the
-  daemon and change it in Settings. Nothing is emailed, no recovery questions.
-- **Machine API keys with roles.** The primary `api_token` is an administrator key. Extra
-  keys live in the config and are `read_only` by default:
-  ```toml
-  [api_keys.soulbeet]
-  key  = "<16-255 chars>"
-  role = "read_only"          # or "administrator"
-  cidr = "192.168.1.0/24"     # optional, comma-separated
-  ```
-  A `read_only` key may read (`GET`) and order downloads (search, `/api/fetch`, the
-  `/api/v0` search/batch calls) but cannot delete files, touch the queue or change
-  credentials — a leaked client token cannot take over the daemon. Changing the web
-  credentials and rotating/revealing the API key are **session-only** (browser cookie),
-  never available to any API key.
-- Sign-in returns an `HttpOnly`, `SameSite=Strict` session cookie (30 days, in memory:
-  a daemon restart asks again). Failed attempts are throttled with a growing pause.
-- API clients (Soulbeet, MCP, scripts) keep using the bearer token / `X-API-Key`
-  unchanged; `/api/session`, `/api/login`, `/api/logout` and `/api/setup` are the only
-  unauthenticated endpoints (setup additionally requires the API key, see above).
-- The UI follows the system theme (`prefers-color-scheme`, live updates) with a manual
-  light/dark override, and speaks Russian or English — the browser language wins, the
-  RU/EN button switches instantly.
-- Webhooks are HTTP only. Keep webhook receivers on trusted networks or behind your own
-  local HTTPS proxy.
+The short version; the full model is in [docs/security.md](docs/security.md).
+
+- `http_bind` defaults to loopback; binding outside loopback without any API key is refused
+  at startup. Keep `api_token`/`SLSKRD_API_TOKEN` and the Soulseek password in
+  `/etc/slskrd/env` (0600), not in the TOML.
+- The web UI starts with **`admin`/`admin`** — change it in Settings on the first visit
+  (argon2id hash in `<state_dir>/web_auth.json`, 0600, cookie session 30 days in memory).
+  A red banner and a startup WARN stay until it is changed.
+- Forgot the password: `slskrd reset-password /etc/slskrd/slskrd.toml` prints a one-time
+  password; restart and change it.
+- Machine keys carry roles: the primary `api_token` is an administrator, `[api_keys.*]`
+  default to `read_only` (read + order downloads) with optional `cidr`.
+- Changing credentials and revealing/rotating the API key work **only from the browser
+  session** — every API key gets `403 session_required`.
+- Optional TLS in the daemon (`https_bind` + PEM cert/key) or termination in front
+  (Tailscale, nginx, Caddy). Missing certificates are a startup error.
+- Security headers (CSP, `X-Frame-Options`, `nosniff`, `Referrer-Policy`) are sent on every
+  response; `cargo audit` runs in CI.
 
 ## Development and checks
 
