@@ -91,7 +91,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+
+      # Trusted publishing (OIDC) требует npm >= 11.5.1; Node 22 приносит 10.x.
+      - name: Update npm for OIDC publishing
+        run: npm install -g npm@latest && npm --version
 
       - name: Install and build
         working-directory: mcp
@@ -117,20 +120,9 @@ jobs:
             mcp/slskrd-mcp-*.tgz
           fail_on_unmatched_files: false
 
-      - name: Publish to npm
+      # Trusted publishing: npm обменивает OIDC-токен GitHub Actions (права
+      # id-token: write выше) на право публикации. Секрет с токеном больше не
+      # нужен; если настройка не сработает, шаг упадёт с явной ошибкой OIDC.
+      - name: Publish to npm (trusted publishing)
         working-directory: mcp
-        env:
-          # Основное имя — NPM_TOKEN; MCP принят как запасное (так секрет был
-          # заведён при первой настройке).
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
-        run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "NPM_TOKEN is not configured — skipping npm publish."
-            echo "Add the repository secret NPM_TOKEN (npm granular token, read/write) to enable it."
-            exit 0
-          fi
-          npm publish --provenance --access public
-          # Staged-токен успевает поставить `latest` на placeholder 0.0.0-stage:
-          # возвращаем тег на реально опубликованную версию.
-          VERSION=$(node -p "require('./package.json').version")
-          npm dist-tag add "slskrd-mcp@$VERSION" latest
+        run: npm publish --provenance --access public
