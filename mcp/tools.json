@@ -1,0 +1,26 @@
+{
+  "tools": [
+    "slskrd_search",
+    "slskrd_search_live",
+    "slskrd_fetch",
+    "slskrd_download",
+    "slskrd_download_status",
+    "slskrd_downloads",
+    "slskrd_user_folders",
+    "slskrd_folder_contents",
+    "slskrd_download_folder",
+    "slskrd_cancel",
+    "slskrd_queue",
+    "slskrd_queue_reorder",
+    "slskrd_pause",
+    "slskrd_resume",
+    "slskrd_set_priority",
+    "slskrd_peers",
+    "slskrd_peer_stats",
+    "slskrd_ban_peer",
+    "slskrd_unban_peer",
+    "slskrd_delete_downloads",
+    "slskrd_retry",
+    "slskrd_stats"
+  ]
+}

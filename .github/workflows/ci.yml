@@ -97,6 +97,9 @@ jobs:
       - name: Build MCP adapter
         run: npm run build
 
+      - name: Check MCP tool registry
+        run: npm run tools:check
+
   msrv:
     name: MSRV 1.91
     runs-on: ubuntu-24.04

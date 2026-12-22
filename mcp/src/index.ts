@@ -242,6 +242,44 @@ function success(payload: unknown) {
 
 const server = new McpServer({ name: "slskrd-mcp", version: pkg.version });
 
+// ── счётчик вызовов ────────────────────────────────────────────────────────
+// Каждый вызов отмечается в демоне (`POST /api/mcp/calls`): по этим счётчикам
+// видно, какие инструменты действительно используются, а какие мертвы.
+// Отправка best-effort: недоступный демон не должен ломать сам инструмент.
+function noteCall(tool: string, ok: boolean): void {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+  void fetch(`${BASE}/api/mcp/calls`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ tool, ok }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+// Обёртка вокруг registerTool вместо правки 22 обработчиков: имя инструмента
+// и исход известны в одном месте.
+{
+  const register = server.registerTool.bind(server);
+  type Register = typeof server.registerTool;
+  const wrapped = ((
+    name: string,
+    config: Parameters<Register>[1],
+    handler: (...args: never[]) => Promise<unknown>,
+  ) =>
+    register(name as never, config, (async (...args: never[]) => {
+      try {
+        const result = await handler(...args);
+        noteCall(name, !(result as { isError?: boolean } | undefined)?.isError);
+        return result;
+      } catch (error) {
+        noteCall(name, false);
+        throw error;
+      }
+    }) as never)) as Register;
+  (server as unknown as { registerTool: Register }).registerTool = wrapped;
+}
+
 // ── search ─────────────────────────────────────────────────────────────────
 
 server.registerTool(
