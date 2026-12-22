@@ -52,8 +52,11 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 - 🔄 **MCP в релизных артефактах:** отдельный образ `ghcr.io/cor6enda11as/slskrd-mcp`
   (node:22-alpine + dist, multi-arch; главный образ демона остаётся без Node) и
   `slskrd-mcp-<ver>.tgz` в GitHub Release — сделано 22.12 (`.github/workflows/mcp.yml`,
-  `mcp/Dockerfile`). npm-публикация `slskrd-mcp` готова в том же workflow и включается
-  секретом `NPM_TOKEN`; в бинарник MCP не вшиваем — это +Node и +90 МБ всем пользователям.
+  `mcp/Dockerfile`). npm-публикация `slskrd-mcp` **работает** (0.1.2, provenance; секрет заведён как
+  `MCP`, workflow понимает оба имени). Версия адаптера берётся из `package.json`, на теге
+  догоняет тег; shebang для `bin` добавляет tsup. В бинарник MCP не вшиваем — это +Node
+  и +90 МБ всем пользователям. Осталось: удалить placeholder `0.0.0-stage` из npm
+  (нужен доступ владельца) и перейти на Trusted Publishing.
 - ☐ **Поверхность MCP:** core ~8 инструментов (`search`, `fetch`, `status`, `downloads`, `cancel`,
   `folders`, `peers`, `stats`); остальные — advanced/опционально. Деструктивные
   (`delete_downloads` с удалением файлов, `ban_peer`) — только с явным флагом или в advanced.

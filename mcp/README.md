@@ -89,7 +89,7 @@ cd /opt/slskrd-mcp/package && npm install --omit=dev
 node dist/index.js
 ```
 
-**npm** (once the package is published):
+**npm** (published as `slskrd-mcp`, current version 0.1.2):
 
 ```bash
 npx -y slskrd-mcp
