@@ -426,7 +426,8 @@ mod tests {
     #[test]
     fn wrong_credentials_are_throttled() {
         let auth = WebAuth::in_memory_default();
-        for _ in 0..4 {
+        // Порог — 5 неудач; после пятой вход притормаживается.
+        for _ in 0..5 {
             let _ = auth.login("admin", "wrong");
         }
         match auth.login("admin", "admin") {
