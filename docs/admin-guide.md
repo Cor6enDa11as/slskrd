@@ -1,0 +1,195 @@
+# Administration guide
+
+Everything an operator needs after `systemctl start slskrd`: how to sign in, change
+credentials, manage machine keys, enable TLS, back up, and diagnose the daemon.
+Installation and the full configuration reference live in [README.md](../README.md).
+
+Russian version: [admin-guide.ru.md](admin-guide.ru.md).
+
+## Service basics
+
+```bash
+systemctl status slskrd          # state, last log lines
+systemctl restart slskrd         # required after changing slskrd.toml
+journalctl -u slskrd -f          # live log (JSON lines when SLSKRD_LOG_FORMAT=json)
+```
+
+The daemon takes one positional argument — the config path (default
+`/etc/slskrd/slskrd.toml`):
+
+```bash
+slskrd /etc/slskrd/slskrd.toml
+```
+
+Secrets belong in the environment, not in the TOML: `/etc/slskrd/env` is loaded by the
+systemd unit and holds `SLSKRD_USERNAME`, `SLSKRD_PASSWORD`, `SLSKRD_API_TOKEN`,
+`SLSKRD_WEB_USERNAME`, `SLSKRD_WEB_PASSWORD` (mode 0600).
+
+## Web sign-in
+
+1. Open the UI (`http://127.0.0.1:5030/`, or through Tailscale/proxy — see
+   [security.md](security.md)).
+2. First run: `admin` / `admin`. While the default pair is active the header shows a red
+   `admin/admin — change it` button and every start logs a WARN.
+3. **Settings** → *Web username and password*: current password, new login, new password
+   (8+ characters), repeat → **Save**. The current session survives; every other session is
+   revoked. Credentials are stored as an argon2id hash in
+   `<state_dir>/web_auth.json` (mode 0600).
+4. Sessions are in memory (30 days). A daemon restart asks for the password again.
+
+Sessions live in memory on purpose: restart = re-authentication, no long-lived token in a
+database.
+
+### Forgot the password
+
+```bash
+sudo slskrd reset-password /etc/slskrd/slskrd.toml
+# prints: Новый пароль веб-морды: <32 hex characters>
+sudo systemctl restart slskrd
+```
+
+The command reads only `state_dir` from the TOML, writes a one-time argon2id hash for
+`admin` and prints the password **once** to stdout (never to the journal). Sign in with it
+and change the pair in Settings. There is no e-mail recovery and no reset button in the UI
+by design — shell access to the host is the root of trust.
+
+## Machine API keys
+
+Humans sign in with a cookie session; scripts, Soulbeet and the MCP server use API keys.
+
+| Key | Where | Role |
+| --- | --- | --- |
+| `api_token` (`SLSKRD_API_TOKEN`) | config / env, rotatable in Settings | administrator |
+| `[api_keys.<name>]` | config only | `read_only` (default) or `administrator` |
+
+```toml
+# /etc/slskrd/slskrd.toml
+[api_keys.soulbeet]
+key  = "0123456789abcdef0123456789abcdef"   # 16..255 characters, unique
+role = "read_only"                          # read_only | administrator
+cidr = "192.168.1.0/24,10.0.0.0/8"           # optional; empty = any address
+```
+
+Client sends the key as `X-API-Key: <key>` or `Authorization: Bearer <key>`.
+
+`read_only` may:
+
+- `GET` anything (status, stats, diagnostics, downloads, peers, settings, `/api/v0` reads);
+- `POST /api/searches`, `POST /api/fetch`, `POST /api/v0/searches`,
+  `POST /api/v0/transfers/downloads/batches`.
+
+`read_only` may **not** delete files, cancel/retry/pause downloads, reorder the queue, ban
+peers, or touch credentials/keys — those answer `403 forbidden_for_read_only_key`.
+
+CIDR is matched against the TCP peer address. Behind a reverse proxy that address is the
+proxy, so CIDR restrictions belong on the proxy in that setup.
+
+### Rotate the administrator key
+
+Settings → *API key (Soulbeet, MCP, scripts)* → **Rotate**. The new key is written to
+`<state_dir>/api_token` (0600), takes effect immediately (no restart), the old key dies.
+The file wins over `api_token` in the config and `SLSKRD_API_TOKEN`; delete the file and
+restart to fall back to the config.
+
+After rotating, update Soulbeet, the MCP server and every script — they get `401` until
+they use the new key. Browsers are unaffected (cookie session).
+
+### What an API key can never do
+
+`POST /api/credentials`, `GET /api/apikey` and `POST /api/apikey/rotate` are
+**session-only**: they answer `403 session_required` to every key, administrator included.
+A leaked key cannot take over the web admin account.
+
+## HTTPS
+
+TLS is optional and off by default. Two valid deployments:
+
+1. **TLS terminated in front** (Tailscale Serve/Funnel, nginx, Caddy, Traefik): keep
+   `http_bind = "127.0.0.1:5030"` and leave `https_bind` empty. This is what the reference
+   host does — Tailscale issues a valid certificate and restricts access to the tailnet.
+2. **TLS in the daemon** (plain LAN, no proxy):
+
+```toml
+https_bind = "0.0.0.0:5031"
+https_cert = "/etc/slskrd/tls/fullchain.pem"
+https_key  = "/etc/slskrd/tls/privkey.pem"
+```
+
+The PEM files are read at startup; `https_bind` without `https_cert`/`https_key` is a
+config validation error (exit code 2), and unreadable PEM files exit with code 7 — never a
+silent fallback to HTTP. Both listeners run side by
+side — plain HTTP on `http_bind`, TLS on `https_bind`; there is no automatic redirect, so
+bind HTTP to loopback if you want HTTPS only.
+
+Certificate sources: `tailscale cert <name>` for a tailnet name, `certbot certonly` /
+Caddy for public names, `openssl req -x509 …` for a lab (browser warning expected). The
+crypto provider is `ring`; TLS 1.2/1.3 only.
+
+## Backups and rollback
+
+```bash
+D=/mnt/ssd/dietpi_userdata/slskrd-backup-$(date +%F)
+mkdir -p "$D"
+cp -a /usr/local/bin/slskrd          "$D/"
+cp -a /var/lib/slskrd/state.json     "$D/"
+cp -a /etc/slskrd/slskrd.toml        "$D/"
+cp -a /etc/slskrd/env                "$D/"      # contains secrets
+```
+
+`state.json` holds downloads, queue, peer reputation and bans; `.part` files in
+`download_dir` are resumable via the peer/path/size manifest. `web_auth.json` and
+`api_token` are regenerable and should not be restored from a stale backup unless you
+want the old credentials back.
+
+Rollback: stop the service, put the previous binary back with `install -m 0755`, restore
+`state.json`/config/env, `systemctl start slskrd`.
+
+## Upgrades
+
+```bash
+cd /tmp && mkdir -p rel && cd rel
+curl -sSLO https://github.com/Cor6enDa11as/slskrd/releases/download/vX.Y.Z/SHA256SUMS
+curl -sSLO https://github.com/Cor6enDa11as/slskrd/releases/download/vX.Y.Z/slskrd-aarch64-unknown-linux-musl
+grep aarch64 SHA256SUMS | sha256sum -c -
+install -m 0755 slskrd-aarch64-unknown-linux-musl /usr/local/bin/slskrd
+systemctl restart slskrd && curl -s http://127.0.0.1:5030/healthz
+```
+
+Back up first (previous section). `x86_64-unknown-linux-musl` is published for the same
+tag; `ghcr.io/cor6enda11as/slskrd:latest` is a multi-arch container image.
+
+## Diagnostics
+
+| Check | Command | What it tells you |
+| --- | --- | --- |
+| Liveness | `curl -s localhost:5030/healthz` | process accepts HTTP, no auth |
+| Version, counters | `curl -s -H "X-API-Key: $K" localhost:5030/api/status` | version, uptime, active/pending, last error, persistence state |
+| Totals | `…/api/stats` | searches, bytes, peers, slots |
+| Why downloads fail | `…/api/diagnostics` | `failures_by_code`, recent failures, top failing peers, search/session/persistence counters |
+| Prometheus | `…/api/metrics` | metrics with the same key |
+| Settings view | `…/api/settings` | paths, ports, `api_key_set`, `machine_keys`, `default_password` |
+| Logs | `journalctl -u slskrd -n 200` | JSON events: `web_auth.*`, `api_key.rotated`, engine search/transfer events |
+
+`/api/*` requires a key or a session cookie; `/healthz` and `/` do not.
+
+### Common errors
+
+| Response | Meaning / fix |
+| --- | --- |
+| `401 unauthorized` | no/invalid key or expired session; sign in or use a valid key |
+| `403 session_required` | tried credentials/key management with an API key — use the browser UI |
+| `403 forbidden_for_read_only_key` | the key is `read_only`; use an administrator key or do it in the UI |
+| `429 login_throttled` | 5 failed sign-ins; wait `retry_after` seconds (5 s doubling to 300 s) |
+| `429 too_many_live_searches` | more than 4 concurrent SSE searches; wait for one to finish |
+| `503 persistence_failed` | `state.json` commit failed (disk/permissions); the download id is in the body |
+| `503 browse_failed` / `folder_contents_failed` / `folder_order_failed` | peer went silent; retry, or raise `browse_timeout_seconds` |
+| `400 duplicate_id` | the same id appears twice in `/api/queue/reorder` |
+| UI shows the setup banner forever | `default_password: true` — change the pair in Settings |
+
+## Housekeeping
+
+- Change `admin`/`admin` before the port is reachable by anything but you.
+- Keep `/etc/slskrd/env` 0600; do not put secrets in `slskrd.toml`.
+- Prefer a `read_only` key for Soulbeet and the MCP server.
+- Rotate the administrator key if a container with the old one is retired or leaked.
+- Restart after config edits; `reset-password` needs a restart to take effect.

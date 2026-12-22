@@ -1,0 +1,157 @@
+# HTTP API reference
+
+Base URL: `http://127.0.0.1:5030` unless you changed `http_bind` (or the `https_bind`
+with TLS). Every response is JSON; errors carry `{"error": "<human text>", "code":
+"<machine code>"}`. Version: 0.10.x.
+
+## Authentication
+
+Two kinds of credential, checked in this order:
+
+1. `Authorization: Bearer <key>` or `X-API-Key: <key>` — machine key (primary
+   administrator token or `[api_keys.*]` with its role).
+2. Cookie `slskrd_session` (HttpOnly, SameSite=Strict) — issued by `POST /api/login`,
+   carries administrator rights.
+
+| Access | Routes |
+| --- | --- |
+| public | `GET /`, `GET /healthz`, `GET /api/session`, `POST /api/login`, `POST /api/logout` |
+| session only (403 to any key) | `POST /api/credentials`, `GET /api/apikey`, `POST /api/apikey/rotate` |
+| `read_only` key | every `GET`, plus `POST /api/searches`, `POST /api/fetch`, `POST /api/v0/searches`, `POST /api/v0/transfers/downloads/batches` |
+| administrator | everything else |
+
+A `read_only` key hitting a mutating route gets `403 forbidden_for_read_only_key`.
+When no key is configured at all (loopback development), the gate is open — that is the
+documented "local owner" mode, refused for non-loopback binds.
+
+## Session and web administration
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/session` | `{authenticated, username, suggested_username, default_password}` |
+| POST | `/api/login` | `{username, password}` → `204` + cookie; or `{token}` to exchange an API key for a session |
+| POST | `/api/logout` | `204`, clears the cookie and drops the session |
+| GET | `/api/settings` | version, uptime, Soulseek login (no password), dirs, ports, `api_key_set`, `machine_keys`, `default_password` |
+| POST | `/api/credentials` | `{current_password, username, password}` → `204`; revokes other sessions |
+| GET | `/api/apikey` | `{apiKey}` — the primary key, revealed to the session |
+| POST | `/api/apikey/rotate` | issues a new primary key, writes `<state_dir>/api_token`, old one dies |
+
+`POST /api/login` answers `429 login_throttled` with `retry_after` after repeated failures,
+`401 bad_credentials` on a wrong pair.
+
+## Status and diagnostics
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/status` | version, uptime, active/pending/total, `last_error`, persistence degradation |
+| GET | `/api/stats` | counters: searches, transfers, bytes, peers, slots |
+| GET | `/api/diagnostics` | failures by code, recent failures, top failing peers, search/session/persistence detail |
+| GET | `/api/metrics` | Prometheus text format |
+| GET | `/api/config` | effective non-secret configuration |
+
+## Downloads and queue
+
+| Method | Path | Body / query | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/downloads` | `?limit=1..10000` | list, newest last (`created_at`, then id) |
+| POST | `/api/downloads` | `{user, remotePath, size, attribs?}` | order one file |
+| GET | `/api/downloads/{id}` | — | one record |
+| DELETE | `/api/downloads/{id}` | — | cancel (`200` with `outcome`, or `already_finished`) |
+| POST | `/api/downloads/{id}/retry` | — | retry with the next candidate peer |
+| POST | `/api/downloads/{id}/pause` | — | pause, `.part` kept |
+| POST | `/api/downloads/{id}/resume` | — | back to the queue |
+| POST | `/api/downloads/{id}/priority` | `{priority: 0..9}` | higher starts earlier |
+| POST | `/api/downloads/cancel` | `{id}` or `{ids:[…]}` | cancel without the path parameter |
+| POST | `/api/downloads/delete` | `{ids:[…], files:false}` | delete records; `files:true` also removes directories |
+| GET | `/api/queue` | — | pending order with priorities |
+| POST | `/api/queue/reorder` | `{ids:[…]}` | full reorder inside the queue |
+
+## Search and peer libraries
+
+| Method | Path | Body / query | Purpose |
+| --- | --- | --- | --- |
+| POST | `/api/searches` | `{query, lossless?, free_slot_only?, timeout_seconds?}` | blocking search |
+| GET | `/api/searches/stream` | `?query=…&limit=…&dedupe=…&lossless_only=…` | SSE: `results` events then `done`; max 4 concurrent |
+| POST | `/api/fetch` | `{query, lossless?, wait_seconds?}` | search and order the best match in one call |
+| GET | `/api/users/{name}/folders` | `?folder=…` | browse a peer's shares |
+| GET | `/api/users/{name}/folders/contents` | `?folder=…` | files in one folder |
+| POST | `/api/users/{name}/folder-order` | `{folder}` | queue a whole folder |
+| GET | `/api/peers` | `?limit=…&banned_only=…` | peer reputation |
+| GET | `/api/peers/{user}` | — | one peer |
+| POST/DELETE | `/api/peers/{user}/ban` | `{reason}` | ban / unban |
+
+Silent peers produce `503 browse_failed`, `folder_contents_failed` or `folder_order_failed`
+with `retryable: true`.
+
+## Uploads (our side of the network)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/uploads` | who downloads from us, queue positions, speed |
+| DELETE | `/api/uploads?username=…&filename=…&remove=true` | cancel an upload; `remove=true` drops the record |
+
+## slskd-compatible layer (`/api/v0`)
+
+The subset Soulbeet needs. Same auth as `/api/*` (key or session), same key.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/v0/session` | `{id, loggedIn}` (always logged in when authorized) |
+| GET | `/api/v0/application` | version and server info |
+| GET | `/api/v0/options` | options object |
+| GET | `/api/v0/files/downloads/directories` | staging directories under `v0_download_dir` |
+| POST | `/api/v0/searches` | `{id, searchText}` → create search |
+| GET/PUT/DELETE | `/api/v0/searches/{id}` | status / stop / delete |
+| GET | `/api/v0/searches/{id}/responses` | `{id, responses:[{username, files:[…], queueLength, lockedFileCount}]}` |
+| GET | `/api/v0/transfers/downloads` | all downloads grouped by user |
+| POST | `/api/v0/transfers/downloads/batches` | order a batch (`{id, files}`) — allowed for `read_only` |
+| GET | `/api/v0/transfers/downloads/{user}` | one user's downloads |
+| GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
+| GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
+| GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |
+
+Batched files land in `<v0_download_dir>/<destination>/<basename>`, so the client mounts
+`v0_download_dir` as its `DOWNLOAD_PATH` (see `examples/compose.soulbeet.yaml`).
+
+## Error codes
+
+`unauthorized`, `session_required`, `forbidden_for_read_only_key`, `bad_credentials`,
+`bad_current_password`, `username_required`, `password_too_short`, `login_throttled`,
+`not_found`, `unknown_id`, `duplicate_id`, `bad_request`, `invalid_priority`,
+`not_pausable`, `not_paused`, `already_paused`, `not_failed`, `cancelled`,
+`search_failed`, `fetch_failed`, `too_many_live_searches`, `browse_failed`,
+`folder_contents_failed`, `folder_order_failed`, `no_audio_files`, `pause_failed`,
+`resume_failed`, `priority_failed`, `reorder_failed`, `transfer_failed`,
+`delete_failed`, `peer_ban_failed`, `peer_unban_failed`, `uploads_unavailable`,
+`queue_mismatch`, `persistence_failed`.
+
+Statuses: `400` validation, `401` missing/bad credential, `403` role or session rule,
+`404` unknown id/user, `409` conflict, `422` malformed body, `429` throttling or search
+limit, `503` retryable peer/persistence failure.
+
+## Examples
+
+```bash
+KEY=$(cat /root/.slskrd_api_token)
+
+# health, status
+curl -s localhost:5030/healthz
+curl -s -H "X-API-Key: $KEY" localhost:5030/api/status
+
+# sign in and reuse the cookie
+curl -s -c /tmp/cj -X POST -H 'content-type: application/json' \
+     -d '{"username":"admin","password":"admin"}' localhost:5030/api/login
+curl -s -b /tmp/cj localhost:5030/api/settings
+
+# one-off download
+curl -s -H "X-API-Key: $KEY" -X POST -H 'content-type: application/json' \
+     -d '{"user":"peer","remotePath":"Music/Artist/Album/01.flac","size":35000000}' \
+     localhost:5030/api/downloads
+
+# live search (SSE)
+curl -sN -H "X-API-Key: $KEY" \
+     'localhost:5030/api/searches/stream?query=album&limit=50&dedupe=true&lossless_only=true'
+```
+
+The MCP adapter (`mcp/`) wraps the same operations for agents; `docs/agent-guide.md`
+maps them to workflows.
