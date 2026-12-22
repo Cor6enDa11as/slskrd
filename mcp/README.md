@@ -65,6 +65,36 @@ strategy otherwise.
 | `SLSKRD_URL` | `http://127.0.0.1:5030` | Daemon HTTP endpoint |
 | `SLSKRD_API_TOKEN` | — | Sent as `Authorization: Bearer` when the daemon requires one |
 
+## Install
+
+Three ways, same adapter; pick the one that matches how the daemon is deployed.
+
+**Docker** (daemon in a container or on the same host):
+
+```bash
+docker run -i --rm \
+  -e SLSKRD_URL=http://127.0.0.1:5030 \
+  -e SLSKRD_API_TOKEN=*** \
+  ghcr.io/cor6enda11as/slskrd-mcp:latest
+```
+
+`-i` is required: MCP speaks JSON-RPC over stdio.
+
+**Tarball from the GitHub release** (daemon installed as a binary/systemd unit):
+
+```bash
+gh release download v0.10.1 -R Cor6enDa11as/slskrd -p 'slskrd-mcp-*.tgz'
+mkdir -p /opt/slskrd-mcp && tar -xzf slskrd-mcp-0.10.1.tgz -C /opt/slskrd-mcp
+cd /opt/slskrd-mcp/package && npm install --omit=dev
+node dist/index.js
+```
+
+**npm** (once the package is published):
+
+```bash
+npx -y slskrd-mcp
+```
+
 ## Build
 
 ```bash

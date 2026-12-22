@@ -5,8 +5,13 @@
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
-  "bin": { "slskrd-mcp": "dist/index.js" },
-  "files": ["dist", "README.md"],
+  "bin": {
+    "slskrd-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "scripts": {
     "build": "tsup src/index.ts --format esm --target node20 --clean",
     "typecheck": "tsc --noEmit",
@@ -20,5 +25,14 @@
     "@types/node": "^22.0.0",
     "tsup": "^8.0.0",
     "typescript": "^5.6.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cor6enDa11as/slskrd.git",
+    "directory": "mcp"
+  },
+  "homepage": "https://github.com/Cor6enDa11as/slskrd/tree/main/mcp",
+  "engines": {
+    "node": ">=20"
   }
 }
