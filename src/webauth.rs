@@ -93,8 +93,14 @@ impl WebAuth {
                 }
             }
         });
-        let config_user = (!username.trim().is_empty()).then(|| username.trim().to_owned());
+        // Пара из конфига действует только ЦЕЛИКОМ: логин без пароля не должен
+        // переименовывать встроенного admin, иначе мастер «Настройки» просит
+        // текущий пароль у несуществующего пользователя.
         let config_password = (!password.trim().is_empty()).then(|| password.trim().to_owned());
+        let config_user = config_password.as_ref().and_then(|_| {
+            let name = username.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        });
         Self {
             path,
             config_user,
@@ -347,6 +353,21 @@ mod tests {
         );
         let session = auth.login("admin", "admin").expect("дефолтная пара входит");
         assert!(auth.session_valid(&session));
+    }
+
+    #[test]
+    fn config_username_without_password_keeps_the_default_admin() {
+        // Регресс: логин Soulseek без веб-пароля переименовывал встроенного
+        // admin, и смена кредов в «Настройках» отвечала 401 на верный пароль.
+        let dir = temp_dir("useronly");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "souluser", "");
+        assert_eq!(auth.username(), "admin");
+        assert!(auth.is_default_password());
+        assert!(auth.login("admin", "admin").is_ok());
+        auth.change_credentials("admin", "dima", "newpassword1")
+            .expect("смена работает при дефолтной паре");
+        assert!(auth.login("dima", "newpassword1").is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
