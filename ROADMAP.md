@@ -104,13 +104,18 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 ## Продукт (по приоритету)
 
 0. ✅ **Вход в веб-морду + двуязычный UI — блокер юзабилити (владелец, 21.12.2026).**
-   *Сделано (PR «feat(web): login, sessions, RU/EN, auto theme»): `src/webauth.rs` — argon2id
-   в `<state_dir>/web_auth.json` (0600), сессии uuid v4 в памяти TTL 30 дней, лимит попыток с
-   нарастающей паузой; публичные `/api/session|login|logout|setup` вне `token_gate`,
-   `authorized()` и ворота принимают Bearer **или** cookie; мастер первого запуска требует
-   API-ключ, если он задан; UI — экраны настройки/входа, «Выйти», одноразовая миграция
-   `localStorage["slskrd-token"]`, словари RU/EN (дефолт — язык браузера), тема `auto` из
-   `prefers-color-scheme` с ручным override.*
+   *Сделано (v0.6.0→v0.7.0): `src/webauth.rs` — логин/пароль из конфига
+   (`web_username`/`web_password` или `SLSKRD_WEB_*`), сессии uuid v4 в памяти TTL 30 дней,
+   лимит попыток с нарастающей паузой; публичные `/api/session|login|logout` вне
+   `token_gate`, `authorized()` и ворота принимают Bearer **или** cookie; UI — форма входа,
+   «Выйти», одноразовая миграция `localStorage["slskrd-token"]`, словари RU/EN (дефолт —
+   язык браузера), тема `auto` из `prefers-color-scheme` с ручным override.*
+   *Пересмотр 22.12.2026 (решение владельца «сделай просто, как у slskd»): мастер первого
+   запуска и хеш в `web_auth.json` убраны — креды задаются в конфиге, как у slskd; если
+   пароль не задан, демон генерирует его в `<state_dir>/web_password` (0600). Причина
+   отказа от мастера: требование API-ключа в браузере — не отраслевая норма, а
+   bootstrap-код в лог (Jenkins-style) не стоил сложности; риск «кто первый в сети» при
+   этом не возникает.*
    При заданном `api_token` (обязателен, если `http_bind` не на loopback) страница `/` читает
    Bearer-токен из `localStorage["slskrd-token"]`, но **поля ввода в UI нет**: в чистом браузере
    или на новом устройстве пользователь видит `access denied: API token required` и дальше только

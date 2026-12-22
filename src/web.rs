@@ -93,8 +93,8 @@ mod tests {
         // (ROADMAP п.0). Прежний guard требовал обратного; ключ остался
         // только в одноразовой миграции старого `slskrd-token`.
         assert!(
-            INDEX.contains("/api/login") && INDEX.contains("/api/setup"),
-            "форма входа и мастер первого запуска обязаны звать /api/login и /api/setup"
+            INDEX.contains("/api/login") && INDEX.contains("/api/session"),
+            "форма входа обязана звать /api/login и /api/session"
         );
         assert!(
             !INDEX.contains("localStorage.setItem(\"slskrd-token\""),
@@ -220,24 +220,20 @@ mod tests {
     #[test]
     fn index_page_web_auth_lang_theme_guards() {
         assert!(
-            INDEX.contains("id=\"auth-form\"") && INDEX.contains("auth-soulseek"),
-            "экран входа/мастера обязан существовать"
+            INDEX.contains("id=\"auth-form\""),
+            "экран входа обязан существовать"
         );
         assert!(
             INDEX.contains("/api/session") && INDEX.contains("/api/logout"),
             "UI обязан спрашивать состояние сессии и уметь выходить"
         );
         assert!(
-            INDEX.contains("use_soulseek_password"),
-            "галочка «использовать пароль Soulseek» должна быть в мастере"
+            INDEX.contains("suggested_username"),
+            "форма входа подставляет логин из конфига"
         );
         assert!(
-            INDEX.contains("auth-token-row") && INDEX.contains("label_api_key"),
-            "мастер обязан принимать API-ключ: иначе чистый браузер не настроит админа"
-        );
-        assert!(
-            INDEX.contains("password_too_short") && INDEX.contains("err_password_short_soulseek"),
-            "короткий пароль Soulseek должен объясняться, а не тонуть в общем 400"
+            !INDEX.contains("/api/setup"),
+            "мастера первого запуска больше нет: креды задаются в конфиге, как в slskd"
         );
         assert!(
             INDEX.contains("prefers-color-scheme") && INDEX.contains("data-theme-mode"),

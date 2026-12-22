@@ -16,7 +16,7 @@ use futures_util::stream;
 use serde_json::json;
 
 use crate::engine::{self, Engine};
-use crate::webauth::{LoginError, SetupError};
+use crate::webauth::LoginError;
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
@@ -327,7 +327,6 @@ pub fn router(
         .route("/api/session", get(web_session))
         .route("/api/login", post(web_login))
         .route("/api/logout", post(web_logout))
-        .route("/api/setup", post(web_setup))
         .with_state(state.clone());
     // Известные батчи восстанавливаем из истории: `batchId` есть в записи,
     // иначе повтор уже принятого id после рестарта проходил как новый заказ.
@@ -430,7 +429,7 @@ fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
 /// Фикстура для тестовых конструкторов `ApiState`: без файла и без кред.
 #[cfg(test)]
 fn test_web() -> Arc<crate::webauth::WebAuth> {
-    Arc::new(crate::webauth::WebAuth::in_memory())
+    Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"))
 }
 
 /// Сравнение секрета за постоянное время (длина не скрывается; для токенов
@@ -511,39 +510,14 @@ pub(crate) struct WebLoginRequest {
     token: String,
 }
 
-#[derive(Debug, Default, serde::Deserialize)]
-pub(crate) struct WebSetupRequest {
-    #[serde(default)]
-    username: String,
-    #[serde(default)]
-    password: String,
-    /// Осознанная галочка «использовать пароль Soulseek» (по умолчанию нет).
-    #[serde(default)]
-    use_soulseek_password: bool,
-}
-
-/// Состояние входа для UI: настроен ли админ и авторизован ли этот браузер.
-/// Публично by design — странице нужно решить, что показать: мастер, форму
-/// входа или интерфейс.
+/// Состояние входа для UI: авторизован ли этот браузер и каким логином.
 async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    let configured = state.web.configured();
-    let authenticated = configured
-        && (session_cookie_ok(&state.web, &headers)
-            || state
-                .token
-                .as_deref()
-                .is_some_and(|expected| credential_ok(&headers, expected)));
-    let username = if authenticated {
-        state.web.username()
-    } else {
-        None
-    };
+    let authenticated = session_cookie_ok(&state.web, &headers);
     Json(json!({
-        "configured": configured,
         "authenticated": authenticated,
-        "username": username,
-        // Подсказка для мастера: логин Soulseek, пока админ не создан.
-        "suggested_username": if configured { None } else { Some(state.web.default_username()) },
+        "username": if authenticated { Some(state.web.username()) } else { None },
+        // Подсказка для формы входа: логин из конфига.
+        "suggested_username": state.web.username(),
     }))
     .into_response()
 }
@@ -577,9 +551,9 @@ async fn web_login(
             })),
         )
             .into_response(),
-        Err(LoginError::NotConfigured) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "веб-админ ещё не создан", "code": "setup_required"})),
+        Err(LoginError::Disabled) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "вход в веб-морду выключен: нет пароля", "code": "web_login_disabled"})),
         )
             .into_response(),
         Err(LoginError::BadCredentials) => (
@@ -601,74 +575,6 @@ async fn web_logout(State(state): State<ApiState>, headers: HeaderMap) -> Respon
             .insert(axum::http::header::SET_COOKIE, value);
     }
     response
-}
-
-/// Мастер первого запуска. Если задан API-ключ, требует его: иначе первый, кто
-/// открыл морду в сети, назначил бы себя админом и получил доступ к аккаунту
-/// Soulseek (личный демон, публичной регистрации нет).
-async fn web_setup(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(body): Json<WebSetupRequest>,
-) -> Response {
-    if state.web.configured() {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "веб-админ уже настроен", "code": "already_configured"})),
-        )
-            .into_response();
-    }
-    if let Some(expected) = state.token.as_deref() {
-        if !credential_ok(&headers, expected) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": "для первичной настройки нужен API-ключ из конфига",
-                    "code": "setup_requires_token",
-                })),
-            )
-                .into_response();
-        }
-    }
-    let username = if body.username.trim().is_empty() {
-        state.web.default_username().to_owned()
-    } else {
-        body.username.clone()
-    };
-    let password = if body.use_soulseek_password {
-        state.web.soulseek_password().to_owned()
-    } else {
-        body.password.clone()
-    };
-    match state.web.setup(&username, &password) {
-        Ok(id) => session_created(id.as_str()),
-        Err(SetupError::AlreadyConfigured) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error": "веб-админ уже настроен", "code": "already_configured"})),
-        )
-            .into_response(),
-        Err(SetupError::UsernameRequired) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "нужен логин", "code": "username_required"})),
-        )
-            .into_response(),
-        Err(SetupError::PasswordTooShort) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("пароль короче {} символов", crate::webauth::MIN_PASSWORD_LEN),
-                "code": "password_too_short",
-            })),
-        )
-            .into_response(),
-        Err(SetupError::Storage(error)) => {
-            tracing::error!(event = "web_auth.persist_failed", error = %error);
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": format!("не удалось сохранить: {error}")})),
-            )
-                .into_response()
-        }
-    }
 }
 
 /// Ворота перед ВСЕМИ /api-роутами, ДО экстракторов: запрос без токена с
@@ -4175,7 +4081,10 @@ mod token_gate_tests {
     use tower::ServiceExt;
 
     fn gated(expected: Option<&str>) -> Router {
-        gated_with(expected, Arc::new(crate::webauth::WebAuth::in_memory()))
+        gated_with(
+            expected,
+            Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+        )
     }
 
     fn gated_with(expected: Option<&str>, web: Arc<crate::webauth::WebAuth>) -> Router {
@@ -4249,10 +4158,8 @@ mod token_gate_tests {
     /// продолжают ходить по ключу, а браузер после входа — по cookie.
     #[tokio::test]
     async fn valid_session_cookie_passes_gate() {
-        let dir = std::env::temp_dir().join(format!("slskrd-gate-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let web = Arc::new(crate::webauth::WebAuth::load(dir.to_str().unwrap(), "", ""));
-        let session = web.setup("admin", "longenough").unwrap();
+        let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
+        let session = web.login("admin", "longenough").unwrap();
         let cookie = format!("{}={}", crate::webauth::SESSION_COOKIE, session);
 
         let mut req = body();
@@ -4283,7 +4190,5 @@ mod token_gate_tests {
         req.headers_mut().insert("cookie", cookie.parse().unwrap());
         let response = gated_with(Some("secret"), web).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-
-        std::fs::remove_dir_all(&dir).ok();
     }
 }

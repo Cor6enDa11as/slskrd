@@ -465,17 +465,16 @@ repository unit's example value is 256; adjust it for your workload).
 - **Binding to a non-loopback address without `api_token` is refused at startup.**
 - Put the Soulseek password and API token in the environment, not world-readable files;
   `deploy/install.sh` writes `/etc/slskrd/env` with mode `0600`.
-- The web UI has its **own admin login** (username + password, `argon2id`, stored as
-  `<state_dir>/web_auth.json` with mode `0600`). Sign-in returns an `HttpOnly`,
-  `SameSite=Strict` session cookie; sessions live in memory and expire after 30 days, so
-  a daemon restart asks for the password again. The Soulseek account and the API key stay
-  separate secrets — the web password is not the Soulseek password unless you explicitly
-  tick "use the Soulseek password" in the first-run wizard.
-- First run (no `web_auth.json`): the page shows a setup screen. When `api_token` is
-  configured, setup **requires that key** (`Authorization: Bearer <api_token>`), otherwise
-  anyone who could open the page on the network would claim admin. Existing installs
-  migrate automatically: the old `localStorage` token is exchanged once for a cookie and
-  deleted.
+- The web UI asks for a username and password, the way slskd does: set
+  `web_username`/`web_password` in the config or `SLSKRD_WEB_USERNAME`/
+  `SLSKRD_WEB_PASSWORD` in the environment (recommended — the secret stays out of the
+  file). `web_username` defaults to the Soulseek username; the API key stays a separate
+  secret for machines. There is no public sign-up and no first-run wizard: if no web
+  password is configured, the daemon generates one at startup and writes it to
+  `<state_dir>/web_password` (mode `0600`), so the page is never open to the network.
+- Sign-in returns an `HttpOnly`, `SameSite=Strict` session cookie; sessions live in
+  memory and expire after 30 days, so a daemon restart asks for the password again.
+  Failed attempts are throttled with a growing pause.
 - API clients (Soulbeet, MCP, scripts) keep using the bearer token / `X-API-Key`
   unchanged; `/api/session`, `/api/login`, `/api/logout` and `/api/setup` are the only
   unauthenticated endpoints (setup additionally requires the API key, see above).
