@@ -1,6 +1,6 @@
 {
   "name": "slskrd-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for slskrd — Soulseek search and downloads as agent tools",
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsup src/index.ts --format esm --target node20 --clean",
+    "build": "tsup",
     "typecheck": "tsc --noEmit",
     "start": "node dist/index.js"
   },
