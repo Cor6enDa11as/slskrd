@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -41,6 +42,9 @@ struct Inner {
     sessions: HashMap<String, Instant>,
     failed: u32,
     blocked_until: Option<Instant>,
+    /// Неудачи по каждому адресу: один упорный клиент не блокирует вход
+    /// остальным (за прокси здесь будет адрес прокси — общий счётчик выше).
+    failed_by_ip: HashMap<IpAddr, (u32, Option<Instant>)>,
 }
 
 pub struct WebAuth {
@@ -158,29 +162,34 @@ impl WebAuth {
 
     /// Вход. Счётчик неудач общий для демона (он персональный, один оператор):
     /// после серии ошибок пауза растёт, чтобы перебор не был бесплатным.
-    pub fn login(&self, username: &str, password: &str) -> Result<String, LoginError> {
+    pub fn login(
+        &self,
+        ip: Option<IpAddr>,
+        username: &str,
+        password: &str,
+    ) -> Result<String, LoginError> {
         let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
-        if let Some(until) = inner.blocked_until {
-            let now = Instant::now();
-            if now < until {
-                return Err(LoginError::TooManyAttempts(
-                    until.duration_since(now).as_secs().max(1),
-                ));
-            }
-            inner.blocked_until = None;
+        if let Some(wait) = blocked_for(&inner, ip) {
+            return Err(LoginError::TooManyAttempts(wait));
         }
         if self.verify(&inner, username, password) {
             inner.failed = 0;
             inner.blocked_until = None;
+            if let Some(ip) = ip {
+                inner.failed_by_ip.remove(&ip);
+            }
             return Ok(new_session(&mut inner));
         }
         inner.failed = inner.failed.saturating_add(1);
         if inner.failed >= MAX_FAILED_BEFORE_BLOCK {
-            let over = inner.failed - MAX_FAILED_BEFORE_BLOCK;
-            let seconds = 5u64
-                .saturating_mul(1u64 << over.min(6))
-                .min(MAX_BLOCK_SECONDS);
-            inner.blocked_until = Some(Instant::now() + Duration::from_secs(seconds));
+            inner.blocked_until = Some(Instant::now() + backoff(inner.failed));
+        }
+        if let Some(ip) = ip {
+            let entry = inner.failed_by_ip.entry(ip).or_insert((0, None));
+            entry.0 = entry.0.saturating_add(1);
+            if entry.0 >= MAX_FAILED_BEFORE_BLOCK {
+                entry.1 = Some(Instant::now() + backoff(entry.0));
+            }
         }
         Err(LoginError::BadCredentials)
     }
@@ -217,6 +226,7 @@ impl WebAuth {
         current_password: &str,
         username: &str,
         password: &str,
+        keep_session: Option<&str>,
     ) -> Result<(), CredentialsError> {
         let username = username.trim();
         if username.is_empty() {
@@ -247,6 +257,10 @@ impl WebAuth {
             return Err(CredentialsError::Storage(error));
         }
         inner.stored = Some(stored);
+        // Смена пароля отзывает остальные сессии: украденная cookie не должна
+        // переживать смену секрета. Текущая остаётся, чтобы не выкинуть владельца.
+        let keep = keep_session.map(str::to_owned);
+        inner.sessions.retain(|id, _| Some(id) == keep.as_ref());
         Ok(())
     }
 
@@ -278,36 +292,119 @@ impl WebAuth {
     }
 
     fn persist(&self, stored: &Stored) -> Result<(), String> {
-        if self.path.as_os_str().is_empty() {
-            return Ok(());
-        }
-        let json =
-            serde_json::to_vec_pretty(stored).map_err(|error| format!("serialize: {error}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&tmp)
-            .map_err(|error| format!("open {}: {error}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(&json)
-            .map_err(|error| format!("write {}: {error}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("fsync {}: {error}", tmp.display()))?;
-        drop(file);
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|error| format!("rename {}: {error}", self.path.display()))?;
-        Ok(())
+        persist_to(&self.path, stored)
     }
+}
+
+/// Запись кредов в файл 0600 — атомарно (tmp + rename). Отдельная функция:
+/// её же использует сброс пароля по SSH.
+fn persist_to(path: &std::path::Path, stored: &Stored) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let json = serde_json::to_vec_pretty(stored).map_err(|error| format!("serialize: {error}"))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| format!("open {}: {error}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(&json)
+        .map_err(|error| format!("write {}: {error}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("fsync {}: {error}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|error| format!("rename {}: {error}", path.display()))?;
+    Ok(())
+}
+
+/// Запись секрета в файл 0600 (API-ключ). Атомарно: tmp + rename.
+pub fn write_private_file(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|error| format!("open {}: {error}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(contents.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .map_err(|error| format!("write {}: {error}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("fsync {}: {error}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|error| format!("rename {}: {error}", path.display()))
+}
+
+/// «Забыл пароль» для SSH-доступа: выключает веб-креды из конфига и кладёт
+/// одноразовый временный пароль (возвращается вызывающему — печатается один
+/// раз в stdout, в логи не попадает). Логин — `admin`.
+pub fn reset_password_to_temp(state_dir: &str, username: &str) -> Result<String, String> {
+    let path = PathBuf::from(state_dir).join("web_auth.json");
+    let username = if username.trim().is_empty() {
+        DEFAULT_USERNAME.to_owned()
+    } else {
+        username.trim().to_owned()
+    };
+    let password = format!("{}", uuid::Uuid::new_v4().simple());
+    let salt = SaltString::encode_b64(uuid::Uuid::new_v4().as_bytes())
+        .map_err(|error| format!("salt: {error}"))?;
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|error| format!("hash: {error}"))?
+        .to_string();
+    let stored = Stored {
+        username,
+        password_hash: hash,
+    };
+    persist_to(&path, &stored)?;
+    Ok(password)
+}
+
+/// Сколько секунд осталось до конца паузы (глобальной или адресной).
+fn blocked_for(inner: &Inner, ip: Option<IpAddr>) -> Option<u64> {
+    let now = Instant::now();
+    if let Some(until) = inner.blocked_until {
+        if now < until {
+            return Some(until.duration_since(now).as_secs().max(1));
+        }
+    }
+    if let Some(ip) = ip {
+        if let Some((_, Some(until))) = inner.failed_by_ip.get(&ip) {
+            if now < *until {
+                return Some(until.duration_since(now).as_secs().max(1));
+            }
+        }
+    }
+    None
+}
+
+/// Пауза растёт с числом неудач: 5 с, 10, 20 … до 300 с.
+fn backoff(failed: u32) -> Duration {
+    let over = failed.saturating_sub(MAX_FAILED_BEFORE_BLOCK);
+    Duration::from_secs(
+        5u64.saturating_mul(1u64 << over.min(6))
+            .min(MAX_BLOCK_SECONDS),
+    )
 }
 
 fn effective_username(config_user: &Option<String>, inner: &Inner) -> String {
@@ -348,10 +445,12 @@ mod tests {
         assert_eq!(auth.username(), "admin");
         assert!(auth.is_default_password());
         assert_eq!(
-            auth.login("admin", "wrong").unwrap_err(),
+            auth.login(None, "admin", "wrong").unwrap_err(),
             LoginError::BadCredentials
         );
-        let session = auth.login("admin", "admin").expect("дефолтная пара входит");
+        let session = auth
+            .login(None, "admin", "admin")
+            .expect("дефолтная пара входит");
         assert!(auth.session_valid(&session));
     }
 
@@ -363,10 +462,10 @@ mod tests {
         let auth = WebAuth::load(dir.to_str().unwrap(), "souluser", "");
         assert_eq!(auth.username(), "admin");
         assert!(auth.is_default_password());
-        assert!(auth.login("admin", "admin").is_ok());
-        auth.change_credentials("admin", "dima", "newpassword1")
+        assert!(auth.login(None, "admin", "admin").is_ok());
+        auth.change_credentials("admin", "dima", "newpassword1", None)
             .expect("смена работает при дефолтной паре");
-        assert!(auth.login("dima", "newpassword1").is_ok());
+        assert!(auth.login(None, "dima", "newpassword1").is_ok());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -376,28 +475,32 @@ mod tests {
         assert_eq!(auth.username(), "webadmin");
         assert!(!auth.is_default_password());
         assert_eq!(
-            auth.login("admin", "admin").unwrap_err(),
+            auth.login(None, "admin", "admin").unwrap_err(),
             LoginError::BadCredentials
         );
-        assert!(auth.login("webadmin", "fromconfig123").is_ok());
+        assert!(auth.login(None, "webadmin", "fromconfig123").is_ok());
     }
 
     #[test]
     fn change_credentials_persists_hash_and_keeps_sessions() {
         let dir = temp_dir("change");
         let auth = WebAuth::load(dir.to_str().unwrap(), "", "");
-        let session = auth.login("admin", "admin").unwrap();
-        auth.change_credentials("admin", "dima", "newpassword1")
+        let session = auth.login(None, "admin", "admin").unwrap();
+        let other = auth.login(None, "admin", "admin").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", Some(&session))
             .expect("смена");
         assert_eq!(auth.username(), "dima");
         assert!(!auth.is_default_password());
-        // Текущая сессия жива, старый пароль больше не пускает.
+        // Текущая сессия жива, посторонняя отозвана, старый пароль мёртв.
         assert!(auth.session_valid(&session));
+        assert!(!auth.session_valid(&other), "остальные сессии отзываются");
         assert_eq!(
-            auth.login("admin", "admin").unwrap_err(),
+            auth.login(None, "admin", "admin").unwrap_err(),
             LoginError::BadCredentials
         );
-        let fresh = auth.login("dima", "newpassword1").expect("новый пароль");
+        let fresh = auth
+            .login(None, "dima", "newpassword1")
+            .expect("новый пароль");
         assert!(auth.session_valid(&fresh));
 
         let raw = std::fs::read_to_string(dir.join("web_auth.json")).unwrap();
@@ -415,7 +518,7 @@ mod tests {
         // Перезапуск: новые креды читаются из файла, сессии — нет.
         let reloaded = WebAuth::load(dir.to_str().unwrap(), "", "");
         assert_eq!(reloaded.username(), "dima");
-        assert!(reloaded.login("dima", "newpassword1").is_ok());
+        assert!(reloaded.login(None, "dima", "newpassword1").is_ok());
         assert!(!reloaded.session_valid(&session));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -424,17 +527,17 @@ mod tests {
     fn change_requires_current_password_and_valid_input() {
         let auth = WebAuth::in_memory_default();
         assert_eq!(
-            auth.change_credentials("nope", "dima", "newpassword1")
+            auth.change_credentials("nope", "dima", "newpassword1", None)
                 .unwrap_err(),
             CredentialsError::BadCurrent
         );
         assert_eq!(
-            auth.change_credentials("admin", "  ", "newpassword1")
+            auth.change_credentials("admin", "  ", "newpassword1", None)
                 .unwrap_err(),
             CredentialsError::UsernameRequired
         );
         assert_eq!(
-            auth.change_credentials("admin", "dima", "short")
+            auth.change_credentials("admin", "dima", "short", None)
                 .unwrap_err(),
             CredentialsError::PasswordTooShort
         );
@@ -445,13 +548,31 @@ mod tests {
     }
 
     #[test]
+    fn reset_password_writes_temp_hash_and_kills_old_credentials() {
+        let dir = temp_dir("reset");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "");
+        auth.change_credentials("admin", "dima", "oldpassword1", None)
+            .unwrap();
+        let temp = reset_password_to_temp(dir.to_str().unwrap(), "operator").expect("сброс");
+        let reloaded = WebAuth::load(dir.to_str().unwrap(), "", "");
+        assert_eq!(reloaded.username(), "operator");
+        assert!(reloaded.login(None, "operator", &temp).is_ok());
+        assert!(!reloaded.is_default_password());
+        assert_eq!(
+            reloaded.login(None, "dima", "oldpassword1").unwrap_err(),
+            LoginError::BadCredentials
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn wrong_credentials_are_throttled() {
         let auth = WebAuth::in_memory_default();
         // Порог — 5 неудач; после пятой вход притормаживается.
         for _ in 0..5 {
-            let _ = auth.login("admin", "wrong");
+            let _ = auth.login(None, "admin", "wrong");
         }
-        match auth.login("admin", "admin") {
+        match auth.login(None, "admin", "admin") {
             Err(LoginError::TooManyAttempts(wait)) => assert!(wait >= 1),
             other => panic!("ожидалась пауза, получено {other:?}"),
         }

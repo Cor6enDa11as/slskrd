@@ -120,9 +120,19 @@ async fn main() {
         tracing_subscriber::fmt().with_env_filter(filter).init();
     }
 
-    let config_path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "/etc/slskrd/slskrd.toml".to_owned());
+    // Подкоманда восстановления доступа: `slskrd reset-password [config]`.
+    // Работает без сети и без запуска демона, требует только чтения state_dir.
+    let args: Vec<String> = std::env::args().collect();
+    let reset_password = args.get(1).map(String::as_str) == Some("reset-password");
+    let config_path = if reset_password {
+        args.get(2)
+            .cloned()
+            .unwrap_or_else(|| "/etc/slskrd/slskrd.toml".to_owned())
+    } else {
+        args.get(1)
+            .cloned()
+            .unwrap_or_else(|| "/etc/slskrd/slskrd.toml".to_owned())
+    };
 
     let config = match Config::load(&config_path) {
         Ok(config) => config,
@@ -131,6 +141,22 @@ async fn main() {
             std::process::exit(2);
         }
     };
+
+    if reset_password {
+        match webauth::reset_password_to_temp(&config.state_dir, "admin") {
+            Ok(password) => {
+                println!("Новый пароль веб-морды: {password}");
+                println!(
+                    "Логин: admin. Перезапустите демон (systemctl restart slskrd) — пароль читается при старте — и смените его в «Настройках»."
+                );
+                std::process::exit(0);
+            }
+            Err(error) => {
+                error!("не удалось сбросить пароль: {error}");
+                std::process::exit(6);
+            }
+        }
+    }
 
     info!(
         "slskrd {} — сервер {}, порт прослушивания {}",
@@ -147,7 +173,15 @@ async fn main() {
         }
     };
 
-    let api_token = (!config.api_token.trim().is_empty()).then(|| config.api_token.clone());
+    // API-ключ: файл `<state_dir>/api_token` (его пишет перегенерация из
+    // «Настроек») важнее конфига/окружения — иначе ротация не переживёт рестарт.
+    let token_file = std::path::Path::new(&config.state_dir).join("api_token");
+    let file_token = std::fs::read_to_string(&token_file)
+        .ok()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let api_token = file_token
+        .or_else(|| (!config.api_token.trim().is_empty()).then(|| config.api_token.clone()));
     // Админ веб-морды — отдельная сущность: свой пароль (argon2id) в
     // state_dir, аккаунт Soulseek и API-ключ остаются как были.
     // Веб-вход — как в slskd: логин/пароль из конфига (web_username/
@@ -191,6 +225,51 @@ async fn main() {
     };
     info!("HTTP API на http://{bind}");
 
+    // Необязательный HTTPS-листенер. Нужен там, где TLS не терминирует
+    // Tailscale или обратный прокси; сертификат и ключ — PEM из конфига.
+    let https_bind = config.https_bind.trim().to_owned();
+    if !https_bind.is_empty() {
+        // Провайдер TLS — ring (см. Cargo.toml): rustls требует явной
+        // установки, когда фича aws-lc-rs не включена. Функция помечена
+        // deprecated из-за отсутствия пост-квантовых алгоритмов у ring — это
+        // осознанный компромисс: aws-lc-rs не собирается под aarch64-musl без
+        // cmake/nasm, а TLS здесь транспортный, не PQ-критичный.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let addr: std::net::SocketAddr = match https_bind.parse() {
+            Ok(addr) => addr,
+            Err(error) => {
+                error!("https_bind={https_bind}: {error}");
+                std::process::exit(7);
+            }
+        };
+        let tls = match axum_server::tls_rustls::RustlsConfig::from_pem_file(
+            &config.https_cert,
+            &config.https_key,
+        )
+        .await
+        {
+            Ok(tls) => tls,
+            Err(error) => {
+                error!(
+                    "не удалось загрузить TLS-сертификат {} / {}: {error}",
+                    config.https_cert, config.https_key
+                );
+                std::process::exit(7);
+            }
+        };
+        let tls_app = app.clone();
+        tokio::spawn(async move {
+            if let Err(error) = axum_server::bind_rustls(addr, tls)
+                .serve(tls_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .await
+            {
+                error!("HTTPS-сервер завершился с ошибкой: {error}");
+            }
+        });
+        info!("HTTPS API на https://{https_bind}");
+    }
+
     let engine_for_shutdown = engine.clone();
     let shutdown = async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -204,9 +283,12 @@ async fn main() {
         }
     };
 
-    if let Err(error) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
+    if let Err(error) = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
     {
         error!("HTTP-сервер завершился с ошибкой: {error}");
     }

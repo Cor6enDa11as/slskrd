@@ -122,3 +122,26 @@ jobs:
 
       - name: Check all targets on MSRV
         run: cargo check --all-targets --locked
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Известные уязвимости в зависимостях (RUSTSEC). Падение блокирует мерж:
+      # демон ходит в сеть и принимает HTTP, CVE в TLS/HTTP-стеке — не теория.
+      - name: Audit dependencies
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # RUSTSEC-2025-0134: rustls-pemfile не поддерживается, но это
+          # транзитивная зависимость axum-server без уязвимости; замены у
+          # апстрима пока нет. Уязвимости (vulnerability) не игнорируются.
+          ignore: RUSTSEC-2025-0134

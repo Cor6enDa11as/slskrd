@@ -1,6 +1,6 @@
 [package]
 name = "slskrd"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Dima <Cor6enDa11as@users.noreply.github.com>", "Hermes Agent (Nous Research)"]
@@ -16,6 +16,11 @@ categories = ["command-line-utilities", "network-programming"]
 # вернуть crates.io-версию после релиза с этим исправлением.
 soulseek-rs-lib = { git = "https://github.com/michel/soulseek-rs", rev = "0b282a71ebb72a971a304d5d4082051b13abde02" }
 axum = { version = "0.7", default-features = false, features = ["json", "http1", "tokio", "query"] }
+# Необязательный HTTPS-листенер (PEM-сертификат из конфига).
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+# Крипто-провайдер выбираем сами: ring собирается без cmake/nasm и переживает
+# кросс-сборку aarch64-musl (aws-lc-rs требует внешний тулчейн).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 serde = { version = "1", features = ["derive"] }

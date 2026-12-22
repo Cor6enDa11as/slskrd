@@ -244,6 +244,14 @@ mod tests {
             "пока действует admin/admin, UI показывает предупреждение"
         );
         assert!(
+            INDEX.contains("forgot_hint") && INDEX.contains("reset-password"),
+            "на экране входа должен быть путь восстановления доступа через SSH"
+        );
+        assert!(
+            INDEX.contains("apikey-rotate") && INDEX.contains("/api/apikey/rotate"),
+            "в «Настройках» должна быть перегенерация API-ключа"
+        );
+        assert!(
             !INDEX.contains("/api/setup"),
             "мастера первого запуска больше нет: креды задаются в конфиге, как в slskd"
         );
