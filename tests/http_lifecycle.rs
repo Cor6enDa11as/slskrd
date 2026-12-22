@@ -712,5 +712,137 @@ mod engine {
             assert_eq!(order.status(), 400);
             engine.shutdown().await.unwrap();
         }
+
+        /// Утечка администраторского ключа не должна давать админку: ключ
+        /// больше не меняется на cookie, session-only маршруты его отвергают,
+        /// а ротация из сессии убивает старый секрет.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn machine_key_cannot_mint_session_or_touch_admin_surface() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(vec![hit()]));
+            let dir = std::env::temp_dir().join(format!(
+                "slskrd-apikey-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let web =
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
+            let settings = std::sync::Arc::new(crate::api::SettingsInfo {
+                state_dir: dir.to_string_lossy().into_owned(),
+                api_key_set: true,
+                ..Default::default()
+            });
+            let old_key = "old-admin-key-0123456789abcdef";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(old_key.to_owned()),
+                std::collections::HashMap::new(),
+                web.clone(),
+                settings,
+            );
+
+            // 1. Обмен ключа на сессию закрыт: поле token больше не принимается.
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(r#"{{"token":"{old_key}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401, "ключ не должен давать сессию");
+
+            // 2. session-only маршруты недоступны машинному ключу.
+            for (method, uri) in [
+                ("GET", "/api/apikey"),
+                ("POST", "/api/apikey/rotate"),
+                ("POST", "/api/credentials"),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("x-api-key", old_key)
+                            .header("content-type", "application/json")
+                            .body(Body::from("{}"))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 403, "{method} {uri}");
+            }
+
+            // 3. Ротация из веб-сессии: старый ключ умирает, новый работает,
+            //    файл 0600.
+            let session = web.login(None, "admin", "longenough").unwrap();
+            let cookie = format!("slskrd_session={session}");
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/apikey/rotate")
+                        .header("cookie", &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let new_key = body["api_key"].as_str().expect("новый ключ").to_owned();
+            assert_ne!(new_key, old_key);
+
+            let old = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/settings")
+                        .header("x-api-key", old_key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(old.status(), 401, "старый ключ обязан умереть");
+            let new = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/settings")
+                        .header("x-api-key", &new_key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(new.status(), 200);
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir.join("api_token"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            engine.shutdown().await.unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 }

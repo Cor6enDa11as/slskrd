@@ -185,7 +185,9 @@ impl Config {
             ));
         }
         // Машинные ключи: роль из известного набора, длина секрета как у slskd,
-        // CIDR парсится заранее — иначе ошибка всплывёт только при запросе.
+        // CIDR парсится заранее, одинаковые секреты запрещены — иначе роль
+        // зависела бы от порядка обхода HashMap.
+        let mut seen_keys = std::collections::HashSet::new();
         for (name, entry) in &config.api_keys {
             let role = entry.role_or_default();
             if role != "administrator" && role != "read_only" {
@@ -197,6 +199,11 @@ impl Config {
             if key.chars().count() < 16 || key.chars().count() > 255 {
                 return Err(format!("api_keys.{name}.key: длина 16..255 символов"));
             }
+            if !seen_keys.insert(key.to_owned()) {
+                return Err(format!(
+                    "api_keys.{name}.key повторяет секрет другого ключа — роль была бы случайной"
+                ));
+            }
             for part in entry
                 .cidr
                 .split(',')
@@ -206,6 +213,9 @@ impl Config {
                 part.parse::<ipnet::IpNet>()
                     .map_err(|error| format!("api_keys.{name}.cidr={part}: {error}"))?;
             }
+        }
+        if config.state_dir.trim().is_empty() {
+            return Err("state_dir пуст: укажите каталог состояния".to_owned());
         }
         // v0-стейджинг по умолчанию — тот же каталог загрузок: клиент может
         // монтировать его как свой DOWNLOAD_PATH.
@@ -236,16 +246,27 @@ impl Config {
                 }
             }
         }
-        // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
-        // трафик, но и запись на диск. На 127.0.0.1 это допустимо (локальный
-        // скрипт), на 0.0.0.0/LAN — нет. Раньше проверка молча пропускала.
-        if config.api_token.trim().is_empty()
-            && config.api_keys.is_empty()
-            && !is_loopback_bind(&config.http_bind)
+        // Основной ключ и машинный не должны совпадать: тогда роль зависела бы
+        // от того, кто проверяется первым.
+        let primary = config.api_token.trim();
+        if !primary.is_empty()
+            && config
+                .api_keys
+                .values()
+                .any(|entry| entry.key.trim() == primary)
         {
+            return Err("api_token совпадает с ключом из [api_keys.*]".to_owned());
+        }
+        // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
+        // трафик, но и запись на диск. Проверяем ЛЮБОЙ выставленный наружу
+        // листенер: https_bind тоже обслуживает тот же роутер, и «http на
+        // loopback, https на 0.0.0.0» иначе тихо отдавал бы API без ключа.
+        let exposed = !is_loopback_bind(&config.http_bind)
+            || (!config.https_bind.trim().is_empty() && !is_loopback_bind(&config.https_bind));
+        if config.api_token.trim().is_empty() && config.api_keys.is_empty() && exposed {
             return Err(format!(
-                "http_bind={} снаружи loopback без api_token/api_keys — задайте ключ",
-                config.http_bind
+                "bind снаружи loopback без api_token/api_keys (http_bind={}, https_bind={}) — задайте ключ",
+                config.http_bind, config.https_bind
             ));
         }
         Ok(config)
@@ -310,6 +331,49 @@ mod https_config_tests {
         );
         let error = Config::load(&path).unwrap_err();
         assert!(error.contains("https_cert"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn https_bind_outside_loopback_without_keys_is_refused() {
+        // http на loopback, https наружу и ни одного ключа: раньше проверка
+        // смотрела только http_bind, и API был открыт без аутентификации.
+        let path = write_config(
+            "tls-exposed",
+            "username = \"u\"\npassword = \"p\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"0.0.0.0:5031\"\nhttps_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n",
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("без api_token"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+
+        // С ключом та же конфигурация допустима (это и есть штатный HTTPS).
+        let path = write_config(
+            "tls-with-key",
+            "username = \"u\"\npassword = \"p\"\napi_token = \"0123456789abcdef0123\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"127.0.0.1:5031\"\nhttps_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n",
+        );
+        assert!(
+            Config::load(&path).is_ok(),
+            "https на loopback с ключом законен"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn duplicate_api_keys_are_refused() {
+        let path = write_config(
+            "dupe",
+            "username = \"u\"\npassword = \"p\"\napi_token = \"0123456789abcdef0123\"\n[api_keys.a]\nkey = \"0123456789abcdef0123\"\nrole = \"administrator\"\n",
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("совпадает"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+
+        let path = write_config(
+            "dupe2",
+            "username = \"u\"\npassword = \"p\"\n[api_keys.a]\nkey = \"aaaaaaaaaaaaaaaa\"\nrole = \"administrator\"\n[api_keys.b]\nkey = \"aaaaaaaaaaaaaaaa\"\nrole = \"read_only\"\n",
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("повторяет"), "получено: {error}");
         std::fs::remove_file(path).ok();
     }
 

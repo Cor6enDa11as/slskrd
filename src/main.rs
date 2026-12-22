@@ -148,12 +148,12 @@ async fn main() {
             Ok(password) => {
                 println!("Новый пароль веб-морды: {password}");
                 println!(
-                    "Логин: admin. Перезапустите демон (systemctl restart slskrd) — пароль читается при старте — и смените его в «Настройках»."
+                    "Логин: admin. Пароль действует сразу (файл перечитывается на каждом входе) — смените его в «Настройках»."
                 );
                 std::process::exit(0);
             }
             Err(error) => {
-                error!("не удалось сбросить пароль: {error}");
+                eprintln!("не удалось сбросить пароль: {error}");
                 std::process::exit(6);
             }
         }
@@ -201,11 +201,15 @@ async fn main() {
     } else {
         config.web_username.as_str()
     };
-    let web_auth = Arc::new(webauth::WebAuth::load(
-        &config.state_dir,
-        web_username,
-        &config.web_password,
-    ));
+    let web_auth =
+        match webauth::WebAuth::load(&config.state_dir, web_username, &config.web_password) {
+            Ok(auth) => Arc::new(auth),
+            Err(error) => {
+                // Повреждённый файл кред — отказ старта, а не тихий вход admin/admin.
+                eprintln!("веб-креды не загружены: {error}");
+                std::process::exit(2);
+            }
+        };
     info!(event = "web_auth.ready", user = %web_auth.username(), "вход в веб-морду включён");
     if web_auth.is_default_password() {
         // Не молчим: admin/admin — только для первого входа, меняется в «Настройках».
@@ -221,7 +225,7 @@ async fn main() {
         listen_port: config.listen_port,
         http_bind: config.http_bind.clone(),
         share_dirs: config.share_dirs.len(),
-        api_key_set: !config.api_token.trim().is_empty(),
+        api_key_set: api_token.is_some(),
     });
     let app = api::router(
         engine.clone(),
@@ -274,6 +278,13 @@ async fn main() {
             }
         };
         let tls_app = app.clone();
+        // Порт может быть занят: без этой проверки ошибка bind'а уходила бы в
+        // залогированный фон, а демон продолжал бы жить на голом HTTP, хотя
+        // оператору уже сказали «HTTPS поднят».
+        if let Err(error) = std::net::TcpListener::bind(addr) {
+            error!("не удалось занять https_bind={https_bind}: {error}");
+            std::process::exit(7);
+        }
         tokio::spawn(async move {
             if let Err(error) = axum_server::bind_rustls(addr, tls)
                 .serve(tls_app.into_make_service_with_connect_info::<std::net::SocketAddr>())

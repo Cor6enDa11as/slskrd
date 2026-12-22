@@ -16,7 +16,7 @@ use futures_util::stream;
 use serde_json::json;
 
 use crate::engine::{self, Engine};
-use crate::webauth::{CredentialsError, LoginError};
+use crate::webauth::{constant_time_eq, CredentialsError, LoginError};
 use axum::extract::ConnectInfo;
 use axum::http::Method;
 use ipnet::IpNet;
@@ -83,10 +83,12 @@ impl KeyStore {
     }
 
     fn configured(&self) -> bool {
+        // Отравленный lock трактуем как «ключи настроены»: ворота закроются,
+        // а не откроются. Fail-open здесь означал бы весь API без аутентификации.
         self.primary
             .read()
             .map(|token| token.is_some())
-            .unwrap_or(false)
+            .unwrap_or(true)
             || !self.extra.is_empty()
     }
 
@@ -98,10 +100,30 @@ impl KeyStore {
         self.extra.len()
     }
 
-    fn set_primary(&self, key: String) {
-        if let Ok(mut token) = self.primary.write() {
-            *token = Some(key);
+    /// Устанавливает основной ключ. Ошибка (отравленный lock) не должна
+    /// выглядеть как успешная ротация.
+    fn set_primary(&self, key: String) -> Result<(), String> {
+        let mut token = self
+            .primary
+            .write()
+            .map_err(|_| "api key lock poisoned".to_owned())?;
+        *token = Some(key);
+        Ok(())
+    }
+
+    /// Роль ключа без проверки CIDR — вторая линия в хендлерах. Сеть проверяют
+    /// только ворота: это единственный путь к защищённым маршрутам, а у
+    /// хендлера нет адреса клиента.
+    fn known_role(&self, presented: &str) -> Option<ApiRole> {
+        if let Some(primary) = self.snapshot_primary() {
+            if constant_time_eq(presented.as_bytes(), primary.as_bytes()) {
+                return Some(ApiRole::Administrator);
+            }
         }
+        self.extra
+            .iter()
+            .find(|entry| constant_time_eq(presented.as_bytes(), entry.key.as_bytes()))
+            .map(|entry| entry.role)
     }
 
     /// Роль предъявленного секрета; None — ключ неизвестен или адрес вне CIDR.
@@ -608,24 +630,10 @@ fn test_settings() -> Arc<SettingsInfo> {
     Arc::new(SettingsInfo::default())
 }
 
-/// Сравнение секрета за постоянное время (длина не скрывается; для токенов
-/// фиксированной длины утечки нет). Обычное `==` для строк компилятор вправе
-/// превратить в ранний выход по первому различию.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 /// Предъявленный секрет совпадает с любым известным ключом (роль и CIDR уже
 /// проверили ворота; здесь — вторая линия для хендлеров).
 fn token_matches(state: &ApiState, headers: &HeaderMap) -> bool {
-    presented_secret(headers).is_some_and(|given| state.keys.role_for(given, None).is_some())
+    presented_secret(headers).is_some_and(|given| state.keys.known_role(given).is_some())
 }
 
 fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
@@ -702,10 +710,6 @@ pub(crate) struct WebLoginRequest {
     username: String,
     #[serde(default)]
     password: String,
-    /// Одноразовая миграция старых установок: ключ, лежавший в localStorage,
-    /// меняется на cookie-сессию и забывается.
-    #[serde(default)]
-    token: String,
 }
 
 /// Состояние входа для UI: авторизован ли этот браузер и каким логином.
@@ -716,8 +720,9 @@ async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Respo
         "username": if authenticated { Some(state.web.username()) } else { None },
         // Подсказка для формы входа: действующий логин (admin по умолчанию).
         "suggested_username": state.web.username(),
-        // Пароль не меняли: UI показывает предупреждение и ведёт в «Настройки».
-        "default_password": state.web.is_default_password(),
+        // Пароль не меняли: UI показывает предупреждение. Анонимному клиенту это
+        // не сообщаем — иначе любой в сети узнаёт, что admin/admin сработает.
+        "default_password": authenticated && state.web.is_default_password(),
     }))
     .into_response()
 }
@@ -806,11 +811,24 @@ async fn rotate_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Re
         tracing::error!(event = "api_key.persist_failed", error = %error);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("не удалось сохранить ключ: {error}") })),
+            Json(json!({
+                "error": "не удалось сохранить ключ",
+                "code": "persist_failed",
+            })),
         )
             .into_response();
     }
-    state.keys.set_primary(key.clone());
+    if let Err(error) = state.keys.set_primary(key.clone()) {
+        tracing::error!(event = "api_key.memory_swap_failed", error = %error);
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "ключ записан на диск, но не применён — перезапустите демон",
+                "code": "persist_failed",
+            })),
+        )
+            .into_response();
+    }
     tracing::warn!(event = "api_key.rotated", path = %path.display(), "API-ключ перегенерён");
     let mut response = Json(json!({ "apiKey": key })).into_response();
     response.headers_mut().insert(
@@ -849,19 +867,12 @@ async fn web_login(
     _headers: HeaderMap,
     Json(body): Json<WebLoginRequest>,
 ) -> Response {
-    let token_given = body.token.trim();
-    let session = if !token_given.is_empty() {
-        // Тот же уровень доступа, что и раньше: ключ давал полный API.
-        // Миграция старых установок: только администраторский ключ.
-        match state.keys.role_for(token_given, None) {
-            Some(ApiRole::Administrator) => state.web.session_for_api_key_holder(),
-            _ => Err(LoginError::BadCredentials),
-        }
-    } else {
-        state
-            .web
-            .login(Some(peer.ip()), &body.username, &body.password)
-    };
+    // Вход — только по паролю. Обмена API-ключа на сессию нет: иначе утечка
+    // администраторского ключа давала бы cookie, проходящую session-only
+    // проверки (смена кредов, показ/ротация ключа).
+    let session = state
+        .web
+        .login(Some(peer.ip()), &body.username, &body.password);
     match session {
         Ok(id) => session_created(id.as_str()),
         Err(LoginError::TooManyAttempts(seconds)) => (
@@ -915,10 +926,15 @@ async fn token_gate(
         .map(|info| info.0.ip());
     let access = {
         let headers = req.headers();
-        match presented_secret(headers).and_then(|given| keys.role_for(given, peer)) {
-            Some(role) => role,
-            None if session_cookie_ok(&web, headers) => ApiRole::Administrator,
-            None => return unauthorized(),
+        // Сессия проверяется первой: браузер с валидной cookie — администратор,
+        // даже если рядом уехал менее полномочный машинный ключ.
+        if session_cookie_ok(&web, headers) {
+            ApiRole::Administrator
+        } else {
+            match presented_secret(headers).and_then(|given| keys.role_for(given, peer)) {
+                Some(role) => role,
+                None => return unauthorized(),
+            }
         }
     };
     if access == ApiRole::ReadOnly && !readonly_allows(req.method(), req.uri().path()) {
@@ -4605,6 +4621,58 @@ mod token_gate_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn read_only_key_inside_cidr_passes_gate() {
+        // Положительный случай обязателен: без него тест выше проходит и при
+        // `allows()` == false всегда, и ключи с CIDR были бы сломаны молча.
+        let router = gated_roles(vec![readonly_key(Some("10.0.0.0/8"))]);
+        let mut req = request(http::Method::GET, "/read", "read-only-key-0123456789");
+        req.extensions_mut()
+            .insert(ConnectInfo::<std::net::SocketAddr>(
+                "10.1.2.3:5555".parse().unwrap(),
+            ));
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "адрес внутри CIDR проходит"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_wins_over_a_weaker_machine_key() {
+        // Браузер с cookie — администратор, даже если рядом уехал read-only ключ;
+        // иначе сильная учётка проигрывала бы слабой.
+        let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
+        let session = web.login(None, "admin", "longenough").unwrap();
+        let keys = KeyStore::new(
+            Some("admin-key-0123456789".to_owned()),
+            vec![readonly_key(None)],
+        );
+        let router = Router::new()
+            .route("/api/searches", post(|| async { "searched" }))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let keys = keys.clone();
+                    let web = web.clone();
+                    async move { token_gate(keys, web, req, next).await }
+                },
+            ));
+        let mut req = request(
+            http::Method::POST,
+            "/api/searches",
+            "read-only-key-0123456789",
+        );
+        req.headers_mut().insert(
+            "cookie",
+            format!("{}={session}", crate::webauth::SESSION_COOKIE)
+                .parse()
+                .unwrap(),
+        );
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -753,7 +753,9 @@ const appMain = document.getElementById("app-main");
 const whoLabel = document.getElementById("who");
 
 let authState = { authenticated: false };
-let legacyToken = localStorage.getItem("slskrd-token") || "";
+// Ключ из localStorage старых установок больше не обменивается на сессию:
+// обмен был вторым путём к админским действиям при утечке ключа. Зачищаем.
+if (localStorage.getItem("slskrd-token")) localStorage.removeItem("slskrd-token");
 let appRunning = false;
 
 function renderAuthTexts() {
@@ -801,7 +803,6 @@ authForm.addEventListener("submit", async (e) => {
       body: JSON.stringify({ username: user, password }),
     });
     localStorage.removeItem("slskrd-token");
-    legacyToken = "";
     authPass.value = "";
     startApp({ authenticated: true, username: user });
     api("/api/session").then((st) => showDefaultBanner(!!st.default_password)).catch(() => {});
@@ -1793,20 +1794,6 @@ async function boot() {
   try {
     const state = await api("/api/session");
     authState = state;
-    // Старые установки: ключ из localStorage одноразово меняется на сессию
-    // и удаляется — в JS-доступном хранилище секрет больше не живёт.
-    if (legacyToken && !state.authenticated) {
-      try {
-        await api("/api/login", { method: "POST", body: JSON.stringify({ token: legacyToken }) });
-        localStorage.removeItem("slskrd-token");
-        legacyToken = "";
-        startApp({ authenticated: true, username: state.username });
-        return;
-      } catch (_) {
-        localStorage.removeItem("slskrd-token");
-        legacyToken = "";
-      }
-    }
     if (state.authenticated) { startApp(state); showDefaultBanner(!!state.default_password); }
     else showAuth(state);
   } catch (err) {
