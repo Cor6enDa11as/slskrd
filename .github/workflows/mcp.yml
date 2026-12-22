@@ -12,6 +12,10 @@ on:
         description: "Publish the current mcp/package.json version to npm"
         type: boolean
         default: false
+      oidc_only:
+        description: "Ignore the token secret and publish with trusted publishing (OIDC)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -91,7 +95,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          registry-url: "https://registry.npmjs.org"
 
       # OIDC trusted publishing требует npm >= 11.5.1; Node 22 приносит 10.x.
       # Обновляем всегда — даже когда публикуем по токену.
@@ -122,17 +125,23 @@ jobs:
             mcp/slskrd-mcp-*.tgz
           fail_on_unmatched_files: false
 
-      # Публикация: токен, если он есть; иначе — trusted publishing по OIDC
-      # (id-token: write выше). Так релиз не блокируется, пока OIDC-связка не
-      # проверена до конца.
+      # .npmrc не пишем в setup-node: при OIDC токена быть не должно, иначе
+      # npm уходит в токен-путь. Токен добавляем вручную и только когда он есть
+      # и тест OIDC не запрошен.
+      - name: Configure npm auth
+        env:
+          TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
+        run: |
+          NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          if [ "${{ inputs.oidc_only }}" = "true" ] || [ -z "$TOKEN" ]; then
+            echo "no token used — publishing via trusted publishing (OIDC)"
+            rm -f "$NPMRC"
+          else
+            echo "//registry.npmjs.org/:_authToken=$TOKEN" >> "$NPMRC"
+            chmod 600 "$NPMRC"
+            echo "publishing with the repository token"
+          fi
+
       - name: Publish to npm
         working-directory: mcp
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
-        run: |
-          if [ -n "$NODE_AUTH_TOKEN" ]; then
-            echo "publishing with the repository token"
-          else
-            echo "no token configured — relying on trusted publishing (OIDC)"
-          fi
-          npm publish --provenance --access public
+        run: npm publish --provenance --access public
