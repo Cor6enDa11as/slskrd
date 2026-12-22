@@ -414,9 +414,8 @@ pub fn router(
         .or_else(|| std::env::var("SLSKRD_API_TOKEN").ok())
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
-    // Токен для ворот — отдельная Arc-копия: слой захватывает clone, а сам
-    // `token` уходит в state. Хендлерам оставлен `authorized` второй линией;
-    // сверяют через общий credential_ok, так что правила не разъезжаются.
+    // Хранилище ключей клонируется в слой ворот: роль и CIDR проверяются в
+    // одном месте (`KeyStore`), хендлеры только повторяют проверку второй линией.
     // Дополнительные машинные ключи: роль и CIDR уже проверены при загрузке
     // конфига; здесь только разбор.
     let mut extra = Vec::new();
@@ -569,11 +568,6 @@ fn presented_secret(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
-    presented_secret(headers)
-        .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
-}
-
 /// Что разрешено ключу с ролью `read_only`: чтение и заказ загрузок. Всё
 /// остальное (удаление, очередь, приоритеты, креды, ключи, баны) — только
 /// администратор.
@@ -626,10 +620,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-fn token_snapshot(state: &ApiState) -> Option<String> {
-    state.keys.snapshot_primary()
 }
 
 /// Предъявленный секрет совпадает с любым известным ключом (роль и CIDR уже
