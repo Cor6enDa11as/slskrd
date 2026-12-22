@@ -100,6 +100,9 @@ jobs:
       - name: Check MCP tool registry
         run: npm run tools:check
 
+      - name: Check tools/list contract
+        run: npm run tools:contract
+
   msrv:
     name: MSRV 1.91
     runs-on: ubuntu-24.04
