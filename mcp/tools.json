@@ -1,4 +1,21 @@
 {
+  "core": [
+    "slskrd_search",
+    "slskrd_fetch",
+    "slskrd_download",
+    "slskrd_download_status",
+    "slskrd_downloads",
+    "slskrd_cancel",
+    "slskrd_user_folders",
+    "slskrd_stats"
+  ],
+  "destructive": [
+    "slskrd_delete_downloads",
+    "slskrd_queue_reorder",
+    "slskrd_set_priority",
+    "slskrd_ban_peer",
+    "slskrd_unban_peer"
+  ],
   "tools": [
     "slskrd_search",
     "slskrd_search_live",

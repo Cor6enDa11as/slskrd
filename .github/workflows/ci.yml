@@ -103,6 +103,12 @@ jobs:
       - name: Check tools/list contract
         run: npm run tools:contract
 
+      - name: Check tools/list contract (core surface, no destructive)
+        run: npm run tools:contract
+        env:
+          SLSKRD_MCP_SURFACE: core
+          SLSKRD_MCP_ALLOW_DESTRUCTIVE: "0"
+
   msrv:
     name: MSRV 1.91
     runs-on: ubuntu-24.04
