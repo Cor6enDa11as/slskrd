@@ -16,7 +16,7 @@ use futures_util::stream;
 use serde_json::json;
 
 use crate::engine::{self, Engine};
-use crate::webauth::LoginError;
+use crate::webauth::{CredentialsError, LoginError};
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
@@ -25,6 +25,19 @@ use slskrd::state::{
     SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
 
+/// Безопасная часть конфигурации для страницы «Настройки»: без секретов,
+/// только «есть/нет» и пути.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsInfo {
+    pub soulseek_username: String,
+    pub download_dir: String,
+    pub state_dir: String,
+    pub listen_port: u16,
+    pub http_bind: String,
+    pub share_dirs: usize,
+    pub api_key_set: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ApiState {
     engine: Arc<Engine>,
@@ -32,6 +45,7 @@ pub(crate) struct ApiState {
     /// Админ веб-морды: argon2id-пароль, сессии в памяти, мастер первого
     /// запуска. Отдельная сущность от API-ключа и от аккаунта Soulseek.
     web: Arc<crate::webauth::WebAuth>,
+    settings: Arc<SettingsInfo>,
     /// Состояние slskd-совместимого слоя: поиски, батчи, семафор поисков.
     v0: Arc<V0State>,
 }
@@ -53,6 +67,7 @@ pub(crate) mod folder_test_seams {
             engine,
             token: None,
             web: crate::api::test_web(),
+            settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
         })
     }
@@ -112,6 +127,7 @@ pub(crate) mod queue_test_seams {
             engine,
             token: None,
             web: crate::api::test_web(),
+            settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
         })
     }
@@ -168,6 +184,7 @@ pub(crate) mod peer_test_seams {
             engine,
             token: None,
             web: crate::api::test_web(),
+            settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
         })
     }
@@ -241,6 +258,7 @@ pub(crate) async fn lifecycle_test_request(
         engine,
         token: None,
         web: crate::api::test_web(),
+        settings: crate::api::test_settings(),
         v0: new_v0_state(),
     });
     if fetch_request {
@@ -278,6 +296,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
             engine,
             token: None,
             web: crate::api::test_web(),
+            settings: crate::api::test_settings(),
             v0: new_v0_state(),
         }),
         HeaderMap::new(),
@@ -301,6 +320,7 @@ pub fn router(
     engine: Arc<Engine>,
     config_token: Option<String>,
     web: Arc<crate::webauth::WebAuth>,
+    settings: Arc<SettingsInfo>,
 ) -> Router {
     // Токен — из конфига, если задан; иначе из переменной окружения.
     // ⛔ Раньше читалась ТОЛЬКО переменная: `api_token` в slskrd.toml молча
@@ -318,6 +338,7 @@ pub fn router(
         engine,
         token,
         web,
+        settings,
         v0: new_v0_state(),
     };
     // Вход, выход, мастер первого запуска и состояние сессии живут ВНЕ ворот:
@@ -359,6 +380,8 @@ pub fn router(
         .route("/api/searches/stream", get(stream_search))
         .route("/api/uploads", get(uploads_list).delete(uploads_cancel))
         .route("/api/metrics", get(metrics))
+        .route("/api/settings", get(api_settings))
+        .route("/api/credentials", post(change_credentials))
         .route("/api/fetch", post(fetch))
         .route("/api/users/:name/folders", get(user_folders))
         .route(
@@ -430,6 +453,12 @@ fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
 #[cfg(test)]
 fn test_web() -> Arc<crate::webauth::WebAuth> {
     Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"))
+}
+
+/// Фикстура «Настроек» для тестовых конструкторов `ApiState`.
+#[cfg(test)]
+fn test_settings() -> Arc<SettingsInfo> {
+    Arc::new(SettingsInfo::default())
 }
 
 /// Сравнение секрета за постоянное время (длина не скрывается; для токенов
@@ -516,8 +545,86 @@ async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Respo
     Json(json!({
         "authenticated": authenticated,
         "username": if authenticated { Some(state.web.username()) } else { None },
-        // Подсказка для формы входа: логин из конфига.
+        // Подсказка для формы входа: действующий логин (admin по умолчанию).
         "suggested_username": state.web.username(),
+        // Пароль не меняли: UI показывает предупреждение и ведёт в «Настройки».
+        "default_password": state.web.is_default_password(),
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct CredentialsRequest {
+    #[serde(default)]
+    current_password: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+/// Смена логина и пароля веб-морды из «Настроек». Требует текущий пароль,
+/// новый хранится хешем; сессии не рвутся.
+async fn change_credentials(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<CredentialsRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    match state
+        .web
+        .change_credentials(&body.current_password, &body.username, &body.password)
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(CredentialsError::BadCurrent) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "текущий пароль неверен", "code": "bad_current_password"})),
+        )
+            .into_response(),
+        Err(CredentialsError::UsernameRequired) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "логин не может быть пустым", "code": "username_required"})),
+        )
+            .into_response(),
+        Err(CredentialsError::PasswordTooShort) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("пароль короче {} символов", crate::webauth::MIN_PASSWORD_LEN),
+                "code": "password_too_short",
+            })),
+        )
+            .into_response(),
+        Err(CredentialsError::Storage(error)) => {
+            tracing::error!(event = "web_auth.persist_failed", error = %error);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("не удалось сохранить: {error}")})),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// Read-only «Настройки»: версия, аптайм, логин Soulseek без пароля, пути и
+/// состояние API-ключа. Секретов не отдаёт.
+async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_seconds": state.engine.uptime_seconds(),
+        "web_username": state.web.username(),
+        "default_password": state.web.is_default_password(),
+        "soulseek_username": state.settings.soulseek_username,
+        "download_dir": state.settings.download_dir,
+        "state_dir": state.settings.state_dir,
+        "listen_port": state.settings.listen_port,
+        "http_bind": state.settings.http_bind,
+        "share_dirs": state.settings.share_dirs,
+        "api_key_set": state.settings.api_key_set,
     }))
     .into_response()
 }
@@ -549,11 +656,6 @@ async fn web_login(
                 "code": "login_throttled",
                 "retry_after": seconds,
             })),
-        )
-            .into_response(),
-        Err(LoginError::Disabled) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": "вход в веб-морду выключен: нет пароля", "code": "web_login_disabled"})),
         )
             .into_response(),
         Err(LoginError::BadCredentials) => (
