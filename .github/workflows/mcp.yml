@@ -91,8 +91,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          registry-url: "https://registry.npmjs.org"
 
-      # Trusted publishing (OIDC) требует npm >= 11.5.1; Node 22 приносит 10.x.
+      # OIDC trusted publishing требует npm >= 11.5.1; Node 22 приносит 10.x.
+      # Обновляем всегда — даже когда публикуем по токену.
       - name: Update npm for OIDC publishing
         run: npm install -g npm@latest && npm --version
 
@@ -120,9 +122,17 @@ jobs:
             mcp/slskrd-mcp-*.tgz
           fail_on_unmatched_files: false
 
-      # Trusted publishing: npm обменивает OIDC-токен GitHub Actions (права
-      # id-token: write выше) на право публикации. Секрет с токеном больше не
-      # нужен; если настройка не сработает, шаг упадёт с явной ошибкой OIDC.
-      - name: Publish to npm (trusted publishing)
+      # Публикация: токен, если он есть; иначе — trusted publishing по OIDC
+      # (id-token: write выше). Так релиз не блокируется, пока OIDC-связка не
+      # проверена до конца.
+      - name: Publish to npm
         working-directory: mcp
-        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
+        run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            echo "publishing with the repository token"
+          else
+            echo "no token configured — relying on trusted publishing (OIDC)"
+          fi
+          npm publish --provenance --access public
