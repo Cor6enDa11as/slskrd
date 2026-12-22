@@ -52,21 +52,17 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 - 🔄 **MCP в релизных артефактах:** отдельный образ `ghcr.io/cor6enda11as/slskrd-mcp`
   (node:22-alpine + dist, multi-arch; главный образ демона остаётся без Node) и
   `slskrd-mcp-<ver>.tgz` в GitHub Release — сделано 22.12 (`.github/workflows/mcp.yml`,
-  `mcp/Dockerfile`). npm-публикация `slskrd-mcp` **работает через Trusted Publishing (OIDC)**: 0.1.4
-  опубликована без токена, связка GitHub Actions `Cor6enDa11as/slskrd` + `mcp.yml`
-  валидирована, права — только `npm publish` (dist-tag намеренно не выдан). Секрет с
-  токеном больше не нужен. Версия адаптера берётся из `package.json`, на теге догоняет
-  тег; shebang для `bin` добавляет tsup; placeholder `0.0.0-stage` удалён из реестра.
-  В бинарник MCP не вшиваем — это +Node и +90 МБ всем пользователям.
+  `mcp/Dockerfile`). npm-публикация `slskrd-mcp` готова в том же workflow и включается
+  секретом `NPM_TOKEN`; в бинарник MCP не вшиваем — это +Node и +90 МБ всем пользователям.
 - ☐ **Поверхность MCP:** core ~8 инструментов (`search`, `fetch`, `status`, `downloads`, `cancel`,
   `folders`, `peers`, `stats`); остальные — advanced/опционально. Деструктивные
   (`delete_downloads` с удалением файлов, `ban_peer`) — только с явным флагом или в advanced.
-- ✅ **Единый источник правды для MCP (первый шаг):** `mcp/tools.json` — список имён, `npm run tools:check` сверяет его с реальными `registerTool` в `src/index.ts`; CI падает при расхождении.
+- ☐ **Единый источник правды для MCP:** имена/описания/схемы из одного реестра; синхронизировать
   README (сейчас 13 инструментов), SKILL-реф (7) и фактический список (22); контрактный тест через
   stdio (`slskrd-mcp-probe.py`).
 - ✅ **Агентские доки:** `SKILL.md` / `AGENTS.md` со сценариями + рецепт «Soulbeet MCP решает *что*
   качать, slskrd MCP — *как* и отдаёт диагностику».
-- ✅ **Измеримость MCP:** `POST /api/mcp/calls` (адаптер отмечает вызов best-effort) и `GET /api/mcp/calls` (calls/errors/last_at, total_calls). Счётчики живут с процессом, как `session_drops`. Версия 0.10.2.
+- ☐ **Измеримость MCP:** счётчик вызовов/ошибок по инструментам, чтобы видеть мёртвые.
 - ✅ **Веб-морда (политика проекта):** вкладка Uploads (API `/api/uploads` уже есть — кто качает,
   очередь, слоты, cancel/remove); папки/альбомы в Search UI (группировка по «пир + папка»,
   раскрытие, «скачать выбранные»/«скачать папку»).

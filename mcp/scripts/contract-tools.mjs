@@ -8,7 +8,15 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const declared = JSON.parse(readFileSync(join(root, "tools.json"), "utf8")).tools;
+const registry = JSON.parse(readFileSync(join(root, "tools.json"), "utf8"));
+const surface = (process.env.SLSKRD_MCP_SURFACE ?? "all").toLowerCase();
+const allowDestructive = (process.env.SLSKRD_MCP_ALLOW_DESTRUCTIVE ?? "1") !== "0";
+// Ожидаемый набор по режиму: core-ядро или весь реестр, минус разрушающие.
+const declared = surface === "core"
+  ? registry.core
+  : allowDestructive
+    ? registry.tools
+    : registry.tools.filter((name) => !registry.destructive.includes(name));
 
 const child = spawn(process.execPath, [join(root, "dist", "index.js")], {
   stdio: ["pipe", "pipe", "inherit"],

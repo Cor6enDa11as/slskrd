@@ -89,17 +89,11 @@ cd /opt/slskrd-mcp/package && npm install --omit=dev
 node dist/index.js
 ```
 
-**npm** (published as `slskrd-mcp`, current version 0.1.2):
+**npm** (once the package is published):
 
 ```bash
 npx -y slskrd-mcp
 ```
-
-## Usage counters
-
-Every tool call is reported to the daemon (`POST /api/mcp/calls`) so dead tools
-become visible: `GET /api/mcp/calls` returns `calls`, `errors` and `last_at` per
-tool. Reporting is best-effort — a stopped daemon never breaks a tool call.
 
 ## Build
 

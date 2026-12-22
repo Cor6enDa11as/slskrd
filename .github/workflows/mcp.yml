@@ -12,14 +12,6 @@ on:
         description: "Publish the current mcp/package.json version to npm"
         type: boolean
         default: false
-      oidc_only:
-        description: "Ignore the token secret and publish with trusted publishing (OIDC)"
-        type: boolean
-        default: false
-      publish_version:
-        description: "Explicit version for a manual publish (e.g. 0.10.3)"
-        type: string
-        default: ""
 
 permissions:
   contents: write
@@ -99,28 +91,18 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      # OIDC trusted publishing требует npm >= 11.5.1; Node 22 приносит 10.x.
-      # Обновляем всегда — даже когда публикуем по токену.
-      - name: Update npm for OIDC publishing
-        run: npm install -g npm@latest && npm --version
-
-      # ⛔ Версия ставится ДО сборки: она вшивается в бандл (serverInfo), и
-      # сборка после `npm version` оставляла в клиенте версию с прошлого раза.
-      - name: Align version
-        working-directory: mcp
-        run: |
-          if [ -n "${{ inputs.publish_version }}" ]; then
-            npm version "${{ inputs.publish_version }}" --no-git-tag-version --allow-same-version
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
-          fi
+          registry-url: "https://registry.npmjs.org"
 
       - name: Install and build
         working-directory: mcp
         run: |
           npm ci
           npm run build
+          # На теге версия пакета догоняет тег; при ручном запуске — та, что в
+          # package.json (у адаптера своя нумерация).
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+          fi
 
       - name: Pack tarball
         if: startsWith(github.ref, 'refs/tags/v')
@@ -135,23 +117,20 @@ jobs:
             mcp/slskrd-mcp-*.tgz
           fail_on_unmatched_files: false
 
-      # .npmrc не пишем в setup-node: при OIDC токена быть не должно, иначе
-      # npm уходит в токен-путь. Токен добавляем вручную и только когда он есть
-      # и тест OIDC не запрошен.
-      - name: Configure npm auth
-        env:
-          TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
-        run: |
-          NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
-          if [ "${{ inputs.oidc_only }}" = "true" ] || [ -z "$TOKEN" ]; then
-            echo "no token used — publishing via trusted publishing (OIDC)"
-            rm -f "$NPMRC"
-          else
-            echo "//registry.npmjs.org/:_authToken=$TOKEN" >> "$NPMRC"
-            chmod 600 "$NPMRC"
-            echo "publishing with the repository token"
-          fi
-
       - name: Publish to npm
         working-directory: mcp
-        run: npm publish --provenance --access public
+        env:
+          # Основное имя — NPM_TOKEN; MCP принят как запасное (так секрет был
+          # заведён при первой настройке).
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN is not configured — skipping npm publish."
+            echo "Add the repository secret NPM_TOKEN (npm granular token, read/write) to enable it."
+            exit 0
+          fi
+          npm publish --provenance --access public
+          # Staged-токен успевает поставить `latest` на placeholder 0.0.0-stage:
+          # возвращаем тег на реально опубликованную версию.
+          VERSION=$(node -p "require('./package.json').version")
+          npm dist-tag add "slskrd-mcp@$VERSION" latest
