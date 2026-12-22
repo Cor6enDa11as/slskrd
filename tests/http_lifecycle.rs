@@ -1105,5 +1105,191 @@ mod engine {
 
             engine.shutdown().await.unwrap();
         }
+        /// Лимит параллельных поисков: 65-й запрос получает 429 с `Retry-After`,
+        /// который Soulbeet читает и по нему спит (client.rs, MAX_429_RETRIES).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn v0_search_limit_answers_429_with_retry_after() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            // Поиск держится в Running, пока спит движок: 64 записи живут сразу.
+            let engine = f.start(|| {
+                std::thread::sleep(Duration::from_millis(1500));
+                Ok(vec![hit()])
+            });
+            let app = crate::api::router(
+                engine.clone(),
+                Some("limit-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let create = |id: String| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v0/searches")
+                            .header("x-api-key", "limit-key-0123456789")
+                            .header("content-type", "application/json")
+                            .body(Body::from(format!(r#"{{"id":"{id}","searchText":"x"}}"#)))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            // MAX_SEARCHES = 64 (src/api.rs); число берём из контракта лимита.
+            for index in 0..64 {
+                let response = create(format!("limit-{index}")).await;
+                assert_eq!(response.status(), 201, "поиск {index}");
+            }
+            let response = create("limit-overflow".to_owned()).await;
+            assert_eq!(response.status(), 429);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+                Some("5"),
+                "Retry-After обязателен: клиент по нему ждёт"
+            );
+            // Дать поискам закончиться, иначе shutdown ждёт движок.
+            tokio::time::sleep(Duration::from_millis(1800)).await;
+            engine.shutdown().await.unwrap();
+        }
+
+        /// PUT-stop и DELETE поиска: 204 на оба, после удаления запись не находится.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_stop_and_delete_search() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(vec![hit()])
+            });
+            let app = crate::api::router(
+                engine.clone(),
+                Some("stop-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |method: &'static str, uri: String| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(&uri)
+                            .header("x-api-key", "stop-key-0123456789")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            let created = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v0/searches")
+                        .header("x-api-key", "stop-key-0123456789")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"id":"stop-me","searchText":"x","searchTimeout":5000}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.status(), 201);
+
+            assert_eq!(
+                call("PUT", "/api/v0/searches/stop-me".into())
+                    .await
+                    .status(),
+                204
+            );
+            assert_eq!(
+                call("DELETE", "/api/v0/searches/stop-me".into())
+                    .await
+                    .status(),
+                204
+            );
+            // slskd отвечает 404 на удалённый поиск; клиент это терпит.
+            assert_eq!(
+                call("GET", "/api/v0/searches/stop-me".into())
+                    .await
+                    .status(),
+                404
+            );
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            engine.shutdown().await.unwrap();
+        }
+
+        /// Volume-check: каталог загрузок отдаётся парой name/fullName, вложенные
+        /// каталоги — только при recursive=true.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_directories_lists_the_download_volume() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let mut f = Fixture::new();
+            let root = std::env::temp_dir().join(format!(
+                "slskrd-v0-dirs-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            let album = root.join("Artist - Album [12345678]");
+            std::fs::create_dir_all(album.join("CD1")).unwrap();
+            f.config.v0_download_dir = root.to_string_lossy().into_owned();
+            let engine = f.start(|| Ok(vec![hit()]));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("dirs-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let list = |uri: &'static str| {
+                let app = app.clone();
+                async move {
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .uri(uri)
+                                .header("x-api-key", "dirs-key-0123456789")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), 200);
+                    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                        .await
+                        .unwrap();
+                    serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap()
+                }
+            };
+            let flat = list("/api/v0/files/downloads/directories").await;
+            assert_eq!(flat.len(), 1, "без recursive — только верхний уровень");
+            assert_eq!(flat[0]["name"], "Artist - Album [12345678]");
+            assert_eq!(flat[0]["fullName"], album.to_string_lossy().as_ref());
+
+            let deep = list("/api/v0/files/downloads/directories?recursive=true").await;
+            assert_eq!(deep.len(), 2, "recursive добавляет CD1");
+            std::fs::remove_dir_all(&root).ok();
+            engine.shutdown().await.unwrap();
+        }
     }
 }
