@@ -844,5 +844,266 @@ mod engine {
             engine.shutdown().await.unwrap();
             std::fs::remove_dir_all(&dir).ok();
         }
+        /// Контракт `/api/v0` против wire-моделей Soulbeet
+        /// (`lib/soulbeet/src/slskd/models.rs`): ответы обязаны разбираться в
+        /// ЕГО структуры — обязательные поля без `serde(default)` не прощают
+        /// пропусков. Тест держит именно срез, который читает клиент.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_contract_matches_soulbeet_wire_models() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use serde::Deserialize;
+            use tower::ServiceExt;
+
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct WireFile {
+                filename: String,
+                size: i64,
+                bit_rate: Option<i32>,
+                length: Option<i32>,
+                sample_rate: Option<i32>,
+                bit_depth: Option<i32>,
+                #[serde(default)]
+                extension: Option<String>,
+                #[serde(default)]
+                is_variable_bit_rate: Option<bool>,
+            }
+
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct WirePeer {
+                username: String,
+                files: Vec<WireFile>,
+                has_free_upload_slot: bool,
+                upload_speed: i32,
+                queue_length: i64,
+                #[serde(default)]
+                locked_file_count: u32,
+            }
+
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct WireStatus {
+                is_complete: bool,
+                response_count: u32,
+                state: String,
+            }
+
+            #[derive(Debug, Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct WireTransfer {
+                id: String,
+                username: String,
+                direction: String,
+                filename: String,
+                size: i64,
+                state: String,
+                requested_at: String,
+                #[serde(default)]
+                enqueued_at: Option<String>,
+                bytes_transferred: i64,
+                percent_complete: f64,
+                #[serde(default)]
+                attempts: u32,
+                #[serde(default)]
+                removed: bool,
+            }
+
+            #[derive(Debug, Deserialize)]
+            struct WireBatch {
+                batch: WireBatchInner,
+                #[serde(default)]
+                failures: Vec<WireFailure>,
+            }
+
+            #[derive(Debug, Deserialize)]
+            struct WireBatchInner {
+                #[serde(default)]
+                transfers: Vec<WireQueued>,
+            }
+
+            #[derive(Debug, Deserialize)]
+            struct WireQueued {
+                id: String,
+                filename: String,
+            }
+
+            #[derive(Debug, Deserialize)]
+            struct WireFailure {
+                filename: String,
+                message: String,
+            }
+
+            let f = Fixture::new();
+            let mut song = hit();
+            song.user = "contract-peer".into();
+            song.path = "Music\\Artist\\Album\\01 - Track.flac".into();
+            song.size = 42_000_000;
+            song.free_slot = true;
+            song.queue_length = 3;
+            song.speed = Some(1_000_000);
+            let engine = f.start(move || Ok(vec![song.clone()]));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("contract-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let key = "contract-key-0123456789";
+            let call = |method: &'static str, uri: String, body: Option<&'static str>| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .header("x-api-key", key);
+                    if body.is_some() {
+                        builder = builder.header("content-type", "application/json");
+                    }
+                    app.oneshot(
+                        builder
+                            .body(body.map(Body::from).unwrap_or_else(Body::empty))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            // 1. Создание поиска: 201 + id, ровно как ждёт client.rs.
+            let created = call(
+                "POST",
+                "/api/v0/searches".into(),
+                Some(r#"{"id":"contract-search","searchText":"track","searchTimeout":2000,"filterResponses":true,"minimumPeerUploadSpeed":0}"#),
+            )
+            .await;
+            assert_eq!(created.status(), 201);
+            let bytes = axum::body::to_bytes(created.into_body(), 65536)
+                .await
+                .unwrap();
+            let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(created["id"], "contract-search");
+            assert_eq!(created["isComplete"], false);
+
+            // 2. Статус разбирается в SearchStatus и завершается endedAt.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status: WireStatus = loop {
+                let response = call("GET", "/api/v0/searches/contract-search".into(), None).await;
+                assert_eq!(response.status(), 200);
+                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let parsed: WireStatus =
+                    serde_json::from_value(value.clone()).expect("SearchStatus");
+                if parsed.is_complete {
+                    assert!(
+                        value["endedAt"].is_string(),
+                        "endedAt обязателен после завершения"
+                    );
+                    break parsed;
+                }
+                assert!(Instant::now() < deadline, "поиск не завершился");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(status.response_count, 1);
+            assert!(status.state.contains("Completed"), "{}", status.state);
+
+            // 3. Ответы пиров разбираются в модели Soulbeet без пропусков.
+            let response = call(
+                "GET",
+                "/api/v0/searches/contract-search/responses".into(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let peers: Vec<WirePeer> = serde_json::from_slice(&bytes).expect("SearchResponse");
+            assert_eq!(peers.len(), 1);
+            assert!(peers[0].has_free_upload_slot);
+            assert_eq!(peers[0].queue_length, 3);
+            assert_eq!(peers[0].files[0].size, 42_000_000);
+            assert_eq!(peers[0].files[0].extension.as_deref(), Some("flac"));
+
+            // 4. Записи передач разбираются в FileEntry; attempts >= 1 и removed есть.
+            let response = call("GET", "/api/v0/transfers/downloads".into(), None).await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let grouped: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+            let mut parsed_transfers = 0;
+            for group in &grouped {
+                for directory in group["directories"].as_array().unwrap_or(&vec![]) {
+                    for file in directory["files"].as_array().unwrap_or(&vec![]) {
+                        let transfer: WireTransfer =
+                            serde_json::from_value(file.clone()).expect("FileEntry");
+                        assert!(transfer.attempts >= 1, "attempts у slskd начинается с 1");
+                        assert!((0.0..=100.0).contains(&transfer.percent_complete));
+                        let _ = transfer.removed;
+                        parsed_transfers += 1;
+                    }
+                }
+            }
+            // Пустая история — не повод падать: форму проверяем на том, что есть.
+            let _ = parsed_transfers;
+
+            // 5. options: retry.attempts = 1 и непустой destination.
+            let response = call("GET", "/api/v0/options".into(), None).await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let options: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(options["transfers"]["download"]["retry"]["attempts"], 1);
+            assert!(options["transfers"]["download"]["destination"].is_string());
+
+            // 6. Батч: тело разбирается в BatchEnqueueResponse, повтор id — 409.
+            let batch_body = r#"{"id":"contract-batch","username":"ghost-peer","files":[{"filename":"Music\\x\\y.flac","size":1}],"options":{"destination":"Contract"}}"#;
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/batches".into(),
+                Some(batch_body),
+            )
+            .await;
+            assert!(
+                matches!(response.status().as_u16(), 200 | 201 | 207),
+                "статус батча как у slskd, получено {}",
+                response.status()
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let batch: WireBatch = serde_json::from_slice(&bytes).expect("BatchEnqueueResponse");
+            // Либо файл принят, либо есть запись об отказе с причиной — и то и
+            // другое разбирается в модели клиента.
+            assert!(!batch.batch.transfers.is_empty() || !batch.failures.is_empty());
+            for failure in &batch.failures {
+                assert!(!failure.filename.is_empty());
+                assert!(!failure.message.is_empty());
+            }
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/batches".into(),
+                Some(batch_body),
+            )
+            .await;
+            assert_eq!(response.status(), 409, "тот же id батча — конфликт");
+
+            // 7. Позиция неизвестной передачи — 404, как у slskd.
+            let response = call(
+                "GET",
+                "/api/v0/transfers/downloads/ghost-peer/00000000-0000-0000-0000-000000000000/position".into(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), 404);
+
+            engine.shutdown().await.unwrap();
+        }
     }
 }

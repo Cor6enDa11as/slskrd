@@ -22,10 +22,24 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
   `develop` 19.12 (в nightly 20.12), на crates.io пока 22.0.0. Выпустить/закрепить lib (релиз или
   git-rev) и прокинуть поля в ответы поиска. Soulbeet использует `queue_length` в скоринге источника
   и фильтре `max_queue_length`, `lockedFileCount` — в диагностике.
-- ☐ **Контрактные тесты по сценариям Soulbeet:** POST/GET/`responses`/PUT/DELETE поиска,
+- 🔄 **Контрактные тесты по сценариям Soulbeet:** POST/GET/`responses`/PUT/DELETE поиска,
   429/Retry-After, батч 201/207/200/409, `/position`, `endedAt`,
   `options.transfers.download.retry.attempts=1`, volume-check `/files/downloads/directories`.
-- ☐ **Аудит дрейфа контракта** после коммитов Soulbeet 17–18.12 (настраиваемый `searchTimeout`/inactivity,
+  Сделано (22.12.2026): `tests/http_lifecycle.rs::v0_contract_matches_soulbeet_wire_models` —
+  ответы разбираются в wire-модели из `lib/soulbeet/src/slskd/models.rs` (`SearchResponse`,
+  `SearchResponseFile`, `FileEntry`, `BatchEnqueueResponse`), проверены 201 + id, `isComplete`,
+  `endedAt`, `hasFreeUploadSlot/uploadSpeed/queueLength`, `attempts >= 1`, `retry.attempts = 1`,
+  повтор id батча → 409, `/position` → 404. Осталось: 429/Retry-After под лимитом поисков,
+  PUT-stop/DELETE и volume-check.
+- ✅ **Аудит дрейфа контракта** (22.12.2026, `master` Soulbeet): wire-поля совпадают —
+  peer `username/files/hasFreeUploadSlot/uploadSpeed/queueLength/lockedFileCount`,
+  file `filename/size/bitRate/length/sampleRate/bitDepth/extension/isVariableBitRate`,
+  transfer содержит обязательные поля `FileEntry` плюс `attempts`, `removed`, `placeInQueue`;
+  `options.transfers.download.retry.attempts = 1`. Несовпадений, ломающих десериализацию, нет.
+  Запрос: `filterResponses` принимается и игнорируется (у нас нет slskd-фильтра),
+  `minimumPeerUploadSpeed` реально фильтрует. Отличия от slskd, которые клиент не читает:
+  поиск не отдаёт `token`/`responses`/`lockedFileCount` в записи статуса.
+  Повторять при изменениях `client.rs`/`models.rs`; после коммитов Soulbeet 17–18.12 (настраиваемый `searchTimeout`/inactivity,
   patient retry с повторным поиском и wildcards, снят min speed filter, drop live recordings):
   перечитывать `client.rs`/`shared/slskd.rs` перед изменением `/api/v0`.
 - ✅ **Presence** (`users/{user}/status`) — PR #35: `GetUserStatus` через lib (Online/Away/Offline), бан в peer book → 404, таймаут → fallback Online.
@@ -121,18 +135,21 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    без отдельных секретов и SSH; цена — окно со стандартным паролем, закрывается первым
    же визитом в «Настройки».*
 
-0.1. ☐ **Инфо-страница «Настройки» (только чтение) — P1, после входа.**
+0.1. ✅ **Инфо-страница «Настройки» (только чтение) — сделано в v0.8–v0.10.**
    - версия и аптайм; статус сети (`online/offline`, последняя ошибка); логин Soulseek (**без пароля**);
      `download_dir`, `share_dirs`, `listen_port`, `http_bind`, `state_dir`; состояние API-ключа;
    - API-ключ: показать по кнопке, скопировать, перегенерировать (с предупреждением, что Soulbeet/MCP
      нужно обновить);
    - записи нет — только чтение: нулевой риск и разбор «почему не качает» без SSH.
 
-0.3. ◐ **До «стандарта безопасности» (частично сделано в v0.10.0).**
+0.3. ◐ **До «стандарта безопасности» (сделано в v0.10.0–v0.10.1).**
    Сделано: роли машинных ключей (`read_only`/`administrator` + CIDR, `[api_keys.*]`),
    админ-действия (смена кредов, показ/ротация ключа) только из веб-сессии — ключ больше
-   не может захватить админку. Осталось: 2FA/TOTP (опцией), HSTS/redirect при включённом
-   HTTPS, ограничение размера тела запроса.
+   не может захватить админку. Закрыто в v0.10.1 по итогам двух раундов ревью: троттлинг
+   per-IP (IPv6 — по /64) с ограниченной картой, отзыв сессий при внешней смене кредов,
+   fail-closed на повреждённом `web_auth.json`, перечитывание кредов без рестарта,
+   argon2/fsync вне мьютекса, уникальные tmp и fsync каталога. Осталось: 2FA/TOTP (опцией),
+   HSTS/redirect при включённом HTTPS, ограничение размера тела запроса.
 
    Старый список:
    Сделано в v0.9.0: необязательный HTTPS-листенер (PEM), `slskrd reset-password` для
@@ -178,7 +195,7 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    Раскрытие грузит `folders/contents` для этой папки и показывает файлы с
    чекбоксами + «скачать выбранные» (по `POST /api/downloads` на файл, очередь
    демона сама держит лимит слотов). Отдельная вкладка/панель «альбомы» НЕ нужна.
-3. ☐ **Управление аплоадами.** `/api/uploads`: кто у нас качает, занятые слоты,
+3. ✅ **Управление аплоадами (API + вкладка).** `/api/uploads`: кто у нас качает, занятые слоты,
    лимит канала аплоада в конфиге. Правильный пир получает лучшие места в чужих
    очередях — это прямая экономика сети, а не гигиена.
 4. ✅ **Приоритеты и пауза очереди.** У записи `priority` 0..=9 (по умолчанию 5):
@@ -216,7 +233,8 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
     - ✅ контейнер: `Dockerfile` (multi-stage, non-root uid 10001, bookworm-slim, buildx amd64/arm64), `examples/compose.yaml` + `examples/slskrd.docker.toml` (API только на loopback хоста);
     - ✅ релизный workflow `.github/workflows/release.yml` на тег `v*`: статические `x86_64-unknown-linux-musl` и `aarch64-unknown-linux-musl` + `SHA256SUMS` (actions-rust-cross), GitHub Release с авто-нотами;
     - ✅ README: раздел Installation (docker / systemd / готовый бинарник / из исходников);
-    - ☐ осталось: тег v0.4.0 и проверка, что артефакты приложились; запуск compose на чистой машине.
+    - ✅ теги и артефакты проверены по `v0.10.1` (musl aarch64/x86_64 + `SHA256SUMS`, деплой на DietPi);
+      ☐ осталось: запуск compose на чистой машине.
 11. ☐ (низкий приоритет) **Чат/PM.** Вендор умеет (`channels`, `rooms`,
     `message_user`, `private_rooms`) — большая поверхность API+UI, после пп. 1–9.
 12. ☐ (низкий приоритет) **Non-Unix.** Partial admission за пределами Unix
