@@ -416,7 +416,7 @@ const I18N = {
     info_download_dir: "Каталог загрузок", info_state_dir: "Каталог состояния",
     info_listen_port: "Порт прослушивания", info_http_bind: "HTTP-адрес",
     info_share_dirs: "Расшаренных папок", info_api_key: "API-ключ",
-    api_key_set: "задан", api_key_unset: "не задан",
+    api_key_set: "задан", api_key_unset: "не задан", machine_keys_n: "машинных ключей: {n}",
     api_key_title: "API-ключ (Soulbeet, MCP, скрипты)",
     api_key_note: "Ключ показан только этой сессии. После перегенерации старый умирает сразу — обновите его в Soulbeet и MCP-сервере, иначе они получат 401.",
     api_key_hidden: "скрыт — нажмите «Показать»",
@@ -526,7 +526,7 @@ const I18N = {
     info_download_dir: "Download directory", info_state_dir: "State directory",
     info_listen_port: "Listen port", info_http_bind: "HTTP bind",
     info_share_dirs: "Shared folders", info_api_key: "API key",
-    api_key_set: "set", api_key_unset: "not set",
+    api_key_set: "set", api_key_unset: "not set", machine_keys_n: "machine keys: {n}",
     api_key_title: "API key (Soulbeet, MCP, scripts)",
     api_key_note: "The key is shown to this session only. Rotating kills the old one immediately — update it in Soulbeet and the MCP server or they will get 401.",
     api_key_hidden: "hidden — press Reveal",
@@ -1591,7 +1591,9 @@ async function loadSettings() {
     document.getElementById("s-listen-port").textContent = s.listen_port ?? "—";
     document.getElementById("s-http-bind").textContent = s.http_bind || "—";
     document.getElementById("s-share-dirs").textContent = s.share_dirs ?? "—";
-    document.getElementById("s-api-key").textContent = s.api_key_set ? t("api_key_set") : t("api_key_unset");
+    const keysNote = s.machine_keys ? " · " + t("machine_keys_n", { n: s.machine_keys }) : "";
+    document.getElementById("s-api-key").textContent =
+      (s.api_key_set ? t("api_key_set") : t("api_key_unset")) + keysNote;
     if (!credUser.value) credUser.value = s.web_username || "";
     apikeyValue.value = "";
     showDefaultBanner(!!s.default_password);

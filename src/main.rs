@@ -223,7 +223,13 @@ async fn main() {
         share_dirs: config.share_dirs.len(),
         api_key_set: !config.api_token.trim().is_empty(),
     });
-    let app = api::router(engine.clone(), api_token, web_auth, settings);
+    let app = api::router(
+        engine.clone(),
+        api_token,
+        config.api_keys.clone(),
+        web_auth,
+        settings,
+    );
     let bind = config.http_bind.clone();
     let listener = match tokio::net::TcpListener::bind(&bind).await {
         Ok(listener) => listener,

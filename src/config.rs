@@ -1,6 +1,34 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Машинный API-ключ: имя — только метка в конфиге.
+///
+/// Роль `read_only` разрешает чтение и заказ загрузок (поиск, `/api/fetch`,
+/// батч `/api/v0`), но не удаление, не управление очередью и не смену
+/// кредов/ключей. `administrator` — полный доступ, как у основного токена.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ApiKeyConfig {
+    #[serde(default)]
+    pub key: String,
+    /// `administrator` или `read_only` (по умолчанию — `read_only`: безопаснее).
+    #[serde(default)]
+    pub role: String,
+    /// Список CIDR через запятую; пусто — любой адрес.
+    #[serde(default)]
+    pub cidr: String,
+}
+
+impl ApiKeyConfig {
+    pub fn role_or_default(&self) -> &str {
+        let role = self.role.trim();
+        if role.is_empty() {
+            "read_only"
+        } else {
+            role
+        }
+    }
+}
+
 /// Конфигурация slskrd. Значения подобраны так, чтобы сервис оставался
 /// лёгким: два потока исполнения, небольшие лимиты, никаких фоновых
 /// пересканирований.
@@ -73,6 +101,10 @@ pub struct Config {
     /// (0600). В конфиг и логи значение из файла не попадает.
     #[serde(default, skip_serializing)]
     pub web_password: String,
+    /// Дополнительные машинные ключи: `[api_keys.soulbeet] key=... role=read_only`.
+    /// Основной `api_token` остаётся администраторским.
+    #[serde(default)]
+    pub api_keys: std::collections::HashMap<String, ApiKeyConfig>,
     /// URL-ы HTTP-webhook'ов (POST JSON при завершении загрузки).
     #[serde(default)]
     pub webhook_urls: Vec<String>,
@@ -152,6 +184,29 @@ impl Config {
                 config.https_bind
             ));
         }
+        // Машинные ключи: роль из известного набора, длина секрета как у slskd,
+        // CIDR парсится заранее — иначе ошибка всплывёт только при запросе.
+        for (name, entry) in &config.api_keys {
+            let role = entry.role_or_default();
+            if role != "administrator" && role != "read_only" {
+                return Err(format!(
+                    "api_keys.{name}.role={role}: ожидается administrator или read_only"
+                ));
+            }
+            let key = entry.key.trim();
+            if key.chars().count() < 16 || key.chars().count() > 255 {
+                return Err(format!("api_keys.{name}.key: длина 16..255 символов"));
+            }
+            for part in entry
+                .cidr
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                part.parse::<ipnet::IpNet>()
+                    .map_err(|error| format!("api_keys.{name}.cidr={part}: {error}"))?;
+            }
+        }
         // v0-стейджинг по умолчанию — тот же каталог загрузок: клиент может
         // монтировать его как свой DOWNLOAD_PATH.
         if config.v0_download_dir.trim().is_empty() {
@@ -184,9 +239,12 @@ impl Config {
         // ⛔ Без токена демон открыт всем: POST /api/downloads — это не только
         // трафик, но и запись на диск. На 127.0.0.1 это допустимо (локальный
         // скрипт), на 0.0.0.0/LAN — нет. Раньше проверка молча пропускала.
-        if config.api_token.trim().is_empty() && !is_loopback_bind(&config.http_bind) {
+        if config.api_token.trim().is_empty()
+            && config.api_keys.is_empty()
+            && !is_loopback_bind(&config.http_bind)
+        {
             return Err(format!(
-                "http_bind={} снаружи loopback без api_token — задайте токен",
+                "http_bind={} снаружи loopback без api_token/api_keys — задайте ключ",
                 config.http_bind
             ));
         }
@@ -253,6 +311,42 @@ mod https_config_tests {
         let error = Config::load(&path).unwrap_err();
         assert!(error.contains("https_cert"), "получено: {error}");
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn api_key_roles_and_cidr_are_validated() {
+        let bad_role = write_config(
+            "role",
+            "username = \"u\"\npassword = \"p\"\n[api_keys.x]\nkey = \"0123456789abcdef\"\nrole = \"superuser\"\n",
+        );
+        let error = Config::load(&bad_role).unwrap_err();
+        assert!(error.contains("role"), "получено: {error}");
+        std::fs::remove_file(bad_role).ok();
+
+        let short = write_config(
+            "short",
+            "username = \"u\"\npassword = \"p\"\n[api_keys.x]\nkey = \"short\"\n",
+        );
+        let error = Config::load(&short).unwrap_err();
+        assert!(error.contains("длина 16..255"), "получено: {error}");
+        std::fs::remove_file(short).ok();
+
+        let bad_cidr = write_config(
+            "cidr",
+            "username = \"u\"\npassword = \"p\"\n[api_keys.x]\nkey = \"0123456789abcdef\"\ncidr = \"10.0.0.0/33\"\n",
+        );
+        let error = Config::load(&bad_cidr).unwrap_err();
+        assert!(error.contains("cidr"), "получено: {error}");
+        std::fs::remove_file(bad_cidr).ok();
+
+        // Без api_token, но с машинным ключом: наружу пускать можно.
+        let ok = write_config(
+            "ok",
+            "username = \"u\"\npassword = \"p\"\nhttp_bind = \"0.0.0.0:5030\"\n[api_keys.soulbeet]\nkey = \"0123456789abcdef\"\nrole = \"read_only\"\n",
+        );
+        let config = Config::load(&ok).expect("ключ заменяет api_token для не-loopback");
+        assert_eq!(config.api_keys["soulbeet"].role_or_default(), "read_only");
+        std::fs::remove_file(ok).ok();
     }
 
     #[test]

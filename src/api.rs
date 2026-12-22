@@ -18,6 +18,8 @@ use serde_json::json;
 use crate::engine::{self, Engine};
 use crate::webauth::{CredentialsError, LoginError};
 use axum::extract::ConnectInfo;
+use axum::http::Method;
+use ipnet::IpNet;
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
@@ -25,7 +27,7 @@ use slskrd::state::{
     SlskdSearchFile, SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile,
     SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// Безопасная часть конфигурации для страницы «Настройки»: без секретов,
 /// только «есть/нет» и пути.
@@ -40,12 +42,90 @@ pub struct SettingsInfo {
     pub api_key_set: bool,
 }
 
+/// Роль машинного ключа. `ReadOnly` — чтение и заказ загрузок; управление
+/// (удаление, очередь, креды, ключи) только у администратора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiRole {
+    Administrator,
+    ReadOnly,
+}
+
+#[derive(Debug, Clone)]
+struct ApiKey {
+    key: String,
+    role: ApiRole,
+    nets: Vec<IpNet>,
+}
+
+impl ApiKey {
+    fn allows(&self, peer: Option<IpAddr>) -> bool {
+        if self.nets.is_empty() {
+            return true;
+        }
+        matches!(peer, Some(ip) if self.nets.iter().any(|net| net.contains(&ip)))
+    }
+}
+
+/// Основной ключ (администратор, умеет меняться на лету) и дополнительные
+/// машинные ключи из конфига. Проверка и роли — в одном месте.
+#[derive(Clone, Default)]
+struct KeyStore {
+    primary: Arc<std::sync::RwLock<Option<String>>>,
+    extra: Arc<Vec<ApiKey>>,
+}
+
+impl KeyStore {
+    fn new(primary: Option<String>, extra: Vec<ApiKey>) -> Self {
+        Self {
+            primary: Arc::new(std::sync::RwLock::new(primary)),
+            extra: Arc::new(extra),
+        }
+    }
+
+    fn configured(&self) -> bool {
+        self.primary
+            .read()
+            .map(|token| token.is_some())
+            .unwrap_or(false)
+            || !self.extra.is_empty()
+    }
+
+    fn snapshot_primary(&self) -> Option<String> {
+        self.primary.read().ok().and_then(|token| token.clone())
+    }
+
+    fn extra_count(&self) -> usize {
+        self.extra.len()
+    }
+
+    fn set_primary(&self, key: String) {
+        if let Ok(mut token) = self.primary.write() {
+            *token = Some(key);
+        }
+    }
+
+    /// Роль предъявленного секрета; None — ключ неизвестен или адрес вне CIDR.
+    fn role_for(&self, presented: &str, peer: Option<IpAddr>) -> Option<ApiRole> {
+        if let Some(primary) = self.snapshot_primary() {
+            if constant_time_eq(presented.as_bytes(), primary.as_bytes()) {
+                return Some(ApiRole::Administrator);
+            }
+        }
+        self.extra
+            .iter()
+            .find(|entry| {
+                constant_time_eq(presented.as_bytes(), entry.key.as_bytes()) && entry.allows(peer)
+            })
+            .map(|entry| entry.role)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ApiState {
     engine: Arc<Engine>,
-    /// Действующий API-ключ. Меняется на лету («Настройки» → перегенерация),
-    /// поэтому за RwLock, а не копией на старте.
-    token: Arc<std::sync::RwLock<Option<String>>>,
+    /// Машинные ключи: основной (администратор, меняется на лету) и
+    /// дополнительные из конфига с ролями.
+    keys: KeyStore,
     /// Админ веб-морды: argon2id-пароль, сессии в памяти, мастер первого
     /// запуска. Отдельная сущность от API-ключа и от аккаунта Soulseek.
     web: Arc<crate::webauth::WebAuth>,
@@ -69,7 +149,7 @@ pub(crate) mod folder_test_seams {
     pub(crate) fn folder_test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            token: Arc::new(std::sync::RwLock::new(None)),
+            keys: KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -129,7 +209,7 @@ pub(crate) mod queue_test_seams {
     fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            token: Arc::new(std::sync::RwLock::new(None)),
+            keys: KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -186,7 +266,7 @@ pub(crate) mod peer_test_seams {
     fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            token: Arc::new(std::sync::RwLock::new(None)),
+            keys: KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -260,7 +340,7 @@ pub(crate) async fn lifecycle_test_request(
 ) -> Response {
     let state = State(ApiState {
         engine,
-        token: Arc::new(std::sync::RwLock::new(None)),
+        keys: KeyStore::default(),
         web: crate::api::test_web(),
         settings: crate::api::test_settings(),
         v0: new_v0_state(),
@@ -298,7 +378,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
     status(
         State(ApiState {
             engine,
-            token: Arc::new(std::sync::RwLock::new(None)),
+            keys: KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: new_v0_state(),
@@ -323,6 +403,7 @@ async fn healthz() -> Response {
 pub fn router(
     engine: Arc<Engine>,
     config_token: Option<String>,
+    api_keys: std::collections::HashMap<String, crate::config::ApiKeyConfig>,
     web: Arc<crate::webauth::WebAuth>,
     settings: Arc<SettingsInfo>,
 ) -> Router {
@@ -336,12 +417,43 @@ pub fn router(
     // Токен для ворот — отдельная Arc-копия: слой захватывает clone, а сам
     // `token` уходит в state. Хендлерам оставлен `authorized` второй линией;
     // сверяют через общий credential_ok, так что правила не разъезжаются.
-    let token = Arc::new(std::sync::RwLock::new(token));
-    let gate_token = token.clone();
+    // Дополнительные машинные ключи: роль и CIDR уже проверены при загрузке
+    // конфига; здесь только разбор.
+    let mut extra = Vec::new();
+    for (name, entry) in &api_keys {
+        let role = match entry.role_or_default() {
+            "administrator" => ApiRole::Administrator,
+            _ => ApiRole::ReadOnly,
+        };
+        let mut nets = Vec::new();
+        for part in entry
+            .cidr
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            match part.parse::<IpNet>() {
+                Ok(net) => nets.push(net),
+                Err(error) => tracing::warn!(
+                    event = "api_key.bad_cidr",
+                    key = %name,
+                    cidr = %part,
+                    error = %error
+                ),
+            }
+        }
+        extra.push(ApiKey {
+            key: entry.key.trim().to_owned(),
+            role,
+            nets,
+        });
+    }
+    let keys = KeyStore::new(token, extra);
+    let gate_keys = keys.clone();
     let gate_web = web.clone();
     let state = ApiState {
         engine,
-        token,
+        keys,
         web,
         settings,
         v0: new_v0_state(),
@@ -427,9 +539,9 @@ pub fn router(
         // вход/сессия/выход/мастер идут мимо ворот.
         .layer(axum::middleware::from_fn(
             move |req: Request, next: Next| {
-                let expected = gate_token.clone();
+                let keys = gate_keys.clone();
                 let web = gate_web.clone();
-                async move { token_gate(expected, web, req, next).await }
+                async move { token_gate(keys, web, req, next).await }
             },
         ));
 
@@ -444,8 +556,9 @@ pub fn router(
 /// Проверка предъявленного секрета (Bearer или x-api-key) против ожидаемого.
 /// Общая для хендлеров (`authorized`) и ворот перед экстракторами: два места
 /// обязаны сверять ОДНОЙ функцией, иначе правила разъезжаются.
-fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
-    let given = headers
+/// Секрет из заголовков: `Authorization: Bearer …` или `X-Api-Key: …`.
+fn presented_secret(headers: &HeaderMap) -> Option<&str> {
+    headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
@@ -453,8 +566,40 @@ fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
             headers
                 .get("x-api-key")
                 .and_then(|value| value.to_str().ok())
-        });
-    matches!(given, Some(value) if constant_time_eq(value.as_bytes(), expected.as_bytes()))
+        })
+}
+
+fn credential_ok(headers: &HeaderMap, expected: &str) -> bool {
+    presented_secret(headers)
+        .is_some_and(|value| constant_time_eq(value.as_bytes(), expected.as_bytes()))
+}
+
+/// Что разрешено ключу с ролью `read_only`: чтение и заказ загрузок. Всё
+/// остальное (удаление, очередь, приоритеты, креды, ключи, баны) — только
+/// администратор.
+fn readonly_allows(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::GET | Method::HEAD | Method::OPTIONS => true,
+        Method::POST => matches!(
+            path,
+            "/api/searches"
+                | "/api/fetch"
+                | "/api/v0/searches"
+                | "/api/v0/transfers/downloads/batches"
+        ),
+        _ => false,
+    }
+}
+
+fn forbidden_readonly() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "ключ с ролью read_only не может это делать",
+            "code": "forbidden_for_read_only_key",
+        })),
+    )
+        .into_response()
 }
 
 /// Фикстура для тестовых конструкторов `ApiState`: без файла и без кред.
@@ -484,18 +629,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn token_snapshot(state: &ApiState) -> Option<String> {
-    state.token.read().ok().and_then(|token| token.clone())
+    state.keys.snapshot_primary()
 }
 
-/// Предъявленный секрет (Bearer/X-Api-Key) совпадает с текущим ключом.
+/// Предъявленный секрет совпадает с любым известным ключом (роль и CIDR уже
+/// проверили ворота; здесь — вторая линия для хендлеров).
 fn token_matches(state: &ApiState, headers: &HeaderMap) -> bool {
-    token_snapshot(state).is_some_and(|expected| credential_ok(headers, &expected))
+    presented_secret(headers).is_some_and(|given| state.keys.role_for(given, None).is_some())
 }
 
 fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
-    token_snapshot(state).is_none()
+    !state.keys.configured()
         || token_matches(state, headers)
         || session_cookie_ok(&state.web, headers)
+}
+
+/// Только владелец за браузером: смена кредов и управление ключами не должны
+/// быть доступны даже администраторскому API-ключу (иначе утечка токена =
+/// захват админки).
+fn session_only(state: &ApiState, headers: &HeaderMap) -> bool {
+    session_cookie_ok(&state.web, headers)
+}
+
+fn forbidden_session_only() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "действие доступно только из веб-сессии (войдите в морду)",
+            "code": "session_required",
+        })),
+    )
+        .into_response()
 }
 
 /// Сессионная cookie из заголовков. Внешний крейт не нужен: формат простой,
@@ -585,8 +749,8 @@ async fn change_credentials(
     headers: HeaderMap,
     Json(body): Json<CredentialsRequest>,
 ) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized();
+    if !session_only(&state, &headers) {
+        return forbidden_session_only();
     }
     let keep = session_cookie(&headers);
     match state.web.change_credentials(
@@ -628,10 +792,10 @@ async fn change_credentials(
 /// Действующий API-ключ для машин. Отдаётся только авторизованной сессии или
 /// по самому ключу: он и так лежит в конфиге/файле 0600.
 async fn get_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized();
+    if !session_only(&state, &headers) {
+        return forbidden_session_only();
     }
-    let mut response = Json(json!({ "apiKey": token_snapshot(&state) })).into_response();
+    let mut response = Json(json!({ "apiKey": state.keys.snapshot_primary() })).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         "no-store".parse().unwrap(),
@@ -643,8 +807,8 @@ async fn get_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Respo
 /// `<state_dir>/api_token` (0600) и действует сразу; старый умирает. Soulbeet и
 /// MCP после этого нужно обновить — им вернётся 401.
 async fn rotate_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if !authorized(&state, &headers) {
-        return unauthorized();
+    if !session_only(&state, &headers) {
+        return forbidden_session_only();
     }
     let key = uuid::Uuid::new_v4().simple().to_string();
     let path = std::path::Path::new(&state.settings.state_dir).join("api_token");
@@ -656,9 +820,7 @@ async fn rotate_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Re
         )
             .into_response();
     }
-    if let Ok(mut token) = state.token.write() {
-        *token = Some(key.clone());
-    }
+    state.keys.set_primary(key.clone());
     tracing::warn!(event = "api_key.rotated", path = %path.display(), "API-ключ перегенерён");
     let mut response = Json(json!({ "apiKey": key })).into_response();
     response.headers_mut().insert(
@@ -686,6 +848,7 @@ async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         "http_bind": state.settings.http_bind,
         "share_dirs": state.settings.share_dirs,
         "api_key_set": state.settings.api_key_set,
+        "machine_keys": state.keys.extra_count(),
     }))
     .into_response()
 }
@@ -699,10 +862,9 @@ async fn web_login(
     let token_given = body.token.trim();
     let session = if !token_given.is_empty() {
         // Тот же уровень доступа, что и раньше: ключ давал полный API.
-        match token_snapshot(&state) {
-            Some(expected) if constant_time_eq(token_given.as_bytes(), expected.as_bytes()) => {
-                state.web.session_for_api_key_holder()
-            }
+        // Миграция старых установок: только администраторский ключ.
+        match state.keys.role_for(token_given, None) {
+            Some(ApiRole::Administrator) => state.web.session_for_api_key_holder(),
             _ => Err(LoginError::BadCredentials),
         }
     } else {
@@ -748,17 +910,29 @@ async fn web_logout(State(state): State<ApiState>, headers: HeaderMap) -> Respon
 /// (ревью v3, №10: экстракторы axum выполняются раньше тела хендлера,
 /// где сидела прежняя проверка).
 async fn token_gate(
-    expected: Arc<std::sync::RwLock<Option<String>>>,
+    keys: KeyStore,
     web: Arc<crate::webauth::WebAuth>,
     req: Request,
     next: Next,
 ) -> Response {
-    let current = expected.read().ok().and_then(|token| token.clone());
-    if let Some(current) = current {
+    if !keys.configured() {
+        // Loopback без ключей: поведение как раньше — открыто локальному владельцу.
+        return next.run(req).await;
+    }
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    let access = {
         let headers = req.headers();
-        if !credential_ok(headers, &current) && !session_cookie_ok(&web, headers) {
-            return unauthorized();
+        match presented_secret(headers).and_then(|given| keys.role_for(given, peer)) {
+            Some(role) => role,
+            None if session_cookie_ok(&web, headers) => ApiRole::Administrator,
+            None => return unauthorized(),
         }
+    };
+    if access == ApiRole::ReadOnly && !readonly_allows(req.method(), req.uri().path()) {
+        return forbidden_readonly();
     }
     next.run(req).await
 }
@@ -4284,14 +4458,19 @@ mod token_gate_tests {
     fn gated_with(expected: Option<&str>, web: Arc<crate::webauth::WebAuth>) -> Router {
         // Простейший роут с ТРЕБУЮЩИМ телом: сорвавшись раньше ворот, Json
         // экстрактор вернул бы 422 вместо 401.
-        let expected = Arc::new(std::sync::RwLock::new(expected.map(str::to_owned)));
+        let keys = KeyStore::new(expected.map(str::to_owned), vec![]);
         Router::new()
             .route("/j", post(|_: Json<FolderOrderRequest>| async { "ok" }))
+            .route(
+                "/read",
+                get(|| async { "read" }).delete(|| async { "deleted" }),
+            )
+            .route("/api/searches", post(|| async { "searched" }))
             .layer(axum::middleware::from_fn(
                 move |req: Request, next: Next| {
-                    let expected = expected.clone();
+                    let keys = keys.clone();
                     let web = web.clone();
-                    async move { token_gate(expected, web, req, next).await }
+                    async move { token_gate(keys, web, req, next).await }
                 },
             ))
     }
@@ -4350,6 +4529,94 @@ mod token_gate_tests {
 
     /// Cookie-сессия — второй равноправный способ пройти ворота: Soulbeet/MCP
     /// продолжают ходить по ключу, а браузер после входа — по cookie.
+    fn gated_roles(extra: Vec<ApiKey>) -> Router {
+        let keys = KeyStore::new(Some("admin-key-0123456789".to_owned()), extra);
+        Router::new()
+            .route(
+                "/read",
+                get(|| async { "read" }).delete(|| async { "deleted" }),
+            )
+            .route("/api/searches", post(|| async { "searched" }))
+            .layer(axum::middleware::from_fn(
+                move |req: Request, next: Next| {
+                    let keys = keys.clone();
+                    let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
+                    async move { token_gate(keys, web, req, next).await }
+                },
+            ))
+    }
+
+    fn readonly_key(net: Option<&str>) -> ApiKey {
+        ApiKey {
+            key: "read-only-key-0123456789".to_owned(),
+            role: ApiRole::ReadOnly,
+            nets: net
+                .map(|cidr| vec![cidr.parse().unwrap()])
+                .unwrap_or_default(),
+        }
+    }
+
+    fn request(method: http::Method, uri: &str, key: &str) -> http::Request<Body> {
+        http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("x-api-key", key)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_only_key_reads_and_orders_downloads_but_cannot_manage() {
+        let router = gated_roles(vec![readonly_key(None)]);
+        let key = "read-only-key-0123456789";
+
+        let ok = router
+            .clone()
+            .oneshot(request(http::Method::GET, "/read", key))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK, "чтение разрешено");
+
+        let order = router
+            .clone()
+            .oneshot(request(http::Method::POST, "/api/searches", key))
+            .await
+            .unwrap();
+        assert_eq!(order.status(), StatusCode::OK, "поиск/заказ разрешены");
+
+        for (method, uri) in [
+            (http::Method::DELETE, "/read"),
+            (http::Method::POST, "/api/queue/reorder"),
+        ] {
+            let denied = router
+                .clone()
+                .oneshot(request(method, uri, key))
+                .await
+                .unwrap();
+            assert_eq!(
+                denied.status(),
+                StatusCode::FORBIDDEN,
+                "управление для read_only обязано быть запрещено"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_key_outside_cidr_is_unauthorized() {
+        // Тестовый запрос не несёт ConnectInfo — адрес неизвестен, значит
+        // ключ с CIDR не совпадает и ворота не пускают.
+        let router = gated_roles(vec![readonly_key(Some("10.0.0.0/8"))]);
+        let response = router
+            .oneshot(request(
+                http::Method::GET,
+                "/read",
+                "read-only-key-0123456789",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn valid_session_cookie_passes_gate() {
         let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
