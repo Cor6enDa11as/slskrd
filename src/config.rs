@@ -110,6 +110,17 @@ fn default_browse_timeout() -> u64 {
 }
 
 impl Config {
+    /// Только `state_dir` — для подкоманд вроде `reset-password`: они не ходят в
+    /// сеть, поэтому не должны требовать Soulseek-креды (они могут быть в env
+    /// systemd, которого у root-шелла нет).
+    pub fn state_dir_from_config(path: &str) -> Result<String, String> {
+        let text = std::fs::read_to_string(std::path::Path::new(path))
+            .map_err(|error| format!("read {path}: {error}"))?;
+        let config: Config =
+            toml::from_str(&text).map_err(|error| format!("parse {path}: {error}"))?;
+        Ok(config.state_dir)
+    }
+
     pub fn load(path: &str) -> Result<Self, String> {
         let text = std::fs::read_to_string(Path::new(path))
             .map_err(|error| format!("read {path}: {error}"))?;
