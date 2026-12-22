@@ -349,12 +349,9 @@ mod https_config_tests {
         // С ключом та же конфигурация допустима (это и есть штатный HTTPS).
         let path = write_config(
             "tls-with-key",
-            "username = \"u\"\npassword = \"p\"\napi_token = \"0123456789abcdef0123\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"127.0.0.1:5031\"\nhttps_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n",
+            "username = \"u\"\npassword = \"p\"\napi_token = \"0123456789abcdef0123\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"0.0.0.0:5031\"\nhttps_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n",
         );
-        assert!(
-            Config::load(&path).is_ok(),
-            "https на loopback с ключом законен"
-        );
+        assert!(Config::load(&path).is_ok(), "https наружу с ключом законен");
         std::fs::remove_file(path).ok();
     }
 
