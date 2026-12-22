@@ -132,6 +132,15 @@ impl Config {
                     .to_owned(),
             );
         }
+        // HTTPS без сертификата — ошибка конфигурации, а не «тихо без TLS».
+        if !config.https_bind.trim().is_empty()
+            && (config.https_cert.trim().is_empty() || config.https_key.trim().is_empty())
+        {
+            return Err(format!(
+                "https_bind={} задан, но https_cert/https_key пусты",
+                config.https_bind
+            ));
+        }
         // v0-стейджинг по умолчанию — тот же каталог загрузок: клиент может
         // монтировать его как свой DOWNLOAD_PATH.
         if config.v0_download_dir.trim().is_empty() {
