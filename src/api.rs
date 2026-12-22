@@ -149,7 +149,7 @@ pub(crate) mod folder_test_seams {
     pub(crate) fn folder_test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            keys: KeyStore::default(),
+            keys: crate::api::KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -209,7 +209,7 @@ pub(crate) mod queue_test_seams {
     fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            keys: KeyStore::default(),
+            keys: crate::api::KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -266,7 +266,7 @@ pub(crate) mod peer_test_seams {
     fn test_state(engine: Arc<Engine>) -> State<super::ApiState> {
         State(super::ApiState {
             engine,
-            keys: KeyStore::default(),
+            keys: crate::api::KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: super::new_v0_state(),
@@ -340,7 +340,7 @@ pub(crate) async fn lifecycle_test_request(
 ) -> Response {
     let state = State(ApiState {
         engine,
-        keys: KeyStore::default(),
+        keys: crate::api::KeyStore::default(),
         web: crate::api::test_web(),
         settings: crate::api::test_settings(),
         v0: new_v0_state(),
@@ -378,7 +378,7 @@ pub(crate) async fn lifecycle_test_status(engine: Arc<Engine>) -> Response {
     status(
         State(ApiState {
             engine,
-            keys: KeyStore::default(),
+            keys: crate::api::KeyStore::default(),
             web: crate::api::test_web(),
             settings: crate::api::test_settings(),
             v0: new_v0_state(),
@@ -403,7 +403,7 @@ async fn healthz() -> Response {
 pub fn router(
     engine: Arc<Engine>,
     config_token: Option<String>,
-    api_keys: std::collections::HashMap<String, crate::config::ApiKeyConfig>,
+    api_keys: std::collections::HashMap<String, slskrd::config::ApiKeyConfig>,
     web: Arc<crate::webauth::WebAuth>,
     settings: Arc<SettingsInfo>,
 ) -> Router {
