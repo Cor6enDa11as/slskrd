@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::engine::{self, Engine};
 use crate::webauth::{constant_time_eq, CredentialsError, LoginError};
 use axum::extract::ConnectInfo;
-use axum::http::Method;
+use axum::http::{HeaderValue, Method};
 use ipnet::IpNet;
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
@@ -498,6 +498,7 @@ pub fn router(
     let protected = Router::new()
         .route("/api/status", get(status))
         .route("/api/stats", get(stats))
+        .route("/api/mcp/calls", get(api_mcp_calls).post(api_mcp_call))
         .route("/api/diagnostics", get(api_diagnostics))
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
@@ -572,6 +573,9 @@ pub fn router(
         .merge(public_api)
         .merge(protected)
         .layer(axum::middleware::from_fn(security_headers))
+        // ⛔ Без лимита одно тело в сотни мегабайт — это OOM демона: JSON
+        // разбирается в память целиком. Лимит больше, чем любой батч загрузок.
+        .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
 }
 
 /// Проверка предъявленного секрета (Bearer или x-api-key) против ожидаемого.
@@ -972,6 +976,12 @@ async fn security_headers(req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
+    // HSTS: по HTTP браузеры его игнорируют, по HTTPS — запоминают. Заголовок
+    // без state, поэтому его получает и голый листенер, и TLS.
+    headers.insert(
+        "strict-transport-security",
+        HeaderValue::from_static("max-age=15552000"),
+    );
     headers.insert("content-security-policy", CSP.parse().unwrap());
     headers.insert("x-frame-options", "DENY".parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
@@ -2135,6 +2145,65 @@ async fn stats(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     }
     let snapshot = state.engine.stats();
     Json(json!(snapshot)).into_response()
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct McpCallRequest {
+    #[serde(default)]
+    tool: String,
+    /// false — инструмент ответил ошибкой; по этому видно не только «мертвецов»,
+    /// но и инструменты, которые зовут и получают отказ.
+    #[serde(default = "default_ok")]
+    ok: bool,
+}
+
+fn default_ok() -> bool {
+    true
+}
+
+/// `POST /api/mcp/calls` — адаптер отмечает вызов инструмента. Пишется только
+/// имя из известного алфавита: ключ карты не должен приходить от клиента
+/// произвольной строкой (иначе счётчики — вектор роста памяти).
+async fn api_mcp_call(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<McpCallRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let tool = body.tool.trim();
+    let valid = !tool.is_empty()
+        && tool.len() <= 64
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !valid {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "tool must be 1..64 chars of [A-Za-z0-9_-]"})),
+        )
+            .into_response();
+    }
+    state.engine.state.record_mcp_call(tool, body.ok);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `GET /api/mcp/calls` — сколько раз звали каждый MCP-инструмент. Пустые
+/// счётчики у инструмента в `tools/list` и означают «мёртвый».
+async fn api_mcp_calls(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let rows = state.engine.state.mcp_calls();
+    let total: u64 = rows.iter().map(|(_, calls, _, _)| calls).sum();
+    let tools: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(tool, calls, errors, last_at)| {
+            json!({"tool": tool, "calls": calls, "errors": errors, "last_at": last_at})
+        })
+        .collect();
+    Json(json!({"tools": tools, "total_calls": total})).into_response()
 }
 
 /// Detailed diagnostics for development: failure codes, peers, retries, search/session state.
