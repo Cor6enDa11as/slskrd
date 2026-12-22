@@ -515,6 +515,7 @@ mod engine {
             let app = crate::api::router(
                 engine.clone(),
                 None,
+                std::collections::HashMap::new(),
                 std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
                 std::sync::Arc::new(crate::api::SettingsInfo::default()),
             );
@@ -655,6 +656,7 @@ mod engine {
             let app = crate::api::router(
                 engine.clone(),
                 None,
+                std::collections::HashMap::new(),
                 std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
                 std::sync::Arc::new(crate::api::SettingsInfo::default()),
             );

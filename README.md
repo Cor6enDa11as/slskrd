@@ -481,6 +481,19 @@ repository unit's example value is 256; adjust it for your workload).
 - **Forgot the password?** `sudo slskrd reset-password /etc/slskrd/slskrd.toml` writes a
   one-time password for `admin` (hashed, 0600) and prints it once to stdout; restart the
   daemon and change it in Settings. Nothing is emailed, no recovery questions.
+- **Machine API keys with roles.** The primary `api_token` is an administrator key. Extra
+  keys live in the config and are `read_only` by default:
+  ```toml
+  [api_keys.soulbeet]
+  key  = "<16-255 chars>"
+  role = "read_only"          # or "administrator"
+  cidr = "192.168.1.0/24"     # optional, comma-separated
+  ```
+  A `read_only` key may read (`GET`) and order downloads (search, `/api/fetch`, the
+  `/api/v0` search/batch calls) but cannot delete files, touch the queue or change
+  credentials — a leaked client token cannot take over the daemon. Changing the web
+  credentials and rotating/revealing the API key are **session-only** (browser cookie),
+  never available to any API key.
 - Sign-in returns an `HttpOnly`, `SameSite=Strict` session cookie (30 days, in memory:
   a daemon restart asks again). Failed attempts are throttled with a growing pause.
 - API clients (Soulbeet, MCP, scripts) keep using the bearer token / `X-API-Key`
