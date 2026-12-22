@@ -216,7 +216,22 @@ impl WebAuth {
             Err(_) => true,
         }
     }
+}
 
+/// Ключ для счётчика попыток: у IPv6 берём /64 — один хост иначе получает по
+/// пять попыток на каждый из 2^64 адресов, и лимит не значит ничего.
+fn attempt_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(address) => {
+            let mut octets = address.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+        other => other,
+    }
+}
+
+impl WebAuth {
     /// Вход. Неудачи считаются по адресу клиента: один шумный источник не
     /// блокирует остальных. Argon2 проверяется ВНЕ блокировки, иначе любой
     /// поток попыток входа останавливал бы cookie-аутентификацию всех запросов.
@@ -226,7 +241,7 @@ impl WebAuth {
         username: &str,
         password: &str,
     ) -> Result<String, LoginError> {
-        let key = ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
         let snapshot = {
             let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
             self.reload_if_changed(&mut inner);
@@ -527,21 +542,33 @@ fn write_secret(tmp: &std::path::Path, bytes: &[u8], path: &std::path::Path) -> 
         options.mode(0o600);
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options
-        .open(tmp)
-        .map_err(|error| format!("open {}: {error}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("chmod {}: {error}", tmp.display()))?;
-    }
-    file.write_all(bytes)
-        .map_err(|error| format!("write {}: {error}", tmp.display()))?;
-    file.sync_all()
-        .map_err(|error| format!("fsync {}: {error}", tmp.display()))?;
+    let mut file = match options.open(tmp) {
+        Ok(file) => file,
+        Err(error) => return Err(format!("open {}: {error}", tmp.display())),
+    };
+    // Любая неудача после создания tmp убирает его: иначе в каталоге состояния
+    // копятся мусорные файлы с секретами.
+    let written = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("chmod {}: {error}", tmp.display()))?;
+        }
+        file.write_all(bytes)
+            .map_err(|error| format!("write {}: {error}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("fsync {}: {error}", tmp.display()))
+    })();
     drop(file);
-    std::fs::rename(tmp, path).map_err(|error| format!("rename {}: {error}", path.display()))?;
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(tmp);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("rename {}: {error}", path.display()));
+    }
     // Без fsync каталога после rename запись может пропасть при отключении
     // питания — и тогда отсутствие web_auth.json означало бы admin/admin.
     if let Some(parent) = path.parent() {
@@ -959,5 +986,22 @@ mod tests {
         }
         assert!(auth.session_valid(ids.last().unwrap()));
         assert!(!auth.session_valid(&ids[0]), "старейшая сессия вытеснена");
+    }
+    #[test]
+    fn ipv6_attempts_are_counted_per_64() {
+        let auth = WebAuth::in_memory_default();
+        let first: IpAddr = "2001:db8:0:1::1".parse().unwrap();
+        let sibling: IpAddr = "2001:db8:0:1::ffff".parse().unwrap();
+        let other: IpAddr = "2001:db8:0:2::1".parse().unwrap();
+        for _ in 0..MAX_FAILED_BEFORE_BLOCK {
+            let _ = auth.login(Some(first), "admin", "wrong");
+        }
+        // Другой адрес того же /64 — тот же счётчик.
+        match auth.login(Some(sibling), "admin", "admin") {
+            Err(LoginError::TooManyAttempts(_)) => {}
+            other_result => panic!("ожидалась пауза для /64, получено {other_result:?}"),
+        }
+        // Другой /64 не страдает.
+        assert!(auth.login(Some(other), "admin", "admin").is_ok());
     }
 }
