@@ -15,6 +15,8 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+// Версия адаптера — из package.json, не константой: иначе npx показывает старую.
+import pkg from "../package.json";
 import { z } from "zod";
 
 const env = process.env;
@@ -238,7 +240,7 @@ function success(payload: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
 }
 
-const server = new McpServer({ name: "slskrd-mcp", version: "0.1.0" });
+const server = new McpServer({ name: "slskrd-mcp", version: pkg.version });
 
 // ── search ─────────────────────────────────────────────────────────────────
 
