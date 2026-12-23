@@ -1,0 +1,46 @@
+[package]
+name = "slskrd"
+version = "0.10.3"
+edition = "2021"
+rust-version = "1.91"
+authors = ["Dima <Cor6enDa11as@users.noreply.github.com>", "Hermes Agent (Nous Research)"]
+description = "A small Soulseek daemon with an HTTP API, built on soulseek-rs-lib"
+license = "MIT"
+repository = "https://github.com/Cor6enDa11as/slskrd"
+readme = "README.md"
+keywords = ["soulseek", "daemon", "api", "p2p"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+# Временно закреплено на коммите develop с PR #231 (queue_length/locked_files):
+# вернуть crates.io-версию после релиза с этим исправлением.
+soulseek-rs-lib = { git = "https://github.com/michel/soulseek-rs", rev = "0b282a71ebb72a971a304d5d4082051b13abde02" }
+axum = { version = "0.7", default-features = false, features = ["json", "http1", "tokio", "query"] }
+# Необязательный HTTPS-листенер (PEM-сертификат из конфига).
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+# Крипто-провайдер выбираем сами: ring собирается без cmake/nasm и переживает
+# кросс-сборку aarch64-musl (aws-lc-rs требует внешний тулчейн).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+# CIDR для машинных API-ключей (ограничение по адресу клиента).
+ipnet = "2"
+# Пароль веб-морды хранится хешем argon2id (смена — в «Настройках»).
+argon2 = "0.5"
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
