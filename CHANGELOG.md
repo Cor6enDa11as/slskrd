@@ -3,6 +3,24 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.10.3
+
+- Request body limit: 2 MiB. A JSON body is parsed into memory whole, so one
+  oversized request could take the daemon down.
+- HSTS (`max-age=15552000`) on every response: ignored over plain HTTP,
+  remembered behind TLS.
+- `/api/metrics` carries `slskrd_mcp_tool_calls_total` and
+  `slskrd_mcp_tool_errors_total` per MCP tool; a dead tool is an absent series.
+
+## 0.10.2
+
+- `POST /api/mcp/calls` and `GET /api/mcp/calls`: the MCP adapter reports every
+  tool call, the daemon keeps per-tool counters (calls, errors, last use). The
+  point is measurability — tools nobody calls are visible instead of assumed.
+  Counters live with the process, like `session_drops`.
+- `slskrd-mcp` 0.10.2 (tracks the daemon release) reports calls best-effort: an
+  unreachable daemon never breaks the tool itself.
+
 ## 0.10.1
 
 Security review of 0.10.0 (independent model, two rounds). No new features.
