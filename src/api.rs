@@ -1165,6 +1165,21 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
             .unwrap_or(0)
             .to_string(),
     );
+    // Счётчики MCP-инструментов: мёртвый инструмент виден как отсутствие
+    // серии, а не как «наверное, не пользуются».
+    let calls = state.engine.state.mcp_calls();
+    if !calls.is_empty() {
+        text.push_str("# TYPE slskrd_mcp_tool_calls_total counter\n");
+        text.push_str("# TYPE slskrd_mcp_tool_errors_total counter\n");
+        for (tool, total, errors, _last) in calls {
+            text.push_str(&format!(
+                "slskrd_mcp_tool_calls_total{{tool=\"{tool}\"}} {total}\n"
+            ));
+            text.push_str(&format!(
+                "slskrd_mcp_tool_errors_total{{tool=\"{tool}\"}} {errors}\n"
+            ));
+        }
+    }
     text.push_str("# TYPE slskrd_downloads_by_status gauge\n");
     for (status, n) in counts {
         text.push_str(&format!(
