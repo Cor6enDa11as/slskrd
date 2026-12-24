@@ -105,9 +105,24 @@ pub struct Config {
     /// Основной `api_token` остаётся администраторским.
     #[serde(default)]
     pub api_keys: std::collections::HashMap<String, ApiKeyConfig>,
-    /// URL-ы HTTP-webhook'ов (POST JSON при завершении загрузки).
+    /// URL-ы HTTP-webhook'ов (POST JSON при терминальном исходе загрузки).
+    /// Поддерживается только `http://`: TLS-приёмник поднимают на своей
+    /// стороне (локальный прокси/обратный прокси), демон не тянет TLS-клиент.
     #[serde(default)]
     pub webhook_urls: Vec<String>,
+    /// Какие терминальные исходы отправлять: `succeeded`, `failed`,
+    /// `cancelled`. Пусто — все три.
+    #[serde(default)]
+    pub webhook_events: Vec<String>,
+    /// Сколько раз пробовать доставить одно событие на один URL, включая
+    /// первую попытку. 1 — без повторов.
+    #[serde(default = "default_webhook_attempts")]
+    pub webhook_attempts: usize,
+    /// Токен приёмника: если задан, каждый POST несёт `X-Slskrd-Token`.
+    /// Пусто — приёмник не отличает наши события от чужих. Секрет можно
+    /// задать `SLSKRD_WEBHOOK_TOKEN`, чтобы он не лежал в файле конфига.
+    #[serde(default, skip_serializing)]
+    pub webhook_token: String,
 }
 
 fn default_http_bind() -> String {
@@ -139,6 +154,38 @@ fn default_search_timeout() -> u64 {
 }
 fn default_browse_timeout() -> u64 {
     90
+}
+fn default_webhook_attempts() -> usize {
+    3
+}
+
+/// Снимок настроек webhook'ов: движок доставляет события по нему, API
+/// показывает его в `GET /api/webhooks`, и оба видят одно и то же.
+#[derive(Debug, Clone, Default)]
+pub struct WebhookConfig {
+    pub urls: Vec<String>,
+    pub events: Vec<String>,
+    pub attempts: usize,
+    pub token: String,
+}
+
+impl WebhookConfig {
+    /// Отправлять ли событие с таким терминальным исходом.
+    pub fn wants(&self, status: &str) -> bool {
+        self.events.is_empty() || self.events.iter().any(|event| event.trim() == status)
+    }
+}
+
+impl Config {
+    /// Настройки webhook'ов как один снимок (по умолчанию — ни одного URL).
+    pub fn webhooks(&self) -> WebhookConfig {
+        WebhookConfig {
+            urls: self.webhook_urls.clone(),
+            events: self.webhook_events.clone(),
+            attempts: self.webhook_attempts.max(1),
+            token: self.webhook_token.clone(),
+        }
+    }
 }
 
 impl Config {
@@ -213,6 +260,43 @@ impl Config {
                 part.parse::<ipnet::IpNet>()
                     .map_err(|error| format!("api_keys.{name}.cidr={part}: {error}"))?;
             }
+        }
+        // Webhooks: URL только http:// (TLS — на стороне приёмника), исходы из
+        // известного набора, попытки в разумных пределах. Ошибка конфига — это
+        // отказ старта, а не «тихо не отправляем»: иначе событие теряется молча.
+        for url in &config.webhook_urls {
+            if !url.starts_with("http://") {
+                return Err(format!(
+                    "webhook_urls: {url}: поддерживается только http://"
+                ));
+            }
+        }
+        for event in &config.webhook_events {
+            let event = event.trim();
+            if !matches!(event, "succeeded" | "failed" | "cancelled") {
+                return Err(format!(
+                    "webhook_events: {event}: ожидается succeeded, failed или cancelled"
+                ));
+            }
+        }
+        if !(1..=10).contains(&config.webhook_attempts) {
+            return Err(format!(
+                "webhook_attempts: {}: ожидается 1..10",
+                config.webhook_attempts
+            ));
+        }
+        // Токен приёмника — секрет: пустое поле в файле заменяется переменной
+        // окружения, чтобы значение не попадало в конфиг (как у паролей).
+        if config.webhook_token.trim().is_empty() {
+            if let Ok(token) = std::env::var("SLSKRD_WEBHOOK_TOKEN") {
+                config.webhook_token = token;
+            }
+        }
+        // Токен уходит в HTTP-заголовок: перевод строки или пробел внутри —
+        // это либо сломанный запрос, либо инъекция заголовка.
+        let token = config.webhook_token.trim();
+        if !token.is_empty() && !token.chars().all(|ch| ch.is_ascii_graphic()) {
+            return Err("webhook_token: только печатные ASCII-символы без пробелов".to_owned());
         }
         if config.state_dir.trim().is_empty() {
             return Err("state_dir пуст: укажите каталог состояния".to_owned());
@@ -419,5 +503,102 @@ mod https_config_tests {
         let config = Config::load(&path).expect("конфиг с TLS принимается");
         assert_eq!(config.https_bind, "127.0.0.1:5031");
         std::fs::remove_file(path).ok();
+    }
+}
+
+#[cfg(test)]
+mod webhook_config_tests {
+    use super::*;
+
+    fn write_config(name: &str, body: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "slskrd-hook-{name}-{}-{}.toml",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&path, body).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    const CREDS: &str = "username = \"u\"\npassword = \"p\"\n";
+
+    #[test]
+    fn only_http_urls_are_accepted() {
+        let path = write_config(
+            "https-url",
+            &format!("{CREDS}webhook_urls = [\"https://example.org/hook\"]\n"),
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("http://"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn unknown_event_names_are_refused() {
+        // Имя исхода — не пожелание: с опечаткой фильтр молча не отправил бы
+        // ничего, и это выяснялось бы по пустому журналу приёмника.
+        let path = write_config("events", &format!("{CREDS}webhook_events = [\"done\"]\n"));
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("succeeded"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+
+        let path = write_config(
+            "events-ok",
+            &format!("{CREDS}webhook_events = [\"failed\", \"cancelled\"]\n"),
+        );
+        let config = Config::load(&path).expect("известные исходы принимаются");
+        assert!(config.webhook_events.contains(&"failed".to_owned()));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn token_must_be_printable_ascii() {
+        // Токен уходит в заголовок: управляющий символ — инъекция заголовка.
+        let path = write_config(
+            "token",
+            &format!("{CREDS}webhook_token = \"bad\\ttoken\"\n"),
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("webhook_token"), "получено: {error}");
+        std::fs::remove_file(path).ok();
+
+        let ok = write_config(
+            "token-ok",
+            &format!("{CREDS}webhook_token = \"VX-91k_ok\"\n"),
+        );
+        let config = Config::load(&ok).expect("печатный токен принимается");
+        assert_eq!(config.webhooks().token, "VX-91k_ok");
+        std::fs::remove_file(ok).ok();
+    }
+
+    #[test]
+    fn attempts_bound_is_enforced() {
+        let zero = write_config("attempts0", &format!("{CREDS}webhook_attempts = 0\n"));
+        let error = Config::load(&zero).unwrap_err();
+        assert!(error.contains("1..10"), "получено: {error}");
+        std::fs::remove_file(zero).ok();
+
+        let many = write_config("attempts99", &format!("{CREDS}webhook_attempts = 99\n"));
+        let error = Config::load(&many).unwrap_err();
+        assert!(error.contains("1..10"), "получено: {error}");
+        std::fs::remove_file(many).ok();
+    }
+
+    #[test]
+    fn defaults_and_wants() {
+        let path = write_config("defaults", CREDS);
+        let config = Config::load(&path).expect("webhooks по умолчанию отключены");
+        assert!(config.webhook_urls.is_empty());
+        assert_eq!(config.webhook_attempts, 3);
+        let hooks = config.webhooks();
+        assert!(hooks.wants("succeeded") && hooks.wants("failed"));
+        std::fs::remove_file(path).ok();
+
+        // Фильтр: пустой список — все исходы, заданный — только свои.
+        let config: Config =
+            toml::from_str(&format!("{CREDS}webhook_events = [\"cancelled\"]\n")).unwrap();
+        let hooks = config.webhooks();
+        assert!(hooks.wants("cancelled"));
+        assert!(!hooks.wants("failed"));
     }
 }

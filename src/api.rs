@@ -499,6 +499,7 @@ pub fn router(
         .route("/api/status", get(status))
         .route("/api/stats", get(stats))
         .route("/api/mcp/calls", get(api_mcp_calls).post(api_mcp_call))
+        .route("/api/webhooks", get(api_webhooks))
         .route("/api/diagnostics", get(api_diagnostics))
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
@@ -1180,6 +1181,17 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
             ));
         }
     }
+    // Счётчики webhook'ов: «доходит ли событие» — вопрос, на который до сих
+    // пор отвечал только журнал приёмника.
+    let (webhook_deliveries, webhook_failures) = state.engine.state.webhooks.counters();
+    gauge(
+        "slskrd_webhook_deliveries_total",
+        webhook_deliveries.to_string(),
+    );
+    gauge(
+        "slskrd_webhook_failures_total",
+        webhook_failures.to_string(),
+    );
     text.push_str("# TYPE slskrd_downloads_by_status gauge\n");
     for (status, n) in counts {
         text.push_str(&format!(
@@ -2219,6 +2231,55 @@ async fn api_mcp_calls(State(state): State<ApiState>, headers: HeaderMap) -> Res
         })
         .collect();
     Json(json!({"tools": tools, "total_calls": total})).into_response()
+}
+
+/// `GET /api/webhooks` — что настроено и как доходят доставки.
+///
+/// ⛔ Раньше единственным следом webhook'а был `warn!` в журнале демона:
+/// «событие ушло?» и «приёмник жив?» выяснялись только на его стороне. Теперь
+/// последние доставки (URL, исход, HTTP-код, число попыток, время) видны
+/// здесь, а счётчики — ещё и в `/api/metrics`.
+async fn api_webhooks(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let hooks = state.engine.config().webhooks();
+    // Пустой фильтр означает «все терминальные исходы» — показываем это
+    // явно, чтобы не приходилось помнить значение пустого списка.
+    let events = if hooks.events.is_empty() {
+        vec![
+            "succeeded".to_owned(),
+            "failed".to_owned(),
+            "cancelled".to_owned(),
+        ]
+    } else {
+        hooks.events.clone()
+    };
+    let (deliveries_total, failures_total) = state.engine.state.webhooks.counters();
+    let rows: Vec<serde_json::Value> = state
+        .engine
+        .state
+        .webhooks
+        .entries()
+        .into_iter()
+        .map(|delivery| {
+            let mut value = serde_json::to_value(&delivery).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.insert("at".to_owned(), json!(rfc3339(delivery.at)));
+            }
+            value
+        })
+        .collect();
+    Json(json!({
+        "urls": hooks.urls,
+        "events": events,
+        "attempts": hooks.attempts,
+        "token_set": !hooks.token.trim().is_empty(),
+        "deliveries_total": deliveries_total,
+        "failures_total": failures_total,
+        "deliveries": rows,
+    }))
+    .into_response()
 }
 
 /// Detailed diagnostics for development: failure codes, peers, retries, search/session state.

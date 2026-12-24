@@ -2706,7 +2706,7 @@ fn start_download_claimed(
     let download_dir = transfer_dir;
     // Корень v0-стейджинга: поток watcher'а переносит туда готовый файл.
     let v0_root = config.v0_download_dir.clone();
-    let webhook_urls = config.webhook_urls.clone();
+    let webhooks = config.webhooks();
     let store_for_updates = store.clone();
     std::thread::Builder::new()
         .name("slskrd-dl".to_owned())
@@ -2964,7 +2964,11 @@ fn start_download_claimed(
                     _ => false,
                 };
                 if terminal {
-                    dispatch_webhooks(&webhook_urls, &record);
+                    dispatch_webhooks(
+                        state_for_updates.webhooks.clone(),
+                        &webhooks,
+                        &record,
+                    );
                 }
             }
         })
@@ -3542,7 +3546,7 @@ fn pump_queue(
                 // для подписчика молча.
                 if let Some(record) = state.download(&id) {
                     if record.status == "failed" {
-                        dispatch_webhooks(&config.webhook_urls, &record);
+                        dispatch_webhooks(state.webhooks.clone(), &config.webhooks(), &record);
                     }
                 }
             }
@@ -3600,11 +3604,19 @@ pub const BACKLOG_MAX: usize = 500;
 
 /// Отправить webhook-уведомление о терминальном исходе загрузки.
 ///
-/// Поддерживается `http://` (без TLS) — для HTTPS поставьте перед приёмником
-/// локальный прокси или проксирующий endpoint. Каждый вызов идёт в отдельном
-/// потоке, чтобы недоступный приёмник не задерживал движок.
-fn dispatch_webhooks(urls: &[String], record: &DownloadRecord) {
-    if urls.is_empty() {
+/// Поддерживается `http://` (TLS-приёмник — на его стороне). Каждый приёмник
+/// обслуживается отдельным потоком, чтобы недоступный хост не задерживал
+/// движок. Доставка повторяется (`webhook_attempts`) с линейным бэкоффом, а
+/// итог каждой доставки пишется в журнал (`GET /api/webhooks`): «ушло или
+/// нет» видно без grep'а журнала приёмника.
+fn dispatch_webhooks(
+    journal: std::sync::Arc<crate::state::WebhookJournal>,
+    webhooks: &crate::config::WebhookConfig,
+    record: &DownloadRecord,
+) {
+    // Фильтр исходов: подписчику часто нужен только `failed`, и слать ему
+    // успехи — это его трафик и его шум.
+    if webhooks.urls.is_empty() || !webhooks.wants(&record.status) {
         return;
     }
     let payload = serde_json::json!({
@@ -3617,19 +3629,65 @@ fn dispatch_webhooks(urls: &[String], record: &DownloadRecord) {
         "size": record.size,
         "local_path": record.local_path,
         "error": record.error,
+        "timestamp": unix_now(),
     })
     .to_string();
-    for url in urls {
-        let url = url.clone();
+    let attempts = webhooks.attempts.max(1);
+    for url in webhooks.urls.clone() {
         let payload = payload.clone();
+        let journal = journal.clone();
+        let token = webhooks.token.clone();
+        let status = record.status.clone();
+        let download_id = record.id.clone();
         let _ = std::thread::Builder::new()
             .name("slskrd-webhook".to_owned())
             .spawn(move || {
-                if let Err(error) = post_json_http(&url, payload.as_bytes()) {
-                    warn!("webhook {url}: {error}");
+                let mut http_code = 0u16;
+                let mut error = String::new();
+                let mut delivered = false;
+                let mut used = 0u32;
+                for attempt in 1..=attempts {
+                    used = u32::try_from(attempt).unwrap_or(u32::MAX);
+                    let (code, result) = post_json_http(&url, payload.as_bytes(), &token);
+                    http_code = code;
+                    match result {
+                        Ok(()) => {
+                            delivered = true;
+                            break;
+                        }
+                        Err(reason) => {
+                            error = reason;
+                            // Линейный бэкофф: приёмник мог перезапускаться, а
+                            // повтор через 200 мс дешевле потерянного события.
+                            // Потолок 2 с — поток не должен висеть минутами.
+                            let delay = 200u64.saturating_mul(u64::from(attempt)).min(2_000);
+                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                        }
+                    }
                 }
+                if !delivered {
+                    warn!("webhook {url}: {error} (попыток: {used})");
+                }
+                journal.record(crate::state::WebhookDelivery {
+                    url,
+                    event: "download_finished".to_owned(),
+                    status,
+                    download_id,
+                    http_code,
+                    attempts: used,
+                    ok: delivered,
+                    at: unix_now(),
+                });
             });
     }
+}
+
+/// Unix-время в секундах — для `timestamp` события и метки журнала.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
 }
 
 /// Подключиться к `address` (host:port) в пределах общего бюджета `timeout`.
@@ -3667,17 +3725,20 @@ fn connect_http_stream(
     }
 }
 
-fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
+/// Доставить тело на `url`. Возвращает HTTP-код последней попытки (0 —
+/// соединение не дошло) и итог: `Ok`, если приёмник ответил 2xx.
+fn post_json_http(url: &str, body: &[u8], token: &str) -> (u16, Result<(), String>) {
     use std::io::{Read, Write};
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "только http:// webhook-и поддерживаются".to_owned())?;
+    let rest = match url.strip_prefix("http://") {
+        Some(rest) => rest,
+        None => return (0, Err("только http:// webhook-и поддерживаются".to_owned())),
+    };
     let (host_port, path) = match rest.split_once('/') {
         Some((host, tail)) => (host, format!("/{tail}")),
         None => (rest, "/".to_owned()),
     };
     if host_port.is_empty() {
-        return Err("пустой хост".to_owned());
+        return (0, Err("пустой хост".to_owned()));
     }
     let address = if host_port.contains(':') {
         host_port.to_owned()
@@ -3689,18 +3750,30 @@ fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
     // если имя разрешилось в несколько адресов, они делят этот бюджет, а не
     // получают по 5 с каждый. Тот же таймаут — на запись/чтение.
     let connect_timeout = std::time::Duration::from_secs(5);
-    let mut stream = connect_http_stream(&address, connect_timeout)?;
+    let mut stream = match connect_http_stream(&address, connect_timeout) {
+        Ok(stream) => stream,
+        Err(error) => return (0, Err(error)),
+    };
     let timeout = Some(connect_timeout);
     let _ = stream.set_write_timeout(timeout);
     let _ = stream.set_read_timeout(timeout);
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    stream
+    // Токен приёмника: по нему он отличает наши события от чужих. Значение
+    // проверено при загрузке конфига (печатный ASCII без пробелов), поэтому
+    // в заголовок уходит как есть — CR/LF в нём невозможны.
+    if !token.trim().is_empty() {
+        head.push_str(&format!("X-Slskrd-Token: {}\r\n", token.trim()));
+    }
+    head.push_str("\r\n");
+    if let Err(error) = stream
         .write_all(head.as_bytes())
         .and_then(|()| stream.write_all(body))
-        .map_err(|error| format!("write: {error}"))?;
+    {
+        return (0, Err(format!("write: {error}")));
+    }
     let mut status_line = [0u8; 64];
     let read = stream.read(&mut status_line).unwrap_or(0);
     let text = String::from_utf8_lossy(&status_line[..read]);
@@ -3710,9 +3783,9 @@ fn post_json_http(url: &str, body: &[u8]) -> Result<(), String> {
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(0);
     if (200..300).contains(&code) {
-        Ok(())
+        (code, Ok(()))
     } else {
-        Err(format!("HTTP {code}"))
+        (code, Err(format!("HTTP {code}")))
     }
 }
 
@@ -3889,7 +3962,7 @@ fn cancel_download(
     });
     persist_state(state, store)?;
     if let Some(record) = state.download(&ask.id) {
-        dispatch_webhooks(&config.webhook_urls, &record);
+        dispatch_webhooks(state.webhooks.clone(), &config.webhooks(), &record);
     }
     Ok(())
 }

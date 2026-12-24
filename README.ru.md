@@ -62,7 +62,7 @@
 - [Справочник HTTP API](docs/api.md) — каждый маршрут с уровнем доступа, коды ошибок,
   примеры curl.
 - [Архитектура](docs/architecture.md) — модули, очереди, персистентность, инварианты.
-- [Гайд для агентов](docs/agent-guide.md); [история версий](CHANGELOG.md).
+- [Гайд для агентов](docs/agent-guide.md); [webhooks](docs/webhooks.md); [история версий](CHANGELOG.md).
 - English: [README.md](README.md), [admin guide](docs/admin-guide.md).
 
 ## Быстрый старт
@@ -172,6 +172,9 @@ max_active_downloads = 3
 | `browse_timeout_seconds` | `90` | Ожидание листинга/содержимого папки от пира. |
 | `v0_download_dir` | `download_dir` | Корень стейджинга `/api/v0`: `<root>/<destination>/<basename>`. Укажите путь, который клиент монтирует как `DOWNLOAD_PATH`. |
 | `webhook_urls` | `[]` | HTTP-endpoint'ы, получающие JSON POST при терминальном исходе загрузки. Только `http://`. |
+| `webhook_events` | `[]` | Какие исходы отправлять: `succeeded`, `failed`, `cancelled`. Пусто — все три. |
+| `webhook_attempts` | `3` | Попыток доставки на событие и endpoint (1..10), линейный бэкофф. |
+| `webhook_token` | `""` | Необязательный токен приёмника в заголовке `X-Slskrd-Token`; `SLSKRD_WEBHOOK_TOKEN` заменяет его. |
 
 ## Примеры использования
 
@@ -295,9 +298,18 @@ curl -s -X POST localhost:5030/api/peers/somepeer/ban \
   "bytes_downloaded": 0,
   "size": 0,
   "local_path": null,
-  "error": "..."
+  "error": "...",
+  "timestamp": 1767000000
 }
 ```
+
+`webhook_events` фильтрует исходы (пусто — все три), `webhook_attempts` (1..10,
+по умолчанию 3) повторяет доставку с линейным бэкоффом (200 мс × попытка, потолок
+2 с), а `webhook_token` добавляет заголовок `X-Slskrd-Token`, чтобы приёмник отличал
+наши события от чужих (`SLSKRD_WEBHOOK_TOKEN` тоже работает — секрет не попадает в
+файл конфига). Каждая доставка видна в `GET /api/webhooks` (URL, исход, HTTP-код,
+число попыток, время) и в метриках `slskrd_webhook_deliveries_total` /
+`slskrd_webhook_failures_total`. Полный контракт: [Webhooks](docs/webhooks.md).
 
 Напрямую поддерживаются только `http://` endpoints; для HTTPS поставьте локальный прокси.
 Неудачное подключение ограничено 5 секундами, чтобы недоступный приёмник не блокировал

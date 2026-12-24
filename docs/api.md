@@ -47,6 +47,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | GET | `/api/stats` | counters: searches, transfers, bytes, peers, slots |
 | GET | `/api/diagnostics` | failures by code, recent failures, top failing peers, search/session/persistence detail |
 | GET | `/api/metrics` | Prometheus text format |
+| GET | `/api/webhooks` | configured endpoints and outcomes, delivery attempts, receiver token flag, last deliveries (URL, outcome, HTTP code, attempts, time) and process counters |
 | GET | `/api/config` | effective non-secret configuration |
 
 ## Downloads and queue
