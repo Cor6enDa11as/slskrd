@@ -28,9 +28,12 @@ documented "local owner" mode, refused for non-loopback binds.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/session` | `{authenticated, username, suggested_username, default_password}` |
-| POST | `/api/login` | `{username, password}` → `204` + cookie. No API-key exchange: machine keys cannot mint a session |
+| POST | `/api/login` | `{username, password, code?}` → `204` + cookie. `code` is the TOTP step when the second factor is on; without it the answer is `401 totp_required` whatever the password is. No API-key exchange: machine keys cannot mint a session |
 | POST | `/api/logout` | `204`, clears the cookie and drops the session |
+| GET | `/api/session` | `{authenticated, username, suggested_username, default_password, totp_enabled}` |
+| POST | `/api/totp/init` | session only: `{secret, uri}` — base32 secret and `otpauth://` URI for the QR; re-inits while unconfirmed |
+| POST | `/api/totp/confirm` | session only: `{code}` → `{ok, backup_codes}` — binds the secret and shows ten one-time codes |
+| POST | `/api/totp/disable` | session only: `{code}` → `204` — a live TOTP or backup code is required |
 | GET | `/api/settings` | version, uptime, Soulseek login (no password), dirs, ports, `api_key_set`, `machine_keys`, `default_password` |
 | POST | `/api/credentials` | `{current_password, username, password}` → `204`; revokes other sessions |
 | GET | `/api/apikey` | `{apiKey}` — the primary key, revealed to the session |
