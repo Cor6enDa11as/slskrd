@@ -64,6 +64,7 @@ peer reputation and bans, an HTTP/SSE API, a built-in status page, and an option
 - [Architecture](docs/architecture.md) — modules, queues, persistence, invariants, how to
   add a feature.
 - [Agent guide](docs/agent-guide.md) — the same operations as agent workflows (HTTP + MCP).
+- [Webhooks](docs/webhooks.md) — event payload, outcome filter, retries, receiver token.
 - [Changelog](CHANGELOG.md).
 - Russian: [README.ru.md](README.ru.md), [руководство администратора](docs/admin-guide.ru.md).
 
@@ -183,6 +184,9 @@ including `event`, `download_id`, `peer`, `reason_code` and `error` fields.
 | `browse_timeout_seconds` | `90` | Wait for a peer's browse/listing response. |
 | `v0_download_dir` | `download_dir` | Staging root for `/api/v0` batches: `<root>/<destination>/<basename>`. Point it at the client's `DOWNLOAD_PATH`. |
 | `webhook_urls` | `[]` | HTTP endpoints that receive a JSON POST on terminal download outcomes. `http://` only. |
+| `webhook_events` | `[]` | Which outcomes to send: `succeeded`, `failed`, `cancelled`. Empty = all three. |
+| `webhook_attempts` | `3` | Delivery attempts per event and endpoint (1..10), linear backoff. |
+| `webhook_token` | `""` | Optional receiver token sent as `X-Slskrd-Token`; `SLSKRD_WEBHOOK_TOKEN` substitutes it. |
 
 ## Usage examples
 
@@ -307,9 +311,18 @@ sends an HTTP POST with a JSON body:
   "bytes_downloaded": 0,
   "size": 0,
   "local_path": null,
-  "error": "..."
+  "error": "...",
+  "timestamp": 1767000000
 }
 ```
+
+`webhook_events` filters outcomes (empty = all three), `webhook_attempts` (1..10,
+default 3) retries a delivery with linear backoff (200 ms × attempt, capped at 2 s),
+and `webhook_token` adds `X-Slskrd-Token` so a receiver can tell our events from
+anyone else's (`SLSKRD_WEBHOOK_TOKEN` works too, keeping the secret out of the file).
+Each delivery lands in `GET /api/webhooks` (URL, outcome, HTTP code, attempts, time)
+and in the `slskrd_webhook_deliveries_total` / `slskrd_webhook_failures_total`
+metrics. Full contract: [Webhooks](docs/webhooks.md).
 
 Only `http://` endpoints are supported directly; use a local proxy for HTTPS. A failed
 connect is bounded to 5 seconds so an unreachable receiver cannot block engine threads.
@@ -318,7 +331,9 @@ connect is bounded to 5 seconds so an unreachable receiver cannot block engine t
 
 `GET /api/metrics` exposes Prometheus gauges without extra dependencies:
 `slskrd_uptime_seconds`, `slskrd_active_downloads`, `slskrd_max_active_downloads`,
-`slskrd_pending_downloads`, `slskrd_history_total`, `slskrd_degraded`, and
+`slskrd_pending_downloads`, `slskrd_history_total`, `slskrd_degraded`,
+`slskrd_session_drops_total`, `slskrd_mcp_tool_calls_total{tool="..."}`,
+`slskrd_webhook_deliveries_total`, `slskrd_webhook_failures_total`, and
 `slskrd_downloads_by_status{status="..."}`.
 
 ## slskd-compatible API (`/api/v0`)

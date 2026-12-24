@@ -1057,6 +1057,209 @@ fn cancelling_queued_or_paused_download_sends_cancelled_webhook() {
     }
 }
 
+/// Приёмник, отвечающий заданными кодами по порядку: так проверяется повтор
+/// после 5xx (`webhook_attempts`).
+fn webhook_receiver_with_codes(
+    codes: &[u16],
+) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let codes = codes.to_vec();
+    let receiver = std::thread::spawn(move || {
+        for code in codes {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut accepted = None;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted = Some(stream);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return,
+                }
+            }
+            let Some(mut stream) = accepted else {
+                return;
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut request = String::new();
+            let mut body_len: Option<usize> = None;
+            let mut buf = [0u8; 2048];
+            loop {
+                let read = match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(_) => break,
+                };
+                request.push_str(&String::from_utf8_lossy(&buf[..read]));
+                if let Some((head, body)) = request.split_once("\r\n\r\n") {
+                    let len = *body_len.get_or_insert_with(|| {
+                        head.lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                if name.eq_ignore_ascii_case("content-length") {
+                                    value.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0)
+                    });
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            let reason = if (200..300).contains(&code) {
+                "OK"
+            } else {
+                "Service Unavailable"
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let _ = tx.send(request);
+        }
+    });
+    (format!("http://{addr}/hook"), rx, receiver)
+}
+
+/// Дождаться первой записи журнала доставок: потоки доставки отдельные, и
+/// тест обязан увидеть итог, а не гонку с ним.
+fn wait_for_webhook_journal(state: &State, within: Duration) -> Vec<crate::state::WebhookDelivery> {
+    let started = Instant::now();
+    loop {
+        let entries = state.webhooks.entries();
+        if !entries.is_empty() || started.elapsed() >= within {
+            return entries;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Отменить загрузку, которая стоит в очереди: этот путь точно шлёт webhook.
+fn cancel_queued(f: &Fixture, id: &str) {
+    let ask = DeferredCancel {
+        user: "peer".into(),
+        path: "song.flac".into(),
+        id: id.into(),
+        was_queued: true,
+    };
+    let client = f.client();
+    cancel_download(&client, &f.state, &f.store, &f.config, &ask).expect("cancel must succeed");
+}
+
+#[test]
+fn webhook_retries_a_5xx_and_the_journal_shows_the_delivery() {
+    let (url, rx, receiver) = webhook_receiver_with_codes(&[503, 200]);
+    let mut f = Fixture::new();
+    f.config.webhook_urls = vec![url];
+    f.config.webhook_attempts = 2;
+    f.state
+        .begin_or_reuse("retry-hook".into(), "peer", "song.flac", 8);
+    f.state
+        .push_pending("retry-hook".into(), "peer".into(), "song.flac".into(), 8);
+    cancel_queued(&f, "retry-hook");
+
+    let first = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("первая попытка обязана дойти");
+    let second = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("повтор после 503 обязан дойти");
+    receiver.join().unwrap();
+    assert!(first.contains("\"status\":\"cancelled\""), "{first}");
+    assert_eq!(first, second, "повтор отправляет тот же payload");
+
+    let entries = wait_for_webhook_journal(&f.state, Duration::from_secs(5));
+    assert_eq!(entries.len(), 1, "одна доставка — одна строка журнала");
+    let delivery = &entries[0];
+    assert!(delivery.ok, "503 затем 200 — доставлено: {delivery:?}");
+    assert_eq!(delivery.attempts, 2, "код 503 не считается доставкой");
+    assert_eq!(delivery.http_code, 200);
+    assert_eq!(delivery.status, "cancelled");
+    assert_eq!(delivery.download_id, "retry-hook");
+    assert_eq!(f.state.webhooks.counters(), (1, 0));
+}
+
+#[test]
+fn webhook_event_filter_leaves_unconfigured_outcomes_undelivered() {
+    let (url, rx, receiver) = webhook_receiver();
+    let mut f = Fixture::new();
+    f.config.webhook_urls = vec![url];
+    f.config.webhook_events = vec!["failed".to_owned()];
+    f.state
+        .begin_or_reuse("filtered-hook".into(), "peer", "song.flac", 8);
+    f.state
+        .push_pending("filtered-hook".into(), "peer".into(), "song.flac".into(), 8);
+    cancel_queued(&f, "filtered-hook");
+
+    assert!(
+        rx.recv_timeout(Duration::from_millis(500)).is_err(),
+        "cancelled не подписан — приёмник не должен получить запрос"
+    );
+    drop(receiver);
+    assert!(
+        f.state.webhooks.entries().is_empty(),
+        "не отправляли — журнал пуст, а не «доставка не удалась»"
+    );
+}
+
+#[test]
+fn webhook_token_rides_as_a_header() {
+    let (url, rx, receiver) = webhook_receiver();
+    let mut f = Fixture::new();
+    f.config.webhook_urls = vec![url];
+    f.config.webhook_token = "receiver-secret".to_owned();
+    f.state
+        .begin_or_reuse("token-hook".into(), "peer", "song.flac", 8);
+    f.state
+        .push_pending("token-hook".into(), "peer".into(), "song.flac".into(), 8);
+    cancel_queued(&f, "token-hook");
+
+    let request = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("webhook обязан дойти");
+    receiver.join().unwrap();
+    assert!(
+        request.contains("X-Slskrd-Token: receiver-secret"),
+        "{request}"
+    );
+    assert!(request.contains("\"status\":\"cancelled\""), "{request}");
+}
+
+#[test]
+fn unreachable_receiver_is_journaled_as_failure() {
+    // Порт, который точно никто не слушает: биндим и сразу закрываем.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let mut f = Fixture::new();
+    f.config.webhook_urls = vec![format!("http://{addr}/hook")];
+    f.config.webhook_attempts = 1;
+    f.state
+        .begin_or_reuse("dead-hook".into(), "peer", "song.flac", 8);
+    f.state
+        .push_pending("dead-hook".into(), "peer".into(), "song.flac".into(), 8);
+    cancel_queued(&f, "dead-hook");
+
+    let entries = wait_for_webhook_journal(&f.state, Duration::from_secs(5));
+    assert_eq!(entries.len(), 1, "провал доставки тоже строка журнала");
+    assert!(!entries[0].ok);
+    assert_eq!(entries[0].http_code, 0, "соединение не дошло");
+    assert_eq!(f.state.webhooks.counters(), (1, 1));
+}
+
 fn live_shared_for_test() -> LiveSearchShared {
     LiveSearchShared {
         query: "song".into(),

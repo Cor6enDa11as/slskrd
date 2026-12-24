@@ -20,3 +20,11 @@ download_dir = "/srv/slskrd/downloads"
 state_dir = "/var/lib/slskrd"
 share_dirs = ["/srv/music"]
 max_active_downloads = 3
+
+# Webhooks: one JSON POST per terminal outcome (succeeded/failed/cancelled).
+# Only http:// endpoints; webhook_attempts is 1..10 (default 3) with linear backoff.
+# webhook_urls = ["http://127.0.0.1:9000/hook"]
+# webhook_events = ["failed", "cancelled"]   # empty = all three
+# webhook_attempts = 3
+# Receiver token goes into the X-Slskrd-Token header; prefer SLSKRD_WEBHOOK_TOKEN.
+# webhook_token = "receiver-secret"

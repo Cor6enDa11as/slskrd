@@ -240,8 +240,14 @@ HTTP API + web UI + MCP-адаптер. Разрабатывается как
    `timeout_seconds`). Обрыв соединения отменяет поиск; поток не держит воркер
    движка. Веб-морда переведена на живой поток в «Поиске» (частичные
    результаты появляются до конца окна поиска).
-8. ☐ **Вебхуки событий.** Подписка на completed/failed/cancelled — общий механизм
-   интеграции сервиса.
+8. ✅ **Вебхуки событий** (24.12.2026): POST JSON на каждом терминальном исходе
+   (`succeeded`/`failed`/`cancelled`, включая «пир отказал на старте»), фильтр
+   `webhook_events`, повторы `webhook_attempts` (1..10) с линейным бэкоффом, заголовок
+   `X-Slskrd-Token`, `timestamp` в payload. Наблюдаемость: журнал последних 50 доставок
+   в `GET /api/webhooks` (URL, исход, HTTP-код, попытки, время) и метрики
+   `slskrd_webhook_deliveries_total`/`slskrd_webhook_failures_total`. Контракт —
+   `docs/webhooks.md`. Ограничения честно: только `http://` (TLS — на стороне
+   приёмника), журнал живёт с процессом, при рестарте доставка теряется (at-most-once).
 9. ✅ **`/metrics` (Prometheus).** `GET /api/metrics`: передачи по статусам, провалы по причинам,
    retry и байты, сессия и разрывы, очередь, поиск, RSS/потоки, MCP-счётчики
    (`slskrd_downloads_by_status`, `slskrd_download_failures_total`, `slskrd_session_drops_total`,

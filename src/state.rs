@@ -526,6 +526,75 @@ pub struct McpCallStat {
     pub last_at: u64,
 }
 
+/// Итог доставки webhook'а: по нему видно, доходит ли событие до приёмника,
+/// без grep'а журнала приёмника и без догадок «наверное, отправилось».
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebhookDelivery {
+    /// Приёмник, которому доставали.
+    pub url: String,
+    /// Что отправляли: имя события (`download_finished`).
+    pub event: String,
+    /// Терминальный исход загрузки: succeeded | failed | cancelled.
+    pub status: String,
+    /// id загрузки — чтобы событие связано с записью истории.
+    pub download_id: String,
+    /// HTTP-код последней попытки; 0 — соединение не дошло.
+    pub http_code: u16,
+    /// Сколько попыток потребовалось.
+    pub attempts: u32,
+    pub ok: bool,
+    /// Unix-время доставки (или последней неудачной попытки).
+    pub at: u64,
+}
+
+/// Предел журнала доставок: интересует «доходит ли сейчас», а не история за
+/// месяц. Журнал живёт с процессом и не персистится.
+pub const WEBHOOK_JOURNAL_LIMIT: usize = 50;
+
+/// Журнал доставок и счётчики webhook'ов.
+///
+/// ⛔ Живёт отдельно от `State::inner`: поток доставки не должен брать мьютекс
+/// всего состояния (там история загрузок) ради одной строки журнала. `Arc`
+/// дешевле передать в поток, чем всё состояние демона.
+#[derive(Debug, Default)]
+pub struct WebhookJournal {
+    entries: Mutex<Vec<WebhookDelivery>>,
+    deliveries: std::sync::atomic::AtomicU64,
+    failures: std::sync::atomic::AtomicU64,
+}
+
+impl WebhookJournal {
+    /// Учесть итог доставки: счётчики за процесс плюс запись в журнал.
+    pub fn record(&self, delivery: WebhookDelivery) {
+        self.deliveries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !delivery.ok {
+            self.failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries.push(delivery);
+        if entries.len() > WEBHOOK_JOURNAL_LIMIT {
+            let drop = entries.len() - WEBHOOK_JOURNAL_LIMIT;
+            entries.drain(..drop);
+        }
+    }
+
+    /// Последние доставки: сначала самые свежие.
+    pub fn entries(&self) -> Vec<WebhookDelivery> {
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries.iter().rev().cloned().collect()
+    }
+
+    /// (доставок всего, из них неуспешных).
+    pub fn counters(&self) -> (u64, u64) {
+        (
+            self.deliveries.load(std::sync::atomic::Ordering::Relaxed),
+            self.failures.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+}
+
 /// Общее состояние демона. Один мьютекс на всё — состояние маленькое,
 /// а такой доступ не даёт памяти расти незаметно.
 pub struct State {
@@ -536,6 +605,9 @@ pub struct State {
     /// но восстановилось» различимы без grep'а журнала. История за весь срок
     /// остаётся в журнале — счётчик сознательно не персистится.
     pub session_drops: std::sync::atomic::AtomicU64,
+    /// Журнал доставок webhook'ов и счётчики: отдельный Arc, чтобы поток
+    /// доставки не брал мьютекс всего состояния.
+    pub webhooks: std::sync::Arc<WebhookJournal>,
 }
 
 // Only the retained records are indexed. Missing ancestors contribute IDs, not
@@ -1152,6 +1224,7 @@ impl Default for State {
             inner: Mutex::new(Inner::default()),
             max_active: std::sync::atomic::AtomicUsize::new(3),
             session_drops: std::sync::atomic::AtomicU64::new(0),
+            webhooks: std::sync::Arc::new(WebhookJournal::default()),
         }
     }
 }
