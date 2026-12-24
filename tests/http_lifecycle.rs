@@ -22,6 +22,8 @@ pub mod slskd_dest;
 pub mod state;
 #[path = "../src/store.rs"]
 pub mod store;
+#[path = "../src/totp.rs"]
+pub mod totp;
 #[path = "../src/track.rs"]
 pub mod track;
 #[path = "../src/webauth.rs"]
