@@ -488,12 +488,6 @@ impl WebAuth {
         inner.sessions.retain(|id, _| Some(id) == keep.as_ref());
         Ok(())
     }
-
-    /// Проверить код без побочных действий: применяется отдельно и под
-    /// замком, по актуальному файлу.
-    fn check_code_inner(&self, state: &TotpState, code: Option<&str>) -> CodeCheck {
-        check_code(state, code, now_seconds())
-    }
 }
 
 /// Итог проверки кода. Ничего не пишет: побочное действие (сжигание

@@ -1716,8 +1716,14 @@ function renderTotp(enabled, pending) {
 }
 
 async function loadTotp() {
+  // ⛔ Ошибка запроса не значит «выключено»: показать состояние, которого не
+  // знаем, — хуже пустого места (тот же класс, что «status: unknown»).
   const state = await api("/api/session").catch(() => null);
-  renderTotp(!!(state && state.totp_enabled), !!(state && state.totp_pending));
+  if (!state) {
+    totpStatus.textContent = "—";
+    return;
+  }
+  renderTotp(!!state.totp_enabled, !!state.totp_pending);
 }
 
 document.getElementById("totp-init").addEventListener("click", async () => {
