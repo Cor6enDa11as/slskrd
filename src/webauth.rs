@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::totp;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use serde::{Deserialize, Serialize};
@@ -1233,14 +1234,14 @@ mod tests {
         let noisy: IpAddr = "203.0.113.9".parse().unwrap();
         let owner: IpAddr = "192.0.2.10".parse().unwrap();
         for _ in 0..5 {
-            let _ = auth.login(Some(noisy), "admin", "wrong");
+            let _ = auth.login(Some(noisy), "admin", "wrong", None);
         }
-        match auth.login(Some(noisy), "admin", "admin") {
+        match auth.login(Some(noisy), "admin", "admin", None) {
             Err(LoginError::TooManyAttempts(wait)) => assert!(wait >= 1),
             other => panic!("ожидалась пауза, получено {other:?}"),
         }
         assert!(
-            auth.login(Some(owner), "admin", "admin").is_ok(),
+            auth.login(Some(owner), "admin", "admin", None).is_ok(),
             "чужой IP при блокировке не страдает"
         );
     }
@@ -1352,10 +1353,10 @@ mod tests {
         let sibling: IpAddr = "2001:db8:0:1::ffff".parse().unwrap();
         let other: IpAddr = "2001:db8:0:2::1".parse().unwrap();
         for _ in 0..MAX_FAILED_BEFORE_BLOCK {
-            let _ = auth.login(Some(first), "admin", "wrong");
+            let _ = auth.login(Some(first), "admin", "wrong", None);
         }
         // Другой адрес того же /64 — тот же счётчик.
-        match auth.login(Some(sibling), "admin", "admin") {
+        match auth.login(Some(sibling), "admin", "admin", None) {
             Err(LoginError::TooManyAttempts(_)) => {}
             other_result => panic!("ожидалась пауза для /64, получено {other_result:?}"),
         }
