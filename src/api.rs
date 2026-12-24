@@ -522,6 +522,9 @@ pub fn router(
         .route("/api/metrics", get(metrics))
         .route("/api/settings", get(api_settings))
         .route("/api/credentials", post(change_credentials))
+        .route("/api/totp/init", post(totp_init))
+        .route("/api/totp/confirm", post(totp_confirm))
+        .route("/api/totp/disable", post(totp_disable))
         .route("/api/apikey", get(get_api_key))
         .route("/api/apikey/rotate", post(rotate_api_key))
         .route("/api/fetch", post(fetch))
@@ -715,6 +718,9 @@ pub(crate) struct WebLoginRequest {
     username: String,
     #[serde(default)]
     password: String,
+    /// Код второго фактора; пусто — второй шаг не сделан или TOTP выключен.
+    #[serde(default)]
+    code: String,
 }
 
 /// Состояние входа для UI: авторизован ли этот браузер и каким логином.
@@ -728,6 +734,9 @@ async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Respo
         // Пароль не меняли: UI показывает предупреждение. Анонимному клиенту это
         // не сообщаем — иначе любой в сети узнаёт, что admin/admin сработает.
         "default_password": authenticated && state.web.is_default_password(),
+        // Второй фактор: форма входа рисует второй шаг, «Настройки» — блок TOTP.
+        // Факт «включён» не секрет: секрет и резервные коды отсюда не отдаём.
+        "totp_enabled": state.web.totp_enabled(),
     }))
     .into_response()
 }
@@ -875,9 +884,12 @@ async fn web_login(
     // Вход — только по паролю. Обмена API-ключа на сессию нет: иначе утечка
     // администраторского ключа давала бы cookie, проходящую session-only
     // проверки (смена кредов, показ/ротация ключа).
-    let session = state
-        .web
-        .login(Some(peer.ip()), &body.username, &body.password);
+    let session = state.web.login(
+        Some(peer.ip()),
+        &body.username,
+        &body.password,
+        Some(&body.code),
+    );
     match session {
         Ok(id) => session_created(id.as_str()),
         Err(LoginError::TooManyAttempts(seconds)) => (
@@ -890,11 +902,148 @@ async fn web_login(
             })),
         )
             .into_response(),
+        // Второй шаг: пароль мог быть верным или нет — ответ один и тот же,
+        // поэтому перебор паролей ничего из него не узнаёт.
+        Err(LoginError::TotpRequired) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "нужен код приложения-аутентификатора",
+                "code": "totp_required",
+            })),
+        )
+            .into_response(),
         Err(LoginError::BadCredentials) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "неверный логин или пароль", "code": "bad_credentials"})),
         )
             .into_response(),
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct TotpCodeRequest {
+    #[serde(default)]
+    code: String,
+}
+
+fn totp_conflict(message: &str, code: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": message, "code": code})),
+    )
+        .into_response()
+}
+
+fn totp_bad_code() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error": "код не подошёл", "code": "bad_totp_code"})),
+    )
+        .into_response()
+}
+
+fn totp_storage(error: String) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": error, "code": "totp_storage"})),
+    )
+        .into_response()
+}
+
+/// `POST /api/totp/init` — начать включение второго фактора.
+///
+/// Возвращает base32-секрет и `otpauth://`-URI (UI рисует из него QR). Секрет
+/// больше не показывается: повторный вызов перевыпускает его до подтверждения.
+async fn totp_init(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !session_only(&state, &headers) {
+        return forbidden_session_only();
+    }
+    match state.web.init_totp() {
+        Ok((secret, uri)) => Json(json!({"secret": secret, "uri": uri})).into_response(),
+        Err(TotpError::CredentialsRequired) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "сначала смените пароль веб-морды: второй фактор не ставится на admin/admin",
+                "code": "credentials_required",
+            })),
+        )
+            .into_response(),
+        Err(TotpError::AlreadyEnabled) => totp_conflict(
+            "второй фактор уже включён",
+            "totp_already_enabled",
+        ),
+        Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
+        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::Storage(error)) => totp_storage(error),
+    }
+}
+
+/// `POST /api/totp/confirm` — подтвердить включение кодом из приложения.
+/// Резервные коды показываются здесь и ОДИН раз (на диске — argon2id-хеши).
+async fn totp_confirm(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<TotpCodeRequest>,
+) -> Response {
+    if !session_only(&state, &headers) {
+        return forbidden_session_only();
+    }
+    let keep = session_cookie(&headers);
+    match state
+        .web
+        .confirm_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
+    {
+        Ok(codes) => Json(json!({"ok": true, "backup_codes": codes})).into_response(),
+        Err(TotpError::CredentialsRequired) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "нет файла кредов: сначала смените пароль веб-морды",
+                "code": "credentials_required",
+            })),
+        )
+            .into_response(),
+        Err(TotpError::AlreadyEnabled) => {
+            totp_conflict("второй фактор уже подтверждён", "totp_already_enabled")
+        }
+        Err(TotpError::NotEnabled) => {
+            totp_conflict("секрет не выдан: начните включение", "totp_not_enabled")
+        }
+        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::Storage(error)) => totp_storage(error),
+    }
+}
+
+/// `POST /api/totp/disable` — снять второй фактор. Нужен действующий код
+/// (TOTP или резервный): одной украденной cookie снятие 2FA недоступно.
+async fn totp_disable(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<TotpCodeRequest>,
+) -> Response {
+    if !session_only(&state, &headers) {
+        return forbidden_session_only();
+    }
+    let keep = session_cookie(&headers);
+    match state
+        .web
+        .disable_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(TotpError::CredentialsRequired) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "нет файла кредов: сначала смените пароль веб-морды",
+                "code": "credentials_required",
+            })),
+        )
+            .into_response(),
+        Err(TotpError::AlreadyEnabled) => totp_conflict(
+            "второй фактор подтверждён — снимайте его кодом",
+            "totp_already_enabled",
+        ),
+        Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
+        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }
 
@@ -4793,7 +4942,7 @@ mod token_gate_tests {
         // Браузер с cookie — администратор, даже если рядом уехал read-only ключ;
         // иначе сильная учётка проигрывала бы слабой.
         let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
-        let session = web.login(None, "admin", "longenough").unwrap();
+        let session = web.login(None, "admin", "longenough", None).unwrap();
         let keys = KeyStore::new(
             Some("admin-key-0123456789".to_owned()),
             vec![readonly_key(None)],
@@ -4825,7 +4974,7 @@ mod token_gate_tests {
     #[tokio::test]
     async fn valid_session_cookie_passes_gate() {
         let web = Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
-        let session = web.login(None, "admin", "longenough").unwrap();
+        let session = web.login(None, "admin", "longenough", None).unwrap();
         let cookie = format!("{}={}", crate::webauth::SESSION_COOKIE, session);
 
         let mut req = body();
