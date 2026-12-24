@@ -597,28 +597,6 @@ fn presented_code(code: Option<&str>) -> Option<&str> {
     code.map(str::trim).filter(|code| !code.is_empty())
 }
 
-/// Проверить код второго фактора по снятому состоянию (без записи).
-fn verify_code(state: &TotpState, code: Option<&str>, now: u64) -> bool {
-    let Some(code) = presented_code(code) else {
-        return false;
-    };
-    let secret = match totp::base32_decode(&state.secret) {
-        Some(secret) => secret,
-        None => return false,
-    };
-    if totp::verify(&secret, code, now, totp::DIGITS) {
-        return true;
-    }
-    let normalized = totp::normalize_code(code);
-    if normalized.chars().count() != BACKUP_CODE_LEN {
-        return false;
-    }
-    state
-        .backup_codes
-        .iter()
-        .any(|hash| verify_backup(&normalized, hash))
-}
-
 /// Сравнить резервный код с argon2id-хешем (тот же argon2, что у пароля).
 fn verify_backup(code: &str, hash: &str) -> bool {
     let hash = match PasswordHash::new(hash) {
