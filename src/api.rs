@@ -1019,11 +1019,7 @@ async fn totp_init(
             "totp_already_enabled",
         ),
         Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
-        Err(TotpError::BadCode) => {
-            state.web.totp_failed(Some(peer.ip()));
-            totp_bad_code()
-        }
-        Err(TotpError::BadPassword) => totp_bad_current_password(),
+        Err(TotpError::BadCode) => totp_bad_code(),
         Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }
