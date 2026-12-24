@@ -2882,7 +2882,7 @@ fn peer_json(user: &str, stats: &PeerStats) -> serde_json::Value {
         "failed": stats.failed,
         "cancelled": stats.cancelled,
         "corrupt": stats.corrupt,
-        "success_rate": (attempts > 0).then(|| stats.succeeded as f64 / attempts as f64),
+        "success_rate": (attempts > 0).then_some(stats.succeeded as f64 / attempts as f64),
         "avg_speed_bps": stats.avg_speed_bps,
         "bytes_ok": stats.bytes_ok,
         "last_success_at": stats.last_success_at,
