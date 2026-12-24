@@ -127,18 +127,34 @@ pub fn verify(secret: &[u8], code: &str, unix_seconds: u64, digits: u32) -> bool
         return false;
     }
     let step = unix_seconds / STEP_SECONDS;
+    let expected = code.as_bytes();
     let mut accepted = false;
-    // Текущий шаг, затем предыдущий и следующий: окно ±1 шаг. Сравниваем все
-    // три всегда (без раннего возврата), чтобы время ответа не зависело от
-    // того, какой из шагов совпал.
+    // Текущий шаг, затем предыдущий и следующий: окно ±1 шаг. Все три
+    // сравнения выполняются всегда и побайтово без раннего выхода: `==` на
+    // строках вышел бы на первом несовпадении (ревью bc86dc8, пункт 7).
     for candidate_step in [step, step.saturating_sub(1), step + 1] {
-        accepted |= hotp(secret, candidate_step, digits) == code;
+        let candidate = hotp(secret, candidate_step, digits);
+        accepted |= constant_time_eq(candidate.as_bytes(), expected);
     }
     accepted
 }
 
-/// Случайный секрет из 160 бит: два UUID v4 (16 + 4 байта). UUID берёт
-/// случайность из OS RNG, отдельная зависимость на `rand` не нужна.
+/// Побайтовое сравнение без раннего выхода: длина в usize, байты читаются с
+/// нулевым заполнением (то же правило, что у `webauth::constant_time_eq`).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_diff = a.len() ^ b.len();
+    let mut diff = 0u8;
+    for index in 0..a.len().max(b.len()) {
+        let x = a.get(index).copied().unwrap_or(0);
+        let y = b.get(index).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    len_diff == 0 && diff == 0
+}
+
+/// Случайный секрет: 20 байт из двух UUID v4 (16 + 4). В первом UUID шесть
+/// бит фиксированы версией, остаётся 154 бита — это выше требования RFC 4226
+/// R1 (≥128 бит). UUID берёт случайность из OS RNG, отдельный `rand` не нужен.
 pub fn random_secret() -> Vec<u8> {
     let first = uuid::Uuid::new_v4();
     let second = uuid::Uuid::new_v4();
@@ -150,13 +166,25 @@ pub fn random_secret() -> Vec<u8> {
 
 /// `otpauth://`-URI для QR и ручного ввода в приложении.
 pub fn otpauth_uri(secret_base32: &str, account: &str, issuer: &str) -> String {
-    let label = format!("{}:{}", issuer, account);
-    let label = label.replace(' ', "%20");
+    // Остались только пробелы: &, ?, #, % и не-ASCII в логине ломали URI или
+    // подменяли параметры (ревью bc86dc8, заметки).
+    let encode = |text: &str| -> String {
+        let mut out = String::new();
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':') {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    };
+    let label = encode(&format!("{}:{}", issuer, account));
     format!(
         "otpauth://totp/{}?secret={}&issuer={}&algorithm=SHA1&digits={}&period={}",
         label,
         secret_base32,
-        issuer.replace(' ', "%20"),
+        encode(issuer),
         DIGITS,
         STEP_SECONDS
     )
