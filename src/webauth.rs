@@ -446,11 +446,13 @@ impl WebAuth {
             }
             self.snapshot(&inner)
         };
-        let Some(Snapshot::Hashed {
-            totp: Some(state), ..
-        }) = snapshot
-        else {
-            return Err(TotpError::NotEnabled);
+        // Снимок разбираем по ссылке: он ещё понадобится для сверки «файл не
+        // сменился за время проверки».
+        let state = match &snapshot {
+            Some(Snapshot::Hashed {
+                totp: Some(state), ..
+            }) => state.clone(),
+            _ => return Err(TotpError::NotEnabled),
         };
         let check = check_code(&state, Some(code), now);
         if !check.ok {

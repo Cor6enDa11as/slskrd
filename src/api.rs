@@ -771,10 +771,7 @@ async fn change_credentials(
         &body.password,
         keep.as_deref(),
     ) {
-        Ok(()) => {
-            state.web.totp_succeeded(Some(peer.ip()));
-            StatusCode::NO_CONTENT.into_response()
-        }
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(CredentialsError::BadCurrent) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "текущий пароль неверен", "code": "bad_current_password"})),
@@ -1097,7 +1094,10 @@ async fn totp_disable(
         .web
         .disable_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state.web.totp_succeeded(Some(peer.ip()));
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(TotpError::CredentialsRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1111,7 +1111,11 @@ async fn totp_disable(
             "totp_already_enabled",
         ),
         Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
-        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::BadCode) => {
+            state.web.totp_failed(Some(peer.ip()));
+            totp_bad_code()
+        }
+        Err(TotpError::BadPassword) => totp_bad_current_password(),
         Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }
