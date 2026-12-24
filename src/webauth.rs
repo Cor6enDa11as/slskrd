@@ -1809,4 +1809,50 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// RFC 6238 §5.2: принятый шаг больше не принимается — подсмотренный код
+    /// не должен давать вторую сессию в том же окне (ревью раунда 2, 4).
+    #[test]
+    fn an_accepted_step_is_not_accepted_twice() {
+        let dir = temp_dir("totp-replay");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
+        let now = now_seconds();
+        let secret_bytes = totp::base32_decode(&secret).unwrap();
+        let code = totp::totp_at(&secret_bytes, now, totp::DIGITS);
+        auth.confirm_totp(&code, now, None).unwrap();
+
+        assert!(
+            auth.login(None, "dima", "newpassword1", Some(code.as_str()))
+                .is_ok(),
+            "первый вход с кодом проходит"
+        );
+        assert_eq!(
+            auth.login(None, "dima", "newpassword1", Some(code.as_str()))
+                .unwrap_err(),
+            LoginError::BadCredentials,
+            "тот же шаг второй раз не принимается"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Перебор кода упирается в ту же паузу, что перебор пароля (ревью
+    /// раунда 2, 2): 10^6 кодов перебирались бы минутами без счётчика.
+    #[test]
+    fn totp_failures_block_the_address() {
+        let dir = temp_dir("totp-throttle");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        let ip = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        for _ in 0..MAX_FAILED_BEFORE_BLOCK {
+            assert!(auth.totp_blocked_for(ip).is_none(), "до порога паузы нет");
+            auth.totp_failed(ip);
+        }
+        let pause = auth
+            .totp_blocked_for(ip)
+            .expect("после порога адрес обязан ждать");
+        assert!(pause > 0, "пауза не может быть нулевой");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
