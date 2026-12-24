@@ -655,6 +655,22 @@ impl WebAuth {
         password: &str,
         code: Option<&str>,
     ) -> Result<String, LoginError> {
+        self.login_at(ip, username, password, code, now_seconds())
+    }
+
+    /// Тот же вход, но с явным временем проверки кода.
+    ///
+    /// Нужен тестам повтора шага: между двумя вызовами могут перекатиться
+    /// 30 секунд, и тогда «тот же шаг» незаметно превращается в следующий.
+    /// Поведение не меняется — публичный `login` подставляет `now_seconds()`.
+    fn login_at(
+        &self,
+        ip: Option<IpAddr>,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+        now: u64,
+    ) -> Result<String, LoginError> {
         let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
         let snapshot = {
             let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
@@ -691,7 +707,7 @@ impl WebAuth {
                 step: None,
                 backup: None,
             },
-            Some(state) => check_code(state, code, now_seconds()),
+            Some(state) => check_code(state, code, now),
         };
         // ⛔ Коммит входа — под теми же замками и по АКТУАЛЬНОМУ файлу: argon2
         // считается сотни миллисекунд, и за это время могли включить второй
@@ -1819,18 +1835,22 @@ mod tests {
         auth.change_credentials("admin", "dima", "newpassword1", None)
             .unwrap();
         let (secret, _) = auth.init_totp("newpassword1").unwrap();
-        let now = now_seconds();
+        // ⛔ Время фиксируем в СЕРЕДИНЕ шага и передаём явно во все вызовы:
+        // иначе между `confirm_totp` и `login` могут перекатиться 30 секунд,
+        // код окажется из другого шага, и проверка повтора перестанет
+        // срабатывать — тест станет флейком, ничего не проверяя.
+        let now = now_seconds() / totp::STEP_SECONDS * totp::STEP_SECONDS + totp::STEP_SECONDS / 2;
         let secret_bytes = totp::base32_decode(&secret).unwrap();
         let code = totp::totp_at(&secret_bytes, now, totp::DIGITS);
         auth.confirm_totp(&code, now, None).unwrap();
 
         assert!(
-            auth.login(None, "dima", "newpassword1", Some(code.as_str()))
+            auth.login_at(None, "dima", "newpassword1", Some(code.as_str()), now)
                 .is_ok(),
             "первый вход с кодом проходит"
         );
         assert_eq!(
-            auth.login(None, "dima", "newpassword1", Some(code.as_str()))
+            auth.login_at(None, "dima", "newpassword1", Some(code.as_str()), now)
                 .unwrap_err(),
             LoginError::BadCredentials,
             "тот же шаг второй раз не принимается"
