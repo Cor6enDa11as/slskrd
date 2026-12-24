@@ -16,7 +16,7 @@ use futures_util::stream;
 use serde_json::json;
 
 use crate::engine::{self, Engine};
-use crate::webauth::{constant_time_eq, CredentialsError, LoginError};
+use crate::webauth::{constant_time_eq, CredentialsError, LoginError, TotpError};
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, Method};
 use ipnet::IpNet;
