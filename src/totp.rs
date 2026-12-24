@@ -54,7 +54,7 @@ const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 /// Закодировать секрет в base32 без паддинга: именно эту строку показывает
 /// UI и принимает приложение-аутентификатор.
 pub fn base32_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity((bytes.len() * 8 + 4) / 5);
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
     let mut buffer: u32 = 0;
     let mut bits: u32 = 0;
     for byte in bytes {
