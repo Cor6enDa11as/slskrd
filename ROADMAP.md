@@ -1,7 +1,8 @@
 # ROADMAP — slskrd
 
-slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22 (crates.io,
-без локального вендора): HTTP API + web UI + MCP-адаптер. Разрабатывается как
+slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22 (crates.io; сейчас —
+git-rev `0b282a7` до релиза `queueLength`/`lockedFileCount`; без локального вендора):
+HTTP API + web UI + MCP-адаптер. Разрабатывается как
 обычный проект в репе. Разделы: **Продукт** (фичи сервиса), **Техдолг**
 (фундамент), **scope-out**.
 
@@ -18,19 +19,23 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 
 ### P0 — контракт Soulbeet / slskd API v0
 
-- ✅ **`queueLength` / `lockedFileCount` в `/api/v0`** (PR #27/#28: пин lib на git-rev `0b282a7`, поля в ответах, locked-only пиры). Upstream PR `michel/soulseek-rs#231` смержен в
-  `develop` 19.12 (в nightly 20.12), на crates.io пока 22.0.0. Выпустить/закрепить lib (релиз или
-  git-rev) и прокинуть поля в ответы поиска. Soulbeet использует `queue_length` в скоринге источника
+- ✅ **`queueLength` / `lockedFileCount` в `/api/v0`** (PR #27/#28: поля в ответах поиска, locked-only
+  пиры отдаются с пустым `files`). Upstream PR `michel/soulseek-rs#231` смержен в `develop` 19.12;
+  lib держим по git-rev `0b282a7` (= HEAD `develop`), релиза с полями на crates.io нет (24.12:
+  `max_version` 22.0.0 от 13.12, версия в `Cargo.toml` на `develop` не поднята). Живая проверка
+  24.12 («Pink Floyd», 92 пира): `queueLength ≠ 0` у 45, максимум 848; `lockedFileCount ≠ 0` у 5,
+  максимум 111, у 4 из них `files: []`. Soulbeet использует `queue_length` в скоринге источника
   и фильтре `max_queue_length`, `lockedFileCount` — в диагностике.
-- 🔄 **Контрактные тесты по сценариям Soulbeet:** POST/GET/`responses`/PUT/DELETE поиска,
+  ☐ **Осталось:** перейти с git-rev на crates.io-версию, когда release-plz выпустит 23.x/22.1.0.
+- ✅ **Контрактные тесты по сценариям Soulbeet:** POST/GET/`responses`/PUT/DELETE поиска,
   429/Retry-After, батч 201/207/200/409, `/position`, `endedAt`,
   `options.transfers.download.retry.attempts=1`, volume-check `/files/downloads/directories`.
-  Сделано (22.12.2026): `tests/http_lifecycle.rs::v0_contract_matches_soulbeet_wire_models` —
-  ответы разбираются в wire-модели из `lib/soulbeet/src/slskd/models.rs` (`SearchResponse`,
-  `SearchResponseFile`, `FileEntry`, `BatchEnqueueResponse`), проверены 201 + id, `isComplete`,
+  Закрыто четырьмя тестами в `tests/http_lifecycle.rs`: `v0_contract_matches_soulbeet_wire_models`
+  (ответы разбираются в wire-модели из `lib/soulbeet/src/slskd/models.rs` — `SearchResponse`,
+  `SearchResponseFile`, `FileEntry`, `BatchEnqueueResponse`; проверены 201 + id, `isComplete`,
   `endedAt`, `hasFreeUploadSlot/uploadSpeed/queueLength`, `attempts >= 1`, `retry.attempts = 1`,
-  повтор id батча → 409, `/position` → 404. Осталось: 429/Retry-After под лимитом поисков,
-  PUT-stop/DELETE и volume-check.
+  повтор id батча → 409, `/position` → 404), `v0_search_limit_answers_429_with_retry_after`,
+  `v0_stop_and_delete_search`, `v0_directories_lists_the_download_volume`.
 - ✅ **Аудит дрейфа контракта** (22.12.2026, `master` Soulbeet): wire-поля совпадают —
   peer `username/files/hasFreeUploadSlot/uploadSpeed/queueLength/lockedFileCount`,
   file `filename/size/bitRate/length/sampleRate/bitDepth/extension/isVariableBitRate`,
@@ -43,26 +48,33 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
   patient retry с повторным поиском и wildcards, снят min speed filter, drop live recordings):
   перечитывать `client.rs`/`shared/slskd.rs` перед изменением `/api/v0`.
 - ✅ **Presence** (`users/{user}/status`) — PR #35: `GetUserStatus` через lib (Online/Away/Offline), бан в peer book → 404, таймаут → fallback Online.
+- ✅ **P0 закрыт по коду** (24.12.2026): контракт, контрактные тесты и живая проверка полей на месте.
+  Открытым остаётся только переход зависимости на crates.io после релиза крейта — внешняя
+  зависимость, а не работа. Следующие крупные кандидаты: TOTP (issue #75) и вебхуки событий (п.8).
 - 🚫 Uploads-эндпоинты `/api/v0` — Soulbeet их не вызывает, не тратить время.
 
 ### P1 — упаковка, agent-first (MCP) и добор веб-морды
 
 - ✅ **GHCR-образ + healthcheck**, `examples/compose.yaml` (в т.ч. связка с Soulbeet), миграция
   slskd→slskrd (`SLSKD_URL`/`SLSKD_API_KEY`, общий downloads-каталог), установка на чистой машине.
-- 🔄 **MCP в релизных артефактах:** отдельный образ `ghcr.io/cor6enda11as/slskrd-mcp`
-  (node:22-alpine + dist, multi-arch; главный образ демона остаётся без Node) и
-  `slskrd-mcp-<ver>.tgz` в GitHub Release — сделано 22.12 (`.github/workflows/mcp.yml`,
-  `mcp/Dockerfile`). npm-публикация `slskrd-mcp` готова в том же workflow и включается
-  секретом `NPM_TOKEN`; в бинарник MCP не вшиваем — это +Node и +90 МБ всем пользователям.
-- ☐ **Поверхность MCP:** core ~8 инструментов (`search`, `fetch`, `status`, `downloads`, `cancel`,
-  `folders`, `peers`, `stats`); остальные — advanced/опционально. Деструктивные
-  (`delete_downloads` с удалением файлов, `ban_peer`) — только с явным флагом или в advanced.
-- ☐ **Единый источник правды для MCP:** имена/описания/схемы из одного реестра; синхронизировать
-  README (сейчас 13 инструментов), SKILL-реф (7) и фактический список (22); контрактный тест через
-  stdio (`slskrd-mcp-probe.py`).
+- ✅ **MCP в релизных артефактах:** отдельный образ `ghcr.io/cor6enda11as/slskrd-mcp`
+  (node:22-alpine + dist, multi-arch; главный образ демона остаётся без Node),
+  `slskrd-mcp-<ver>.tgz` в GitHub Release и публикация npm-пакета — всё в
+  `.github/workflows/mcp.yml` (сделано 22.12). npm идёт по Trusted Publishing (OIDC, без токена;
+  `NPM_TOKEN` — запасной путь): проверено 22.12 через `npx -y slskrd-mcp` — 22 инструмента,
+  `serverInfo` совпадает с версией пакета. В бинарник MCP не вшиваем — это +Node и +90 МБ всем пользователям.
+- ✅ **Поверхность MCP:** `SLSKRD_MCP_SURFACE=core` — ровно 8 инструментов (`search`, `fetch`,
+  `download`, `download_status`, `downloads`, `cancel`, `user_folders`, `stats`), остальные —
+  advanced; `SLSKRD_MCP_ALLOW_DESTRUCTIVE=0` убирает delete/reorder/priority/ban. Классификация
+  живёт в `mcp/tools.json`, гейтинг — одна обёртка вокруг `registerTool` (в ней же счётчик вызовов).
+- ✅ **Единый источник правды для MCP:** имена/описания/схемы из `mcp/tools.json` (импортируется
+  в `src/index.ts`, читается скриптами); контракт `tools/list` — `npm run tools:contract` в обоих
+  режимах, ожидаемый набор вычисляется из env; README адаптера и SKILL-реф синхронизированы на 22.
 - ✅ **Агентские доки:** `SKILL.md` / `AGENTS.md` со сценариями + рецепт «Soulbeet MCP решает *что*
   качать, slskrd MCP — *как* и отдаёт диагностику».
-- ☐ **Измеримость MCP:** счётчик вызовов/ошибок по инструментам, чтобы видеть мёртвые.
+- ✅ **Измеримость MCP:** `POST/GET /api/mcp/calls` (адаптер отмечает каждый вызов best-effort) и
+  серии `slskrd_mcp_tool_calls_total`/`slskrd_mcp_tool_errors_total` в `/api/metrics` — мёртвый
+  инструмент виден как отсутствие серии, а не «наверное, не пользуются».
 - ✅ **Веб-морда (политика проекта):** вкладка Uploads (API `/api/uploads` уже есть — кто качает,
   очередь, слоты, cancel/remove); папки/альбомы в Search UI (группировка по «пир + папка»,
   раскрытие, «скачать выбранные»/«скачать папку»).
@@ -151,8 +163,10 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    не может захватить админку. Закрыто в v0.10.1 по итогам двух раундов ревью: троттлинг
    per-IP (IPv6 — по /64) с ограниченной картой, отзыв сессий при внешней смене кредов,
    fail-closed на повреждённом `web_auth.json`, перечитывание кредов без рестарта,
-   argon2/fsync вне мьютекса, уникальные tmp и fsync каталога. Осталось: 2FA/TOTP (опцией),
-   HSTS/redirect при включённом HTTPS, ограничение размера тела запроса.
+   argon2/fsync вне мьютекса, уникальные tmp и fsync каталога. В v0.10.3 закрыты HSTS на всех
+   ответах и лимит тела запроса 2 МиБ (`DefaultBodyLimit`). Осталось: **2FA/TOTP (опцией)** —
+   issue #75: второй фактор, резервные коды, `reset-password` снимает TOTP; делать только после
+   согласования модели (фича security-критичная, как и сам веб-вход).
 
    Старый список:
    Сделано в v0.9.0: необязательный HTTPS-листенер (PEM), `slskrd reset-password` для
@@ -190,9 +204,8 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    на молчащем пире, `browse_timeout_seconds` в конфиге, MCP-инструменты
    `slskrd_user_folders`/`slskrd_folder_contents`/`slskrd_download_folder`
    (таймаут адаптера 150 с поверх дефолта демона 90 с), офлайн- и валидационные
-   интеграционные тесты. Вкладка UI — отдельным шагом после свода ответов
-   REVIEW-v2 (index.html/WebUI заморожены до него).
-   ☐ **UI — внутрь «Поиска», без отдельной панели** (решение владельца 15.12):
+   интеграционные тесты. UI — сделан внутри «Поиска» (см. ниже), отдельной вкладки нет.
+   ✅ **UI — внутрь «Поиска», без отдельной панели** (решение владельца 15.12):
    результаты группируются аккордеоном по паре «пир + папка»; заголовок группы —
    имя папки, число flac, размер и кнопка «скачать папку» (`folder-order`).
    Раскрытие грузит `folders/contents` для этой папки и показывает файлы с
@@ -229,8 +242,10 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
    результаты появляются до конца окна поиска).
 8. ☐ **Вебхуки событий.** Подписка на completed/failed/cancelled — общий механизм
    интеграции сервиса.
-9. ☐ **`/metrics` (Prometheus).** Счётчики передач, разрывов сессии, очереди —
-   для внешнего мониторинга.
+9. ✅ **`/metrics` (Prometheus).** `GET /api/metrics`: передачи по статусам, провалы по причинам,
+   retry и байты, сессия и разрывы, очередь, поиск, RSS/потоки, MCP-счётчики
+   (`slskrd_downloads_by_status`, `slskrd_download_failures_total`, `slskrd_session_drops_total`,
+   `slskrd_mcp_tool_calls_total` и др.) — для внешнего мониторинга.
 10. ✅ **Деплой и релизы** (17.12.2026):
     - ✅ systemd-юнит + install-скрипт (`deploy/slskrd.service`, `deploy/install.sh`; не стартует, пока в конфиге плейсхолдеры; `--binary` для готового бинарника);
     - ✅ контейнер: `Dockerfile` (multi-stage, non-root uid 10001, bookworm-slim, buildx amd64/arm64), `examples/compose.yaml` + `examples/slskrd.docker.toml` (API только на loopback хоста);
@@ -253,15 +268,15 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
   доехала до beets. Ревью Gemini/Qwen/ChatGPT: закрыты гонка лендинга (O_EXCL), 19-значные
   «тики» (теперь .NET ticks), нежёсткие лимиты поисков/батчей, потеря `batch_id` при
   переиспользовании и после рестарта, дрейф `endedAt`, симлинки в листинге, права файла.
-  ☐ Осталось: аудио-атрибуты в ответах поиска (`bitRate/length/sampleRate/bitDepth`) и
-  реальная позиция пира в очереди (`QueueChanged` → хранить в записи).
+  ✅ Аудио-атрибуты в ответах поиска (`AudioAttribs` в `SearchHit` и `/api/v0`) и позиция пира в
+  очереди (`DownloadRecord::queue_position`, `/api/v0/.../position` числом) закрыты 18.12.
   Следующие пункты роадмапа: **аплоады** (п.3), затем приоритеты очереди, репутация пиров.
 
 - ✅ **Durable-манифест и resume частичек** (`6ceaa18`): манифест (peer/path + фактический размер + версия + контрольная сумма) пишется до payload'а и START_DOWNLOAD; startup восстанавливает same-ID частичку по манифесту даже при устаревшем снапшоте; легаси-фолбэк — только при отсутствии манифеста; битый/чужой манифест = отказ. Живая приёмка: SIGKILL на 13MB/74.7MB внешнего пира → продолжение с оффсета, финальный размер точен, `flac -t` ok.
 - ✅ **Salvage полноразмерной `.part` и post-rename окна** (`0ba9313`+`d426593`): после последнего байта файл не теряется — полный `.part` валидируется тем же гейтом, что обычное завершение, и переименовывается; уже переименованный файл принимается по удержанному манифесту. Два ревью-раунда (NIM: 0 принятых; модель владельца: 1 принятая, 2 частично). В проде (`b0c51a6e…`).
 - ✅ **`session_drops` в `/api/stats`** (`413418b`): разрывы соединения с сервером — числом, не grep'ом журнала.
 - ✅ **CI приведён в порядок**: edition-маппинг в формат-шаге (`0f3a78c`), вендор исключён из него (`ce6fb79`), наш код нормализован под rustfmt stable = канал CI (`50c71a0`); origin/main зелёный.
-- ✅ **Апстрим проверен**: send_message-бэкпрешерн внесён автором в develop (`17c34a0e`); в crates.io-релиз пока не вошёл, issue не нужен.
+- ✅ **Апстрим проверен**: send_message-бэкпрешерн (`17c34a0e`, 05.12) вошёл в crates.io-релиз 22.0.0 (13.12); issue не нужен.
 - ✅ **Переход на crates.io `soulseek-rs-lib = 22`** (2026-12-14): релиз содержит наш
   WouldBlock-фикс (переписан автором: `FLUSH_BUDGET`, `pending_write_len`, курсор).
   Вендор удалён из репы; наша защита частичек (манифест идентичности, no-follow
@@ -285,8 +300,9 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 ## Ограничения (говорить прямо)
 
 - Kill процесса ≠ отключение питания.
-- Крейт `soulseek-rs-lib` — из crates.io (22.x), без локального вендора; наши
-  расширения (частички) живут в slskrd и проверяются его тестами.
+- Крейт `soulseek-rs-lib` — из crates.io (22.x), без локального вендора; пока релиза с полями
+  `queueLength`/`lockedFileCount` нет, зависимость держится по git-rev `0b282a7`.
+  Наши расширения (частички) живут в slskrd и проверяются его тестами.
 - Второй вход тем же аккаунтом — только при остановленном проде (борьба сессий).
 
 ## Ревью diman9999 (18.12.2026) — что закрыто
@@ -303,5 +319,5 @@ slskrd — headless Soulseek-клиент (демон) на `soulseek-rs-lib` 22
 - ✅ 3.1 clippy `-D warnings`, отдельная MSRV-джоба 1.91 в CI;
 - ✅ 3.2 сравнение токена за постоянное время;
 - ✅ 1.3 browse/folder-contents/заказ папки больше не блокируют движок: запрос отправляется сразу, ожидание ответа пира живёт в очереди pending_peer_waits и опрашивается на каждом витке (дедлайн browse_timeout_seconds тот же);
-- 🔄 2.3 `queueLength` и 2.6 `lockedFileCount` — PR `michel/soulseek-rs#231` смержен в `develop` 19.12 (в nightly 20.12), на crates.io пока 22.0.0: обновить крейт после релиза и прокинуть поля в `/api/v0`;
+- ✅ 2.3 `queueLength` и 2.6 `lockedFileCount` — PR `michel/soulseek-rs#231` смержен в `develop` 19.12, lib держим по git-rev `0b282a7`, поля в `/api/v0` и проверены живьём 24.12 (queue до 848, locked до 111); ☐ осталось перейти на crates.io-версию, когда выйдет релиз крейта;
 - ✅ 3.3 веб-морда переведена на английский.
