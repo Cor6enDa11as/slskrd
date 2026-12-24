@@ -1416,10 +1416,10 @@ impl State {
         // блокировке. Найдено ревью Claude.
         loop {
             let stale = inner.pending.iter().position(|entry| {
-                !inner
+                inner
                     .downloads
                     .get(&entry.0)
-                    .is_some_and(|record| record.status == "queued")
+                    .is_none_or(|record| record.status != "queued")
             });
             let Some(index) = stale else {
                 break;
@@ -1468,9 +1468,9 @@ impl State {
         let Some(record) = inner.downloads.get_mut(id) else {
             return false;
         };
-        if !matches!(record.status.as_str(), "queued" | "running")
-            && !(record.status == "failed" && record.error.as_deref() == Some(reason))
-        {
+        let is_active = matches!(record.status.as_str(), "queued" | "running");
+        let is_same_failure = record.status == "failed" && record.error.as_deref() == Some(reason);
+        if !is_active && !is_same_failure {
             return false;
         }
         record.status = "queued".to_owned();
@@ -1714,10 +1714,10 @@ impl State {
     pub fn note_remote_queued(&self, id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.finalizing.contains(id)
-            || !inner
+            || inner
                 .downloads
                 .get(id)
-                .is_some_and(|r| r.status == "running")
+                .is_none_or(|r| r.status != "running")
         {
             return;
         }
@@ -1743,10 +1743,10 @@ impl State {
     pub fn note_progress(&self, id: &str, bytes: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.finalizing.contains(id)
-            || !inner
+            || inner
                 .downloads
                 .get(id)
-                .is_some_and(|r| r.status == "running")
+                .is_none_or(|r| r.status != "running")
         {
             return;
         }
