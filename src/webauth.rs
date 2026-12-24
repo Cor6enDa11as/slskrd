@@ -467,7 +467,7 @@ impl WebAuth {
         self.reload_if_changed(&mut inner);
         // Файл сменился за время проверки — снимаем по актуальному состоянию
         // и только тем кодом, который ему соответствует.
-        if self.snapshot(&inner) != Some(snapshot) {
+        if self.snapshot(&inner) != snapshot {
             return Err(TotpError::BadCode);
         }
         let Some(stored) = inner.stored.clone() else {
@@ -689,6 +689,10 @@ impl WebAuth {
             if let Some(wait) = blocked_for(&inner, key) {
                 return Err(LoginError::TooManyAttempts(wait));
             }
+            // ⛔ Неудачу считаем СРАЗУ, до дорогой проверки: иначе пачка
+            // параллельных запросов читала `blocked_for` до регистрации и вся
+            // проходила без паузы. Успех снимает отметку ниже.
+            register_failure(&mut inner, key);
             self.snapshot(&inner)
         };
         // Повреждённый файл кред: вход запрещён (fail-closed).
@@ -726,13 +730,11 @@ impl WebAuth {
         let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
         self.reload_if_changed(&mut inner);
         if self.snapshot(&inner) != Some(snapshot) {
-            register_failure(&mut inner, key);
             return Err(LoginError::BadCredentials);
         }
         if password_ok & check.ok {
             if let Some(state) = totp.as_ref() {
                 if !commit_code_use(&mut inner, state, &check) {
-                    register_failure(&mut inner, key);
                     return Err(LoginError::BadCredentials);
                 }
                 if let Some(stored) = inner.stored.as_ref() {
@@ -744,7 +746,6 @@ impl WebAuth {
             inner.attempts.remove(&key);
             return Ok(new_session(&mut inner));
         }
-        register_failure(&mut inner, key);
         Err(LoginError::BadCredentials)
     }
 

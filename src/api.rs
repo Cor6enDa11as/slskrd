@@ -771,7 +771,10 @@ async fn change_credentials(
         &body.password,
         keep.as_deref(),
     ) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state.web.totp_succeeded(Some(peer.ip()));
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(CredentialsError::BadCurrent) => (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "текущий пароль неверен", "code": "bad_current_password"})),
@@ -944,6 +947,30 @@ fn totp_conflict(message: &str, code: &str) -> Response {
         .into_response()
 }
 
+fn totp_throttled(seconds: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("retry-after", seconds.to_string())],
+        Json(json!({
+            "error": "слишком много неудачных кодов — подождите",
+            "code": "totp_throttled",
+            "retry_after": seconds,
+        })),
+    )
+        .into_response()
+}
+
+fn totp_bad_current_password() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "текущий пароль неверен",
+            "code": "bad_current_password",
+        })),
+    )
+        .into_response()
+}
+
 fn totp_bad_code() -> Response {
     (
         StatusCode::UNAUTHORIZED,
@@ -995,7 +1022,11 @@ async fn totp_init(
             "totp_already_enabled",
         ),
         Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
-        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::BadCode) => {
+            state.web.totp_failed(Some(peer.ip()));
+            totp_bad_code()
+        }
+        Err(TotpError::BadPassword) => totp_bad_current_password(),
         Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }
@@ -1004,18 +1035,26 @@ async fn totp_init(
 /// Резервные коды показываются здесь и ОДИН раз (на диске — argon2id-хеши).
 async fn totp_confirm(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<TotpCodeRequest>,
 ) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
+    // Перебор кода считается тем же счётчиком и паузой, что перебор пароля.
+    if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
+        return totp_throttled(seconds);
+    }
     let keep = session_cookie(&headers);
     match state
         .web
         .confirm_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
     {
-        Ok(codes) => Json(json!({"ok": true, "backup_codes": codes})).into_response(),
+        Ok(codes) => {
+            state.web.totp_succeeded(Some(peer.ip()));
+            Json(json!({"ok": true, "backup_codes": codes})).into_response()
+        }
         Err(TotpError::CredentialsRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1030,7 +1069,11 @@ async fn totp_confirm(
         Err(TotpError::NotEnabled) => {
             totp_conflict("секрет не выдан: начните включение", "totp_not_enabled")
         }
-        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::BadCode) => {
+            state.web.totp_failed(Some(peer.ip()));
+            totp_bad_code()
+        }
+        Err(TotpError::BadPassword) => totp_bad_current_password(),
         Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }
@@ -1039,11 +1082,15 @@ async fn totp_confirm(
 /// (TOTP или резервный): одной украденной cookie снятие 2FA недоступно.
 async fn totp_disable(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<TotpCodeRequest>,
 ) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
+    }
+    if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
+        return totp_throttled(seconds);
     }
     let keep = session_cookie(&headers);
     match state
