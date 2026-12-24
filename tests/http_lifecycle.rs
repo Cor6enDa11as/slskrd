@@ -785,7 +785,7 @@ mod engine {
 
             // 3. Ротация из веб-сессии: старый ключ умирает, новый работает,
             //    файл 0600.
-            let session = web.login(None, "admin", "longenough").unwrap();
+            let session = web.login(None, "admin", "longenough", None).unwrap();
             let cookie = format!("slskrd_session={session}");
             let response = app
                 .clone()

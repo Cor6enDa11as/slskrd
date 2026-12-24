@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::totp;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use serde::{Deserialize, Serialize};
+use slskrd::totp;
 
 pub const SESSION_COOKIE: &str = "slskrd_session";
 /// TTL сессии: месяц. Рестарт демона = повторный вход (сессии в памяти).
@@ -314,12 +314,10 @@ impl WebAuth {
             backup_codes: Vec::new(),
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
+        let uri = totp::otpauth_uri(&base32, &updated.username, "slskrd");
         inner.stored = Some(updated);
         inner.stamp = stamp_of(&self.path);
-        Ok((
-            base32,
-            totp::otpauth_uri(&base32, &updated.username, "slskrd"),
-        ))
+        Ok((base32, uri))
     }
 
     /// Подтвердить включение кодом из приложения.
