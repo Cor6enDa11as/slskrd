@@ -737,6 +737,9 @@ async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Respo
         // Второй фактор: форма входа рисует второй шаг, «Настройки» — блок TOTP.
         // Факт «включён» не секрет: секрет и резервные коды отсюда не отдаём.
         "totp_enabled": state.web.totp_enabled(),
+        // Секрет выдан, код не подтверждён: панель «Настроек» показывает QR,
+        // а не «выключено» (иначе состояние сервера и UI расходятся).
+        "totp_pending": state.web.totp_pending(),
     }))
     .into_response()
 }
@@ -926,10 +929,41 @@ pub(crate) struct TotpCodeRequest {
     code: String,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct TotpInitRequest {
+    /// Текущий пароль: украденная cookie не должна поставить второй фактор.
+    #[serde(default)]
+    current_password: String,
+}
+
 fn totp_conflict(message: &str, code: &str) -> Response {
     (
         StatusCode::CONFLICT,
         Json(json!({"error": message, "code": code})),
+    )
+        .into_response()
+}
+
+fn totp_throttled(seconds: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("retry-after", seconds.to_string())],
+        Json(json!({
+            "error": "слишком много неудачных кодов — подождите",
+            "code": "totp_throttled",
+            "retry_after": seconds,
+        })),
+    )
+        .into_response()
+}
+
+fn totp_bad_current_password() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "текущий пароль неверен",
+            "code": "bad_current_password",
+        })),
     )
         .into_response()
 }
@@ -954,17 +988,29 @@ fn totp_storage(error: String) -> Response {
 ///
 /// Возвращает base32-секрет и `otpauth://`-URI (UI рисует из него QR). Секрет
 /// больше не показывается: повторный вызов перевыпускает его до подтверждения.
-async fn totp_init(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+async fn totp_init(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<TotpInitRequest>,
+) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
-    match state.web.init_totp() {
+    match state.web.init_totp(&body.current_password) {
         Ok((secret, uri)) => Json(json!({"secret": secret, "uri": uri})).into_response(),
         Err(TotpError::CredentialsRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": "сначала смените пароль веб-морды: второй фактор не ставится на admin/admin",
                 "code": "credentials_required",
+            })),
+        )
+            .into_response(),
+        Err(TotpError::BadPassword) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "текущий пароль неверен",
+                "code": "bad_current_password",
             })),
         )
             .into_response(),
@@ -982,18 +1028,26 @@ async fn totp_init(State(state): State<ApiState>, headers: HeaderMap) -> Respons
 /// Резервные коды показываются здесь и ОДИН раз (на диске — argon2id-хеши).
 async fn totp_confirm(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<TotpCodeRequest>,
 ) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
+    // Перебор кода считается тем же счётчиком и паузой, что перебор пароля.
+    if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
+        return totp_throttled(seconds);
+    }
     let keep = session_cookie(&headers);
     match state
         .web
         .confirm_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
     {
-        Ok(codes) => Json(json!({"ok": true, "backup_codes": codes})).into_response(),
+        Ok(codes) => {
+            state.web.totp_succeeded(Some(peer.ip()));
+            Json(json!({"ok": true, "backup_codes": codes})).into_response()
+        }
         Err(TotpError::CredentialsRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1008,7 +1062,11 @@ async fn totp_confirm(
         Err(TotpError::NotEnabled) => {
             totp_conflict("секрет не выдан: начните включение", "totp_not_enabled")
         }
-        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::BadCode) => {
+            state.web.totp_failed(Some(peer.ip()));
+            totp_bad_code()
+        }
+        Err(TotpError::BadPassword) => totp_bad_current_password(),
         Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }
@@ -1017,18 +1075,25 @@ async fn totp_confirm(
 /// (TOTP или резервный): одной украденной cookie снятие 2FA недоступно.
 async fn totp_disable(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<TotpCodeRequest>,
 ) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
+    if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
+        return totp_throttled(seconds);
+    }
     let keep = session_cookie(&headers);
     match state
         .web
         .disable_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            state.web.totp_succeeded(Some(peer.ip()));
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(TotpError::CredentialsRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1042,7 +1107,11 @@ async fn totp_disable(
             "totp_already_enabled",
         ),
         Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
-        Err(TotpError::BadCode) => totp_bad_code(),
+        Err(TotpError::BadCode) => {
+            state.web.totp_failed(Some(peer.ip()));
+            totp_bad_code()
+        }
+        Err(TotpError::BadPassword) => totp_bad_current_password(),
         Err(TotpError::Storage(error)) => totp_storage(error),
     }
 }

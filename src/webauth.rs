@@ -57,6 +57,10 @@ struct Stored {
     /// argon2id-хеши резервных кодов. Открытым текстом не хранятся никогда.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     backup_codes: Vec<String>,
+    /// Последний ПРИНЯТЫЙ шаг TOTP: RFC 6238 §5.2 требует не принимать тот
+    /// же код второй раз. 0 — кода ещё не принимали.
+    #[serde(default)]
+    totp_last_step: u64,
 }
 
 /// Сколько резервных кодов выдаём при подтверждении второго фактора.
@@ -90,6 +94,11 @@ struct Attempt {
 
 /// Снимок актуальных кред, снятый под блокировкой и проверяемый уже без неё
 /// (argon2 намеренно дорогой — держать мьютекс на время проверки нельзя).
+///
+/// ⛔ `PartialEq` — не удобство: вход обязан сравнить снимок с файлом ПОСЛЕ
+/// argon2, иначе за время подсчёта могли включить второй фактор или сменить
+/// пароль, а сессия всё равно выдавалась бы.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Snapshot {
     Hashed {
         username: String,
@@ -154,6 +163,8 @@ pub enum TotpError {
     CredentialsRequired,
     /// Код не подошёл (или резервный уже использован).
     BadCode,
+    /// Текущий пароль неверен: украденная cookie не должна поставить фактор.
+    BadPassword,
     Storage(String),
 }
 
@@ -284,12 +295,25 @@ impl WebAuth {
         inner.stored.as_ref().is_some_and(Stored::totp_confirmed)
     }
 
+    /// Секрет выдан, но код ещё не подтверждён: вход пока по паролю.
+    pub fn totp_pending(&self) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        self.reload_if_changed(&mut inner);
+        inner
+            .stored
+            .as_ref()
+            .is_some_and(|stored| stored.totp_secret.is_some() && stored.totp_pending)
+    }
+
     /// Начать включение второго фактора.
     ///
-    /// Секрет пишется сразу как «не подтверждённый»: если владелец закроет
-    /// окно, вход остаётся по паролю, а не запирается на коде, которого он
-    /// ещё не завёл в приложении. Возвращает (base32, otpauth-URI).
-    pub fn init_totp(&self) -> Result<(String, String), TotpError> {
+    /// ⛔ Нужен ТЕКУЩИЙ пароль: украденная cookie не должна привязать к себе
+    /// новый второй фактор (свой секрет, свои резервные коды, владелец выбит).
+    /// Секрет пишется как «не подтверждённый»: вход остаётся по паролю, так
+    /// что закрытое окно не запирает владельца.
+    pub fn init_totp(&self, current_password: &str) -> Result<(String, String), TotpError> {
         let base32 = totp::base32_encode(&totp::random_secret());
         let _writing = self
             .persist
@@ -300,6 +324,22 @@ impl WebAuth {
             .lock()
             .map_err(|_| TotpError::Storage("web auth lock poisoned".to_owned()))?;
         self.reload_if_changed(&mut inner);
+        // Повреждённый файл — fail-closed: писать в него нельзя, иначе
+        // следующее перечитывание так и останется «битым».
+        if inner.broken.is_some() {
+            return Err(TotpError::Storage(
+                "файл кред повреждён — выполните slskrd reset-password".to_owned(),
+            ));
+        }
+        let Some(snapshot) = self.snapshot(&inner) else {
+            return Err(TotpError::Storage(
+                "файл кред повреждён — выполните slskrd reset-password".to_owned(),
+            ));
+        };
+        let current = effective_username(&self.config_user, &inner);
+        if !verify_snapshot(&snapshot, &current, current_password) {
+            return Err(TotpError::BadPassword);
+        }
         let Some(stored) = inner.stored.clone() else {
             return Err(TotpError::CredentialsRequired);
         };
@@ -312,6 +352,7 @@ impl WebAuth {
             totp_secret: Some(base32.clone()),
             totp_pending: true,
             backup_codes: Vec::new(),
+            totp_last_step: 0,
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
         let uri = totp::otpauth_uri(&base32, &updated.username, "slskrd");
@@ -331,6 +372,14 @@ impl WebAuth {
         now: u64,
         keep_session: Option<&str>,
     ) -> Result<Vec<String>, TotpError> {
+        // ⛔ Argon2 ×10 считается ДО замков: держать `inner` на полсекунды —
+        // это заморозка cookie-аутентификации всех запросов, а не «редкая
+        // админская операция».
+        let plain: Vec<String> = (0..BACKUP_CODES).map(|_| totp::backup_code()).collect();
+        let mut hashes = Vec::with_capacity(plain.len());
+        for code in &plain {
+            hashes.push(hash_secret(code)?);
+        }
         let _writing = self
             .persist
             .lock()
@@ -340,6 +389,11 @@ impl WebAuth {
             .lock()
             .map_err(|_| TotpError::Storage("web auth lock poisoned".to_owned()))?;
         self.reload_if_changed(&mut inner);
+        if inner.broken.is_some() {
+            return Err(TotpError::Storage(
+                "файл кред повреждён — выполните slskrd reset-password".to_owned(),
+            ));
+        }
         let Some(stored) = inner.stored.clone() else {
             return Err(TotpError::CredentialsRequired);
         };
@@ -353,17 +407,13 @@ impl WebAuth {
         if !totp::verify(&secret, code.trim(), now, totp::DIGITS) {
             return Err(TotpError::BadCode);
         }
-        let plain: Vec<String> = (0..BACKUP_CODES).map(|_| totp::backup_code()).collect();
-        let mut hashes = Vec::with_capacity(plain.len());
-        for code in &plain {
-            hashes.push(hash_secret(code)?);
-        }
         let updated = Stored {
             username: stored.username.clone(),
             password_hash: stored.password_hash.clone(),
             totp_secret: Some(base32),
             totp_pending: false,
             backup_codes: hashes,
+            totp_last_step: 0,
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
         inner.stored = Some(updated);
@@ -374,13 +424,40 @@ impl WebAuth {
     }
 
     /// Снять второй фактор: нужен действующий код (TOTP или резервный).
-    /// Иначе снять 2FA было бы доступно одной украденной cookie.
+    /// Иначе снятие 2FA было бы доступно одной украденной cookie.
     pub fn disable_totp(
         &self,
         code: &str,
         now: u64,
         keep_session: Option<&str>,
     ) -> Result<(), TotpError> {
+        // Сначала снимок и проверка кода БЕЗ замка (до 10 argon2 по
+        // резервным кодам), затем короткая запись под замком.
+        let snapshot = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| TotpError::Storage("web auth lock poisoned".to_owned()))?;
+            self.reload_if_changed(&mut inner);
+            if inner.broken.is_some() {
+                return Err(TotpError::Storage(
+                    "файл кред повреждён — выполните slskrd reset-password".to_owned(),
+                ));
+            }
+            self.snapshot(&inner)
+        };
+        // Снимок разбираем по ссылке: он ещё понадобится для сверки «файл не
+        // сменился за время проверки».
+        let state = match &snapshot {
+            Some(Snapshot::Hashed {
+                totp: Some(state), ..
+            }) => state.clone(),
+            _ => return Err(TotpError::NotEnabled),
+        };
+        let check = check_code(&state, Some(code), now);
+        if !check.ok {
+            return Err(TotpError::BadCode);
+        }
         let _writing = self
             .persist
             .lock()
@@ -390,25 +467,21 @@ impl WebAuth {
             .lock()
             .map_err(|_| TotpError::Storage("web auth lock poisoned".to_owned()))?;
         self.reload_if_changed(&mut inner);
+        // Файл сменился за время проверки — снимаем по актуальному состоянию
+        // и только тем кодом, который ему соответствует.
+        if self.snapshot(&inner) != snapshot {
+            return Err(TotpError::BadCode);
+        }
         let Some(stored) = inner.stored.clone() else {
             return Err(TotpError::CredentialsRequired);
         };
-        if !stored.totp_confirmed() {
-            return Err(TotpError::NotEnabled);
-        }
-        let state = TotpState {
-            secret: stored.totp_secret.clone().unwrap_or_default(),
-            backup_codes: stored.backup_codes.clone(),
-        };
-        if !verify_code(&state, Some(code), now) {
-            return Err(TotpError::BadCode);
-        }
         let updated = Stored {
             username: stored.username.clone(),
             password_hash: stored.password_hash.clone(),
             totp_secret: None,
             totp_pending: false,
             backup_codes: Vec::new(),
+            totp_last_step: 0,
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
         inner.stored = Some(updated);
@@ -417,87 +490,111 @@ impl WebAuth {
         inner.sessions.retain(|id, _| Some(id) == keep.as_ref());
         Ok(())
     }
+}
 
-    /// Проверить код и, если это резервный код, выжечь его: одноразовость —
-    /// часть обещания «десять кодов на чёрный день».
-    fn verify_totp_code(&self, state: &TotpState, code: Option<&str>) -> Result<bool, TotpError> {
-        let Some(code) = presented_code(code) else {
-            return Ok(false);
-        };
-        let secret = totp::base32_decode(&state.secret).ok_or(TotpError::BadCode)?;
-        if totp::verify(&secret, code, now_seconds(), totp::DIGITS) {
-            return Ok(true);
+/// Итог проверки кода. Ничего не пишет: побочное действие (сжигание
+/// резервного кода) делается отдельно и только по актуальному файлу.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodeCheck {
+    ok: bool,
+    /// Шаг HOTP, на котором совпало (одноразовость по шагу — в следующем круге).
+    step: Option<u64>,
+    /// Хеш подошедшего резервного кода: индекс в списке не годится, список
+    /// между проверкой и записью мог перевыпуститься.
+    backup: Option<String>,
+}
+
+/// Проверить TOTP-код или резервный код по снятому состоянию (без записи).
+fn check_code(state: &TotpState, code: Option<&str>, now: u64) -> CodeCheck {
+    let none = CodeCheck {
+        ok: false,
+        step: None,
+        backup: None,
+    };
+    let Some(code) = presented_code(code) else {
+        return none;
+    };
+    let secret = match totp::base32_decode(&state.secret) {
+        Some(secret) => secret,
+        None => return none,
+    };
+    // ⛔ Пустой/короткий секрет (например `totp_secret: ""` в правленом
+    // файле) — это не «код известен всем», это сломанная запись: HMAC с
+    // пустым ключом вычислил бы любой.
+    if secret.len() < totp::SECRET_BYTES.min(16) {
+        return none;
+    }
+    // «123 456» с пробелом — тот же код: человек вводит его с телефона.
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    let typed = if digits.chars().count() == totp::DIGITS as usize {
+        digits
+    } else {
+        code.to_owned()
+    };
+    let step = now / totp::STEP_SECONDS;
+    for candidate in [step, step.saturating_sub(1), step + 1] {
+        let expected = totp::hotp(&secret, candidate, totp::DIGITS);
+        if constant_time_eq(expected.as_bytes(), typed.as_bytes()) {
+            return CodeCheck {
+                ok: true,
+                step: Some(candidate),
+                backup: None,
+            };
         }
-        let normalized = totp::normalize_code(code);
-        if normalized.chars().count() != BACKUP_CODE_LEN {
-            return Ok(false);
+    }
+    let normalized = totp::normalize_code(code);
+    if normalized.chars().count() != BACKUP_CODE_LEN {
+        return none;
+    }
+    for hash in &state.backup_codes {
+        if verify_backup(&normalized, hash) {
+            return CodeCheck {
+                ok: true,
+                step: None,
+                backup: Some(hash.clone()),
+            };
         }
-        let mut remaining = Vec::with_capacity(state.backup_codes.len());
-        let mut matched = false;
-        for hash in &state.backup_codes {
-            if !matched && verify_backup(&normalized, hash) {
-                matched = true;
-                continue;
-            }
-            remaining.push(hash.clone());
+    }
+    none
+}
+
+/// Применить результат проверки к АКТУАЛЬНОЙ записи под замком.
+///
+/// ⛔ Раньше `remaining` писался из снимка, взятого до argon2: два
+/// параллельных входа с одним резервным кодом давали две сессии, а второй
+/// код воскрешал хеш первого. Теперь резервный код ищется по хешу в текущем
+/// списке, а сменившийся секрет делает вход недействительным.
+fn commit_code_use(inner: &mut Inner, state: &TotpState, check: &CodeCheck) -> bool {
+    let Some(stored) = inner.stored.as_mut() else {
+        return false;
+    };
+    // Секрет перевыпущен или фактор снят за время проверки — код не от этого
+    // секрета, вход по нему недействителен.
+    if stored.totp_secret.as_deref() != Some(state.secret.as_str()) || stored.totp_pending {
+        return false;
+    }
+    if let Some(step) = check.step {
+        if stored.totp_last_step >= step {
+            return false;
         }
-        if !matched {
-            return Ok(false);
+        stored.totp_last_step = step;
+        return true;
+    }
+    let Some(hash) = check.backup.as_deref() else {
+        return false;
+    };
+    match stored.backup_codes.iter().position(|known| known == hash) {
+        Some(index) => {
+            stored.backup_codes.remove(index);
+            true
         }
-        // Резервный код сгорает только вместе с записью файла: если запись не
-        // прошла, кодом можно воспользоваться снова — это честнее, чем
-        // пустить без кода вовсе.
-        let _writing = self
-            .persist
-            .lock()
-            .map_err(|_| TotpError::Storage("persist lock poisoned".to_owned()))?;
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| TotpError::Storage("web auth lock poisoned".to_owned()))?;
-        self.reload_if_changed(&mut inner);
-        let Some(stored) = inner.stored.clone() else {
-            return Ok(false);
-        };
-        let updated = Stored {
-            username: stored.username.clone(),
-            password_hash: stored.password_hash.clone(),
-            totp_secret: stored.totp_secret.clone(),
-            totp_pending: stored.totp_pending,
-            backup_codes: remaining,
-        };
-        self.persist(&updated).map_err(TotpError::Storage)?;
-        inner.stored = Some(updated);
-        inner.stamp = stamp_of(&self.path);
-        Ok(true)
+        None => false,
     }
 }
 
 /// Введённый код без пробелов; пустая строка — кода нет.
 fn presented_code(code: Option<&str>) -> Option<&str> {
     code.map(str::trim).filter(|code| !code.is_empty())
-}
-
-/// Проверить код второго фактора по снятому состоянию (без записи).
-fn verify_code(state: &TotpState, code: Option<&str>, now: u64) -> bool {
-    let Some(code) = presented_code(code) else {
-        return false;
-    };
-    let secret = match totp::base32_decode(&state.secret) {
-        Some(secret) => secret,
-        None => return false,
-    };
-    if totp::verify(&secret, code, now, totp::DIGITS) {
-        return true;
-    }
-    let normalized = totp::normalize_code(code);
-    if normalized.chars().count() != BACKUP_CODE_LEN {
-        return false;
-    }
-    state
-        .backup_codes
-        .iter()
-        .any(|hash| verify_backup(&normalized, hash))
 }
 
 /// Сравнить резервный код с argon2id-хешем (тот же argon2, что у пароля).
@@ -566,6 +663,10 @@ impl WebAuth {
             if let Some(wait) = blocked_for(&inner, key) {
                 return Err(LoginError::TooManyAttempts(wait));
             }
+            // ⛔ Неудачу считаем СРАЗУ, до дорогой проверки: иначе пачка
+            // параллельных запросов читала `blocked_for` до регистрации и вся
+            // проходила без паузы. Успех снимает отметку ниже.
+            register_failure(&mut inner, key);
             self.snapshot(&inner)
         };
         // Повреждённый файл кред: вход запрещён (fail-closed).
@@ -582,19 +683,74 @@ impl WebAuth {
             return Err(LoginError::TotpRequired);
         }
         let password_ok = verify_snapshot(&snapshot, username, password);
-        // `&`, а не `&&`: проверка кода идёт даже при неверном пароле, чтобы
-        // время ответа не выдавало половину результата.
-        let code_ok = match totp.as_ref() {
-            None => true,
-            Some(state) => self.verify_totp_code(state, code).unwrap_or(false),
+        // Код проверяем всегда (`&`, а не `&&`), но побочных действий здесь
+        // нет: резервный код жжётся только после верного пароля и под замком.
+        let check = match totp.as_ref() {
+            None => CodeCheck {
+                ok: true,
+                step: None,
+                backup: None,
+            },
+            Some(state) => check_code(state, code, now_seconds()),
         };
+        // ⛔ Коммит входа — под теми же замками и по АКТУАЛЬНОМУ файлу: argon2
+        // считается сотни миллисекунд, и за это время могли включить второй
+        // фактор, отозвать сессии или сменить пароль. `persist` берём первым —
+        // тот же порядок, что у `change_credentials`, иначе возможен дедлок.
+        let _writing = self
+            .persist
+            .lock()
+            .map_err(|_| LoginError::BadCredentials)?;
         let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
-        if password_ok & code_ok {
+        self.reload_if_changed(&mut inner);
+        if self.snapshot(&inner) != Some(snapshot) {
+            return Err(LoginError::BadCredentials);
+        }
+        if password_ok & check.ok {
+            if let Some(state) = totp.as_ref() {
+                if !commit_code_use(&mut inner, state, &check) {
+                    return Err(LoginError::BadCredentials);
+                }
+                if let Some(stored) = inner.stored.as_ref() {
+                    self.persist(stored)
+                        .map_err(|_| LoginError::BadCredentials)?;
+                    inner.stamp = stamp_of(&self.path);
+                }
+            }
             inner.attempts.remove(&key);
             return Ok(new_session(&mut inner));
         }
-        register_failure(&mut inner, key);
         Err(LoginError::BadCredentials)
+    }
+
+    /// Пауза для адреса по неудачам второго фактора.
+    ///
+    /// ⛔ Без этого `disable` перебирается: 3 кода из 10^6 на запрос, при
+    /// тысяче запросов в секунду — минуты (ревью раунда 2, 2).
+    pub fn totp_blocked_for(&self, ip: Option<IpAddr>) -> Option<u64> {
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        let Ok(mut inner) = self.inner.lock() else {
+            return None;
+        };
+        prune_attempts(&mut inner, Instant::now());
+        blocked_for(&inner, key)
+    }
+
+    /// Учесть неудачу второго фактора: тот же счётчик и та же пауза, что у
+    /// пароля — админ не должен отличать «перебор пароля» от «перебор кода».
+    pub fn totp_failed(&self, ip: Option<IpAddr>) {
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        if let Ok(mut inner) = self.inner.lock() {
+            register_failure(&mut inner, key);
+        }
+    }
+
+    /// Успех второго фактора сбрасывает счётчик своего адреса.
+    pub fn totp_succeeded(&self, ip: Option<IpAddr>) {
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.attempts.remove(&key);
+        }
     }
 
     /// Валидна ли сессия; просроченные убираются по ходу проверки.
@@ -602,6 +758,12 @@ impl WebAuth {
         let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
+        // Без перечитывания украденная cookie жила до TTL даже после
+        // `reset-password` из другого процесса (ревью раунда 2, 7).
+        self.reload_if_changed(&mut inner);
+        if inner.broken.is_some() {
+            return false;
+        }
         inner
             .sessions
             .retain(|_, created| created.elapsed().as_secs() < SESSION_TTL_SECONDS);
@@ -677,6 +839,11 @@ impl WebAuth {
                 .as_ref()
                 .map(|stored| stored.backup_codes.clone())
                 .unwrap_or_default(),
+            // Смена пароля не должна обнулять защиту от повтора кода.
+            totp_last_step: previous
+                .as_ref()
+                .map(|stored| stored.totp_last_step)
+                .unwrap_or(0),
         };
         // Запись сериализуем отдельным мьютексом: два писателя (UI и
         // reset-password из другого процесса) не должны перетирать tmp-файлы,
@@ -748,6 +915,9 @@ impl WebAuth {
                         path = %self.path.display()
                     );
                     inner.broken = Some(format!("{error}"));
+                    // Секрет испорчен — старые cookie больше ничего не
+                    // подтверждают: вход закрыт до починки файла.
+                    inner.sessions.clear();
                     // Отпечаток НЕ запоминаем: иначе починка файла (chmod/замена
                     // без смены mtime+len) не будет замечена — вечная блокировка.
                 }
@@ -757,6 +927,7 @@ impl WebAuth {
                 // к стандартной паре.
                 if inner.stored.is_some() {
                     inner.broken = Some("web_auth.json удалён".to_owned());
+                    inner.sessions.clear();
                 } else {
                     inner.stored = None;
                     inner.broken = None;
@@ -770,6 +941,7 @@ impl WebAuth {
                     path = %self.path.display()
                 );
                 inner.broken = Some(format!("{error}"));
+                inner.sessions.clear();
             }
         }
     }
@@ -963,6 +1135,7 @@ pub fn reset_password_to_temp(state_dir: &str, username: &str) -> Result<String,
         totp_secret: None,
         totp_pending: false,
         backup_codes: Vec::new(),
+        totp_last_step: 0,
     };
     persist_to(&path, &stored)?;
     Ok(password)
@@ -1011,14 +1184,21 @@ fn prune_attempts(inner: &mut Inner, now: Instant) {
     if inner.attempts.len() <= MAX_TRACKED_IPS {
         return;
     }
-    let mut ages: Vec<(IpAddr, Instant)> = inner
+    // ⛔ Блокированный адрес не вытесняем: наплыв чужих ключей «смывал»
+    // активную паузу, и заблокированный продолжал перебор. Сначала уходят
+    // неблокированные старейшие, и только если их не хватает — остальные.
+    let now = Instant::now();
+    let mut evictable: Vec<(IpAddr, Instant, bool)> = inner
         .attempts
         .iter()
-        .map(|(key, attempt)| (*key, attempt.last))
+        .map(|(key, attempt)| {
+            let blocked = matches!(attempt.blocked_until, Some(until) if until > now);
+            (*key, attempt.last, blocked)
+        })
         .collect();
-    ages.sort_by_key(|(_, last)| *last);
+    evictable.sort_by_key(|(_, last, blocked)| (*blocked, *last));
     let excess = inner.attempts.len() - MAX_TRACKED_IPS;
-    for (key, _) in ages.into_iter().take(excess) {
+    for (key, _, _) in evictable.into_iter().take(excess) {
         inner.attempts.remove(&key);
     }
 }
@@ -1380,7 +1560,7 @@ mod tests {
         let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
         auth.change_credentials("admin", "dima", "newpassword1", None)
             .expect("пароль сменён — файл кредов появился");
-        let (secret, uri) = auth.init_totp().expect("секрет выдаётся");
+        let (secret, uri) = auth.init_totp("newpassword1").expect("секрет выдаётся");
         assert!(
             uri.starts_with("otpauth://totp/slskrd:dima?secret="),
             "{uri}"
@@ -1438,7 +1618,7 @@ mod tests {
         let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
         auth.change_credentials("admin", "dima", "newpassword1", None)
             .unwrap();
-        let (secret, _) = auth.init_totp().unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
         let now = now_seconds();
         let secret_bytes = totp::base32_decode(&secret).unwrap();
         let code = totp::totp_at(&secret_bytes, now, totp::DIGITS);
@@ -1468,7 +1648,7 @@ mod tests {
         let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
         auth.change_credentials("admin", "dima", "newpassword1", None)
             .unwrap();
-        let (secret, _) = auth.init_totp().unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
         let now = now_seconds();
         let secret_bytes = totp::base32_decode(&secret).unwrap();
         let code = totp::totp_at(&secret_bytes, now, totp::DIGITS);
@@ -1497,7 +1677,7 @@ mod tests {
         let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
         auth.change_credentials("admin", "dima", "newpassword1", None)
             .unwrap();
-        let (secret, _) = auth.init_totp().unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
         let now = now_seconds();
         let secret_bytes = totp::base32_decode(&secret).unwrap();
         auth.confirm_totp(&totp::totp_at(&secret_bytes, now, totp::DIGITS), now, None)
@@ -1531,11 +1711,148 @@ mod tests {
         let fresh = temp_dir("totp-nofile");
         let default = WebAuth::load(fresh.to_str().unwrap(), "", "").unwrap();
         assert_eq!(
-            default.init_totp().unwrap_err(),
+            default.init_totp("admin").unwrap_err(),
             TotpError::CredentialsRequired,
             "встроенная admin/admin не должна носить второй фактор"
         );
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&fresh).ok();
+    }
+
+    /// Опечатка в пароле не должна сжигать резервный код (ревью bc86dc8, 3).
+    #[test]
+    fn wrong_password_does_not_burn_a_backup_code() {
+        let dir = temp_dir("totp-burn-guard");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
+        let now = now_seconds();
+        let secret_bytes = totp::base32_decode(&secret).unwrap();
+        let backups = auth
+            .confirm_totp(&totp::totp_at(&secret_bytes, now, totp::DIGITS), now, None)
+            .unwrap();
+
+        assert_eq!(
+            auth.login(None, "dima", "wrong", Some(backups[4].as_str()))
+                .unwrap_err(),
+            LoginError::BadCredentials
+        );
+        // Тот же код с верным паролем обязан ещё работать.
+        assert!(
+            auth.login(None, "dima", "newpassword1", Some(backups[4].as_str()))
+                .is_ok(),
+            "код не должен сгорать от опечатки в пароле"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Постановка фактора требует текущий пароль (ревью bc86dc8, 5):
+    /// украденная cookie не должна привязать к себе новый второй фактор.
+    #[test]
+    fn enabling_totp_requires_the_current_password() {
+        let dir = temp_dir("totp-enable-gate");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        assert_eq!(auth.init_totp("wrong").unwrap_err(), TotpError::BadPassword);
+        assert!(!auth.totp_pending(), "неверный пароль ничего не выдаёт");
+        assert!(auth.init_totp("newpassword1").is_ok());
+        assert!(auth.totp_pending());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Повреждённый файл кред: операции фактора отказывают, а не пишут в него
+    /// по устаревшему снимку (ревью bc86dc8, 9).
+    #[test]
+    fn totp_operations_refuse_a_broken_credentials_file() {
+        let dir = temp_dir("totp-broken");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        std::fs::write(dir.join("web_auth.json"), b"{broken").unwrap();
+        assert!(matches!(
+            auth.init_totp("newpassword1"),
+            Err(TotpError::Storage(_))
+        ));
+        assert!(matches!(
+            auth.confirm_totp("123456", now_seconds(), None),
+            Err(TotpError::Storage(_))
+        ));
+        assert!(matches!(
+            auth.disable_totp("123456", now_seconds(), None),
+            Err(TotpError::Storage(_))
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Удаление файла кредов убивает cookie: секрет потерян — сессия тоже
+    /// (ревью bc86dc8, 10).
+    #[test]
+    fn deleting_the_credentials_file_ends_sessions() {
+        let dir = temp_dir("totp-lost-file");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let session = auth
+            .login(None, "dima", "newpassword1", None)
+            .expect("вход");
+        std::fs::remove_file(dir.join("web_auth.json")).unwrap();
+        // Следующий вход перечитывает файл и закрывает вход.
+        assert_eq!(
+            auth.login(None, "dima", "newpassword1", None).unwrap_err(),
+            LoginError::BadCredentials
+        );
+        assert!(
+            !auth.session_valid(&session),
+            "cookie не переживает потерю секрета"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// RFC 6238 §5.2: принятый шаг больше не принимается — подсмотренный код
+    /// не должен давать вторую сессию в том же окне (ревью раунда 2, 4).
+    #[test]
+    fn an_accepted_step_is_not_accepted_twice() {
+        let dir = temp_dir("totp-replay");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
+        let now = now_seconds();
+        let secret_bytes = totp::base32_decode(&secret).unwrap();
+        let code = totp::totp_at(&secret_bytes, now, totp::DIGITS);
+        auth.confirm_totp(&code, now, None).unwrap();
+
+        assert!(
+            auth.login(None, "dima", "newpassword1", Some(code.as_str()))
+                .is_ok(),
+            "первый вход с кодом проходит"
+        );
+        assert_eq!(
+            auth.login(None, "dima", "newpassword1", Some(code.as_str()))
+                .unwrap_err(),
+            LoginError::BadCredentials,
+            "тот же шаг второй раз не принимается"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Перебор кода упирается в ту же паузу, что перебор пароля (ревью
+    /// раунда 2, 2): 10^6 кодов перебирались бы минутами без счётчика.
+    #[test]
+    fn totp_failures_block_the_address() {
+        let dir = temp_dir("totp-throttle");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        let ip = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        for _ in 0..MAX_FAILED_BEFORE_BLOCK {
+            assert!(auth.totp_blocked_for(ip).is_none(), "до порога паузы нет");
+            auth.totp_failed(ip);
+        }
+        let pause = auth
+            .totp_blocked_for(ip)
+            .expect("после порога адрес обязан ждать");
+        assert!(pause > 0, "пауза не может быть нулевой");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
