@@ -366,6 +366,10 @@
       <h2 data-i18n="totp_title"></h2>
       <p class="meta" id="totp-status"></p>
       <div id="totp-off">
+        <label class="field"><span data-i18n="label_current_password"></span>
+          <input id="totp-current" type="password" autocomplete="current-password">
+        </label>
+        <p class="meta" data-i18n="totp_password_note"></p>
         <button type="button" class="ghost" id="totp-init" data-i18n="totp_enable"></button>
       </div>
       <div id="totp-setup" hidden>
@@ -443,6 +447,8 @@ const I18N = {
     totp_off: "Второй фактор выключен: вход по паролю.",
     totp_on: "Второй фактор включён: вход по паролю и коду приложения.",
     totp_pending: "Секрет выдан, но код не подтверждён: вход пока по паролю.",
+    totp_password_note: "Включение требует текущий пароль: одной украденной cookie второй фактор не поставить.",
+    totp_pending_reload: "Секрет уже выдан — введите код из приложения, чтобы включить. Если приложение не настроено, нажмите «Включить» ещё раз: секрет перевыпустится.",
     totp_enable: "Включить второй фактор",
     totp_scan_hint: "Введите секрет в приложении-аутентификаторе (Aegis, 1Password, Google Authenticator) или откройте otpauth-ссылку, затем введите код из приложения.",
     totp_confirm: "Подтвердить кодом",
@@ -569,6 +575,8 @@ const I18N = {
     totp_off: "Second factor is off: sign-in uses the password only.",
     totp_on: "Second factor is on: sign-in needs the password and a code from the app.",
     totp_pending: "Secret issued, code not confirmed: sign-in is still password-only.",
+    totp_password_note: "Enabling asks for the current password: a stolen cookie alone must not attach a second factor.",
+    totp_pending_reload: "A secret is already issued — enter the code from the app to enable it. If the app is not set up yet, press Enable again to reissue the secret.",
     totp_enable: "Enable the second factor",
     totp_scan_hint: "Enter the secret into an authenticator app (Aegis, 1Password, Google Authenticator) or open the otpauth link, then type the code the app shows.",
     totp_confirm: "Confirm with a code",
@@ -1709,12 +1717,15 @@ function renderTotp(enabled, pending) {
 
 async function loadTotp() {
   const state = await api("/api/session").catch(() => null);
-  renderTotp(!!(state && state.totp_enabled), false);
+  renderTotp(!!(state && state.totp_enabled), !!(state && state.totp_pending));
 }
 
 document.getElementById("totp-init").addEventListener("click", async () => {
   try {
-    const setup = await api("/api/totp/init", { method: "POST" });
+    const setup = await api("/api/totp/init", {
+      method: "POST",
+      body: JSON.stringify({ current_password: document.getElementById("totp-current").value }),
+    });
     // QR не рисуем: CSP запрещает внешние скрипты, а встроенного кодировщика
     // нет. Секрет и otpauth-ссылка — единственный честный путь ввода.
     document.getElementById("totp-secret").textContent = setup.secret;

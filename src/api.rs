@@ -737,6 +737,9 @@ async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Respo
         // Второй фактор: форма входа рисует второй шаг, «Настройки» — блок TOTP.
         // Факт «включён» не секрет: секрет и резервные коды отсюда не отдаём.
         "totp_enabled": state.web.totp_enabled(),
+        // Секрет выдан, код не подтверждён: панель «Настроек» показывает QR,
+        // а не «выключено» (иначе состояние сервера и UI расходятся).
+        "totp_pending": state.web.totp_pending(),
     }))
     .into_response()
 }
@@ -926,6 +929,13 @@ pub(crate) struct TotpCodeRequest {
     code: String,
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct TotpInitRequest {
+    /// Текущий пароль: украденная cookie не должна поставить второй фактор.
+    #[serde(default)]
+    current_password: String,
+}
+
 fn totp_conflict(message: &str, code: &str) -> Response {
     (
         StatusCode::CONFLICT,
@@ -954,17 +964,29 @@ fn totp_storage(error: String) -> Response {
 ///
 /// Возвращает base32-секрет и `otpauth://`-URI (UI рисует из него QR). Секрет
 /// больше не показывается: повторный вызов перевыпускает его до подтверждения.
-async fn totp_init(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+async fn totp_init(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(body): Json<TotpInitRequest>,
+) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
-    match state.web.init_totp() {
+    match state.web.init_totp(&body.current_password) {
         Ok((secret, uri)) => Json(json!({"secret": secret, "uri": uri})).into_response(),
         Err(TotpError::CredentialsRequired) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": "сначала смените пароль веб-морды: второй фактор не ставится на admin/admin",
                 "code": "credentials_required",
+            })),
+        )
+            .into_response(),
+        Err(TotpError::BadPassword) => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "текущий пароль неверен",
+                "code": "bad_current_password",
             })),
         )
             .into_response(),
