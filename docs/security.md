@@ -28,6 +28,15 @@ an API key cannot sign into the web UI's admin actions (see below).
   API key require the browser session cookie. Every API key, administrator included, gets
   `403 session_required`. This is what keeps a leaked machine token from becoming a full
   takeover.
+- **Second factor (TOTP, optional)** — RFC 6238 with a 160-bit secret, SHA-1 HMAC and a
+  ±1 step (30 s) window; codes are compared in constant time. The secret lives in
+  `web_auth.json` as base32 and is never shown again; ten backup codes are stored as
+  argon2id hashes and burned one by one. Turning it on requires an existing credentials
+  file (not `admin/admin`), confirming a code, and it revokes every other session;
+  turning it off requires a live code. `POST /api/login` without a code answers
+  `totp_required` regardless of the password, so password enumeration learns nothing;
+  a wrong password and a wrong code give the same `bad_credentials`. `reset-password`
+  over SSH clears the factor — a lost phone must not lock the recovery path.
 - **API key roles** — `read_only` (default for `[api_keys.*]`) allows reading and ordering
   downloads; deletes, queue control, peer bans, credentials and key management return
   `403 forbidden_for_read_only_key`. Optional `cidr` limits a key to source networks.

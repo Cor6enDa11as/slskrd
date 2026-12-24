@@ -22,6 +22,8 @@ pub mod slskd_dest;
 pub mod state;
 #[path = "../src/store.rs"]
 pub mod store;
+#[path = "../src/totp.rs"]
+pub mod totp;
 #[path = "../src/track.rs"]
 pub mod track;
 #[path = "../src/webauth.rs"]
@@ -785,7 +787,7 @@ mod engine {
 
             // 3. Ротация из веб-сессии: старый ключ умирает, новый работает,
             //    файл 0600.
-            let session = web.login(None, "admin", "longenough").unwrap();
+            let session = web.login(None, "admin", "longenough", None).unwrap();
             let cookie = format!("slskrd_session={session}");
             let response = app
                 .clone()

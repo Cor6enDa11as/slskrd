@@ -18,6 +18,8 @@ compile_error!(
 mod api;
 #[allow(dead_code)]
 mod audio;
+#[allow(dead_code)]
+mod totp;
 mod track;
 mod web;
 mod webauth;
@@ -149,6 +151,9 @@ async fn main() {
                 println!("Новый пароль веб-морды: {password}");
                 println!(
                     "Логин: admin. Пароль действует сразу (файл перечитывается на каждом входе) — смените его в «Настройках»."
+                );
+                println!(
+                    "Второй фактор (TOTP) снят: это единственный путь восстановления, если телефон потерян."
                 );
                 std::process::exit(0);
             }
