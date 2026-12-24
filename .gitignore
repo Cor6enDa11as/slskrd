@@ -32,3 +32,4 @@ src.bak-*/
 .idea/
 .vscode/
 
+.worktrees/
