@@ -177,6 +177,9 @@
 
   .empty { color: var(--faint); padding: 28px 0; text-align: center; }
   .cred-form { display: grid; gap: 10px; max-width: 360px; }
+  .totp-secret { font-size: 15px; letter-spacing: 2px; word-break: break-all; }
+  .totp-uri { display: block; font-size: 11px; color: var(--muted); word-break: break-all; }
+  .totp-codes { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; font-size: 13px; }
   .cred-form .primary { justify-self: start; }
   .info-table td { border-bottom: 1px solid var(--line); padding: 7px 4px; vertical-align: top; }
   .info-table td:first-child { color: var(--muted); width: 40%; }
@@ -216,6 +219,9 @@
     </label>
     <label class="field"><span data-i18n="label_password"></span>
       <input id="auth-pass" type="password" autocomplete="current-password">
+    </label>
+    <label class="field" id="auth-code-field" hidden><span data-i18n="label_totp_code"></span>
+      <input id="auth-code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
     </label>
     <div class="errline" id="auth-error" hidden></div>
     <button class="primary" type="submit" id="auth-submit"></button>
@@ -357,6 +363,37 @@
     </div>
 
     <div class="panel">
+      <h2 data-i18n="totp_title"></h2>
+      <p class="meta" id="totp-status"></p>
+      <div id="totp-off">
+        <button type="button" class="ghost" id="totp-init" data-i18n="totp_enable"></button>
+      </div>
+      <div id="totp-setup" hidden>
+        <p class="meta" data-i18n="totp_scan_hint"></p>
+        <p class="mono totp-secret" id="totp-secret"></p>
+        <a class="totp-uri" id="totp-uri" target="_blank" rel="noreferrer"></a>
+        <label class="field"><span data-i18n="label_totp_code"></span>
+          <input id="totp-code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
+        </label>
+        <button type="button" class="primary" id="totp-confirm" data-i18n="totp_confirm"></button>
+        <div class="errline" id="totp-error" hidden></div>
+      </div>
+      <div id="totp-active" hidden>
+        <p class="meta" data-i18n="totp_active_note"></p>
+        <label class="field"><span data-i18n="label_totp_code"></span>
+          <input id="totp-disable-code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
+        </label>
+        <button type="button" class="ghost danger" id="totp-disable" data-i18n="totp_disable"></button>
+        <div class="errline" id="totp-error2" hidden></div>
+      </div>
+      <div id="totp-backup" hidden>
+        <h3 data-i18n="totp_backup_title"></h3>
+        <p class="meta" data-i18n="totp_backup_note"></p>
+        <ol class="totp-codes" id="totp-codes"></ol>
+      </div>
+    </div>
+
+    <div class="panel">
       <h2 data-i18n="api_key_title"></h2>
       <p class="meta" data-i18n="api_key_note"></p>
       <div class="apikey-row">
@@ -402,6 +439,22 @@ const I18N = {
     default_pass_warning: "Вы вошли со стандартной парой admin/admin. Пока пароль не сменён, морду может открыть любой, кто дотянется до демона: задайте свой логин и пароль ниже.",
     default_pass_short: "admin/admin — сменить",
     credentials_title: "Логин и пароль веб-морды",
+    totp_title: "Двухфакторный вход (TOTP)",
+    totp_off: "Второй фактор выключен: вход по паролю.",
+    totp_on: "Второй фактор включён: вход по паролю и коду приложения.",
+    totp_pending: "Секрет выдан, но код не подтверждён: вход пока по паролю.",
+    totp_enable: "Включить второй фактор",
+    totp_scan_hint: "Введите секрет в приложении-аутентификаторе (Aegis, 1Password, Google Authenticator) или откройте otpauth-ссылку, затем введите код из приложения.",
+    totp_confirm: "Подтвердить кодом",
+    totp_active_note: "Чтобы снять второй фактор, введите действующий код (обычный или резервный).",
+    totp_disable: "Снять второй фактор",
+    totp_backup_title: "Резервные коды",
+    totp_backup_note: "Каждый код одноразовый. Сохраните их сейчас: сервер хранит только хеши и показать коды повторно не сможет.",
+    totp_enabled_toast: "второй фактор включён",
+    totp_disabled_toast: "второй фактор снят",
+    label_totp_code: "Код из приложения",
+    auth_code_hint: "введите код из приложения-аутентификатора",
+    err_bad_totp_code: "код не подошёл",
     label_current_password: "Текущий пароль",
     label_new_login: "Новый логин",
     label_new_password: "Новый пароль (от 8 символов)",
@@ -512,6 +565,22 @@ const I18N = {
     default_pass_warning: "You are signed in with the default admin/admin pair. Until it is changed, anyone who can reach the daemon can open the UI: set your own username and password below.",
     default_pass_short: "admin/admin — change it",
     credentials_title: "Web username and password",
+    totp_title: "Two-factor sign-in (TOTP)",
+    totp_off: "Second factor is off: sign-in uses the password only.",
+    totp_on: "Second factor is on: sign-in needs the password and a code from the app.",
+    totp_pending: "Secret issued, code not confirmed: sign-in is still password-only.",
+    totp_enable: "Enable the second factor",
+    totp_scan_hint: "Enter the secret into an authenticator app (Aegis, 1Password, Google Authenticator) or open the otpauth link, then type the code the app shows.",
+    totp_confirm: "Confirm with a code",
+    totp_active_note: "To turn the second factor off, enter a live code (regular or backup).",
+    totp_disable: "Turn the second factor off",
+    totp_backup_title: "Backup codes",
+    totp_backup_note: "Each code works once. Save them now: the server keeps only hashes and cannot show them again.",
+    totp_enabled_toast: "second factor enabled",
+    totp_disabled_toast: "second factor disabled",
+    label_totp_code: "Code from the app",
+    auth_code_hint: "type the code from your authenticator app",
+    err_bad_totp_code: "the code did not match",
     label_current_password: "Current password",
     label_new_login: "New username",
     label_new_password: "New password (8+ characters)",
@@ -773,6 +842,9 @@ function showAuth(state) {
   appMain.hidden = true;
   authBox.hidden = false;
   authError.hidden = true;
+  // Второй шаг показывается только по ответу сервера `totp_required`.
+  document.getElementById("auth-code-field").hidden = true;
+  document.getElementById("auth-code").value = "";
   // Логин из конфига (как у slskd): подставляем, чтобы не вспоминать.
   if (!authUser.value && authState.suggested_username) authUser.value = authState.suggested_username;
   renderAuthTexts();
@@ -796,17 +868,29 @@ authForm.addEventListener("submit", async (e) => {
   showAuthError("");
   const user = authUser.value.trim();
   const password = authPass.value;
+  const codeField = document.getElementById("auth-code");
+  const code = codeField.value.trim();
   authSubmit.disabled = true;
   try {
     await api("/api/login", {
       method: "POST",
-      body: JSON.stringify({ username: user, password }),
+      body: JSON.stringify({ username: user, password, code }),
     });
     localStorage.removeItem("slskrd-token");
     authPass.value = "";
+    codeField.value = "";
     startApp({ authenticated: true, username: user });
     api("/api/session").then((st) => showDefaultBanner(!!st.default_password)).catch(() => {});
   } catch (err) {
+    // Второй шаг: пароль уже верный (или нет — сервер не говорит), поле кода
+    // раскрываем, пароль из формы не стираем.
+    if (err && err.code === "totp_required") {
+      document.getElementById("auth-code-field").hidden = false;
+      codeField.focus();
+      showAuthError(t("auth_code_hint"));
+      authSubmit.disabled = false;
+      return;
+    }
     let message = "";
     if (err && err.status === 401) message = t("err_bad_credentials");
     else if (err && err.status === 429) message = failText(err);
@@ -1598,12 +1682,91 @@ async function loadSettings() {
     if (!credUser.value) credUser.value = s.web_username || "";
     apikeyValue.value = "";
     showDefaultBanner(!!s.default_password);
+    loadTotp();
   } catch (err) {
     document.getElementById("s-version").textContent = failText(err);
   }
 }
 
 defaultBanner.addEventListener("click", () => showTab("settings"));
+
+// ---------- второй фактор (TOTP) ----------
+const totpStatus = document.getElementById("totp-status");
+const totpOff = document.getElementById("totp-off");
+const totpSetup = document.getElementById("totp-setup");
+const totpActive = document.getElementById("totp-active");
+const totpBackup = document.getElementById("totp-backup");
+
+// Панель по состоянию сервера: «включён» (код для снятия), «ставится»
+// (секрет + подтверждение), «выключен» (кнопка включения).
+function renderTotp(enabled, pending) {
+  totpOff.hidden = enabled || pending;
+  totpSetup.hidden = !pending;
+  totpActive.hidden = !enabled;
+  if (!pending) totpBackup.hidden = true;
+  totpStatus.textContent = enabled ? t("totp_on") : pending ? t("totp_pending") : t("totp_off");
+}
+
+async function loadTotp() {
+  const state = await api("/api/session").catch(() => null);
+  renderTotp(!!(state && state.totp_enabled), false);
+}
+
+document.getElementById("totp-init").addEventListener("click", async () => {
+  try {
+    const setup = await api("/api/totp/init", { method: "POST" });
+    // QR не рисуем: CSP запрещает внешние скрипты, а встроенного кодировщика
+    // нет. Секрет и otpauth-ссылка — единственный честный путь ввода.
+    document.getElementById("totp-secret").textContent = setup.secret;
+    const link = document.getElementById("totp-uri");
+    link.href = setup.uri;
+    link.textContent = setup.uri;
+    renderTotp(false, true);
+    document.getElementById("totp-code").focus();
+  } catch (err) {
+    toast(failText(err), "bad");
+  }
+});
+
+document.getElementById("totp-confirm").addEventListener("click", async () => {
+  const code = document.getElementById("totp-code").value.trim();
+  const error = document.getElementById("totp-error");
+  error.hidden = true;
+  try {
+    const done = await api("/api/totp/confirm", { method: "POST", body: JSON.stringify({ code }) });
+    renderTotp(true, false);
+    document.getElementById("totp-code").value = "";
+    // Резервные коды показываются ОДИН раз: сервер хранит только хеши,
+    // восстановить их нельзя — только перевыпустить.
+    const list = document.getElementById("totp-codes");
+    list.textContent = "";
+    (done.backup_codes || []).forEach((value) => {
+      const li = document.createElement("li");
+      li.textContent = value;
+      list.appendChild(li);
+    });
+    totpBackup.hidden = false;
+    toast(t("totp_enabled_toast"), "ok");
+  } catch (err) {
+    error.hidden = false;
+    error.textContent = (err && err.status === 401) ? t("err_bad_totp_code") : failText(err);
+  }
+});
+
+document.getElementById("totp-disable").addEventListener("click", async () => {
+  const code = document.getElementById("totp-disable-code").value.trim();
+  const error = document.getElementById("totp-error2");
+  error.hidden = true;
+  try {
+    await api("/api/totp/disable", { method: "POST", body: JSON.stringify({ code }) });
+    document.getElementById("totp-disable-code").value = "";
+    renderTotp(false, false);
+    toast(t("totp_disabled_toast"), "ok");
+  } catch (err) {
+    error.hidden = false;
+    error.textContent = (err && err.status === 401) ? t("err_bad_totp_code") : failText(err);
+  }
+});
 
 credForm.addEventListener("submit", async (e) => {
   e.preventDefault();

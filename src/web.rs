@@ -53,6 +53,36 @@ mod tests {
 
     /// Инварианты вкладок MVP: поиск/автоподбор/действия/статус не должны
     /// потеряться при будущих правках страницы.
+    /// Второй фактор в морде: поле кода на входе и панель в «Настройках».
+    /// Бэкенд уже требует код — UI без этих хуков запирал бы владельца.
+    #[test]
+    fn index_page_totp_guards() {
+        assert!(
+            INDEX.contains("id=\"auth-code\""),
+            "поле кода на входе должно быть"
+        );
+        assert!(
+            INDEX.contains("err.code === \"totp_required\""),
+            "второй шаг включается только по ответу сервера"
+        );
+        assert!(
+            INDEX.contains("/api/totp/init") && INDEX.contains("/api/totp/confirm"),
+            "включение и подтверждение должны жить в «Настройках»"
+        );
+        assert!(
+            INDEX.contains("/api/totp/disable") && INDEX.contains("id=\"totp-disable-code\""),
+            "снятие требует код — без поля это был бы обход 2FA"
+        );
+        assert!(
+            INDEX.contains("id=\"totp-codes\""),
+            "резервные коды показываются один раз — список обязателен"
+        );
+        assert!(
+            INDEX.contains("totp_backup_note"),
+            "предупреждение, что сервер хранит только хеши"
+        );
+    }
+
     #[test]
     fn index_page_tabs_and_actions_guards() {
         assert!(
