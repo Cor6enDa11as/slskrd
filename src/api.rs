@@ -1182,16 +1182,18 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
         }
     }
     // Счётчики webhook'ов: «доходит ли событие» — вопрос, на который до сих
-    // пор отвечал только журнал приёмника.
+    // пор отвечал только журнал приёмника. Пишем напрямую: `gauge`-замыкание
+    // держит `&mut text`, а после блока MCP с прямыми push_str оно уже не
+    // компилируется (двойное заимствование).
     let (webhook_deliveries, webhook_failures) = state.engine.state.webhooks.counters();
-    gauge(
-        "slskrd_webhook_deliveries_total",
-        webhook_deliveries.to_string(),
-    );
-    gauge(
-        "slskrd_webhook_failures_total",
-        webhook_failures.to_string(),
-    );
+    text.push_str("# TYPE slskrd_webhook_deliveries_total gauge\n");
+    text.push_str(&format!(
+        "slskrd_webhook_deliveries_total {webhook_deliveries}\n"
+    ));
+    text.push_str("# TYPE slskrd_webhook_failures_total gauge\n");
+    text.push_str(&format!(
+        "slskrd_webhook_failures_total {webhook_failures}\n"
+    ));
     text.push_str("# TYPE slskrd_downloads_by_status gauge\n");
     for (status, n) in counts {
         text.push_str(&format!(
