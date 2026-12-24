@@ -3660,7 +3660,7 @@ fn dispatch_webhooks(
                             // Линейный бэкофф: приёмник мог перезапускаться, а
                             // повтор через 200 мс дешевле потерянного события.
                             // Потолок 2 с — поток не должен висеть минутами.
-                            let delay = 200u64.saturating_mul(u64::from(attempt)).min(2_000);
+                            let delay = 200u64.saturating_mul(attempt as u64).min(2_000);
                             std::thread::sleep(std::time::Duration::from_millis(delay));
                         }
                     }
