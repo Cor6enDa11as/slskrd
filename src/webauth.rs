@@ -1054,6 +1054,16 @@ fn new_session(inner: &mut Inner) -> String {
     id
 }
 
+/// argon2id-хеш известного пароля для теста обратной совместимости файла.
+#[cfg(test)]
+fn legacy_password_hash() -> String {
+    let salt = SaltString::encode_b64(b"legacy-salt-0123").unwrap();
+    Argon2::default()
+        .hash_password(b"secret", &salt)
+        .unwrap()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1528,14 +1538,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&fresh).ok();
     }
-}
-
-/// argon2id-хеш известного пароля для теста обратной совместимости файла.
-#[cfg(test)]
-fn legacy_password_hash() -> String {
-    let salt = SaltString::encode_b64(b"legacy-salt-0123").unwrap();
-    Argon2::default()
-        .hash_password(b"secret", &salt)
-        .unwrap()
-        .to_string()
 }

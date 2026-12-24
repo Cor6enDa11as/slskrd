@@ -18,6 +18,7 @@ compile_error!(
 mod api;
 #[allow(dead_code)]
 mod audio;
+#[allow(dead_code)]
 mod totp;
 mod track;
 mod web;
