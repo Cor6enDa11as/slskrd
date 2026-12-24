@@ -1677,4 +1677,95 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&fresh).ok();
     }
+
+    /// Опечатка в пароле не должна сжигать резервный код (ревью bc86dc8, 3).
+    #[test]
+    fn wrong_password_does_not_burn_a_backup_code() {
+        let dir = temp_dir("totp-burn-guard");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let (secret, _) = auth.init_totp("newpassword1").unwrap();
+        let now = now_seconds();
+        let secret_bytes = totp::base32_decode(&secret).unwrap();
+        let backups = auth
+            .confirm_totp(&totp::totp_at(&secret_bytes, now, totp::DIGITS), now, None)
+            .unwrap();
+
+        assert_eq!(
+            auth.login(None, "dima", "wrong", Some(backups[4].as_str()))
+                .unwrap_err(),
+            LoginError::BadCredentials
+        );
+        // Тот же код с верным паролем обязан ещё работать.
+        assert!(
+            auth.login(None, "dima", "newpassword1", Some(backups[4].as_str()))
+                .is_ok(),
+            "код не должен сгорать от опечатки в пароле"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Постановка фактора требует текущий пароль (ревью bc86dc8, 5):
+    /// украденная cookie не должна привязать к себе новый второй фактор.
+    #[test]
+    fn enabling_totp_requires_the_current_password() {
+        let dir = temp_dir("totp-enable-gate");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        assert_eq!(auth.init_totp("wrong").unwrap_err(), TotpError::BadPassword);
+        assert!(!auth.totp_pending(), "неверный пароль ничего не выдаёт");
+        assert!(auth.init_totp("newpassword1").is_ok());
+        assert!(auth.totp_pending());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Повреждённый файл кред: операции фактора отказывают, а не пишут в него
+    /// по устаревшему снимку (ревью bc86dc8, 9).
+    #[test]
+    fn totp_operations_refuse_a_broken_credentials_file() {
+        let dir = temp_dir("totp-broken");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        std::fs::write(dir.join("web_auth.json"), b"{broken").unwrap();
+        assert!(matches!(
+            auth.init_totp("newpassword1"),
+            Err(TotpError::Storage(_))
+        ));
+        assert!(matches!(
+            auth.confirm_totp("123456", now_seconds(), None),
+            Err(TotpError::Storage(_))
+        ));
+        assert!(matches!(
+            auth.disable_totp("123456", now_seconds(), None),
+            Err(TotpError::Storage(_))
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Удаление файла кредов убивает cookie: секрет потерян — сессия тоже
+    /// (ревью bc86dc8, 10).
+    #[test]
+    fn deleting_the_credentials_file_ends_sessions() {
+        let dir = temp_dir("totp-lost-file");
+        let auth = WebAuth::load(dir.to_str().unwrap(), "", "").unwrap();
+        auth.change_credentials("admin", "dima", "newpassword1", None)
+            .unwrap();
+        let session = auth
+            .login(None, "dima", "newpassword1", None)
+            .expect("вход");
+        std::fs::remove_file(dir.join("web_auth.json")).unwrap();
+        // Следующий вход перечитывает файл и закрывает вход.
+        assert_eq!(
+            auth.login(None, "dima", "newpassword1", None).unwrap_err(),
+            LoginError::BadCredentials
+        );
+        assert!(
+            !auth.session_valid(&session),
+            "cookie не переживает потерю секрета"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
