@@ -57,6 +57,10 @@ struct Stored {
     /// argon2id-хеши резервных кодов. Открытым текстом не хранятся никогда.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     backup_codes: Vec<String>,
+    /// Последний ПРИНЯТЫЙ шаг TOTP: RFC 6238 §5.2 требует не принимать тот
+    /// же код второй раз. 0 — кода ещё не принимали.
+    #[serde(default)]
+    totp_last_step: u64,
 }
 
 /// Сколько резервных кодов выдаём при подтверждении второго фактора.
@@ -348,6 +352,7 @@ impl WebAuth {
             totp_secret: Some(base32.clone()),
             totp_pending: true,
             backup_codes: Vec::new(),
+            totp_last_step: 0,
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
         let uri = totp::otpauth_uri(&base32, &updated.username, "slskrd");
@@ -408,6 +413,7 @@ impl WebAuth {
             totp_secret: Some(base32),
             totp_pending: false,
             backup_codes: hashes,
+            totp_last_step: 0,
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
         inner.stored = Some(updated);
@@ -473,6 +479,7 @@ impl WebAuth {
             totp_secret: None,
             totp_pending: false,
             backup_codes: Vec::new(),
+            totp_last_step: 0,
         };
         self.persist(&updated).map_err(TotpError::Storage)?;
         inner.stored = Some(updated);
@@ -515,10 +522,23 @@ fn check_code(state: &TotpState, code: Option<&str>, now: u64) -> CodeCheck {
         Some(secret) => secret,
         None => return none,
     };
+    // ⛔ Пустой/короткий секрет (например `totp_secret: ""` в правленом
+    // файле) — это не «код известен всем», это сломанная запись: HMAC с
+    // пустым ключом вычислил бы любой.
+    if secret.len() < totp::SECRET_BYTES.min(16) {
+        return none;
+    }
+    // «123 456» с пробелом — тот же код: человек вводит его с телефона.
+    let digits: String = code.chars().filter(char::is_ascii_digit).collect();
+    let typed = if digits.chars().count() == totp::DIGITS as usize {
+        digits
+    } else {
+        code.to_owned()
+    };
     let step = now / totp::STEP_SECONDS;
     for candidate in [step, step.saturating_sub(1), step + 1] {
         let expected = totp::hotp(&secret, candidate, totp::DIGITS);
-        if constant_time_eq(expected.as_bytes(), code.as_bytes()) {
+        if constant_time_eq(expected.as_bytes(), typed.as_bytes()) {
             return CodeCheck {
                 ok: true,
                 step: Some(candidate),
@@ -557,7 +577,11 @@ fn commit_code_use(inner: &mut Inner, state: &TotpState, check: &CodeCheck) -> b
     if stored.totp_secret.as_deref() != Some(state.secret.as_str()) || stored.totp_pending {
         return false;
     }
-    if check.step.is_some() {
+    if let Some(step) = check.step {
+        if stored.totp_last_step >= step {
+            return false;
+        }
+        stored.totp_last_step = step;
         return true;
     }
     let Some(hash) = check.backup.as_deref() else {
@@ -724,11 +748,47 @@ impl WebAuth {
         Err(LoginError::BadCredentials)
     }
 
+    /// Пауза для адреса по неудачам второго фактора.
+    ///
+    /// ⛔ Без этого `disable` перебирается: 3 кода из 10^6 на запрос, при
+    /// тысяче запросов в секунду — минуты (ревью раунда 2, 2).
+    pub fn totp_blocked_for(&self, ip: Option<IpAddr>) -> Option<u64> {
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        let Ok(mut inner) = self.inner.lock() else {
+            return None;
+        };
+        prune_attempts(&mut inner, Instant::now());
+        blocked_for(&inner, key)
+    }
+
+    /// Учесть неудачу второго фактора: тот же счётчик и та же пауза, что у
+    /// пароля — админ не должен отличать «перебор пароля» от «перебор кода».
+    pub fn totp_failed(&self, ip: Option<IpAddr>) {
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        if let Ok(mut inner) = self.inner.lock() {
+            register_failure(&mut inner, key);
+        }
+    }
+
+    /// Успех второго фактора сбрасывает счётчик своего адреса.
+    pub fn totp_succeeded(&self, ip: Option<IpAddr>) {
+        let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.attempts.remove(&key);
+        }
+    }
+
     /// Валидна ли сессия; просроченные убираются по ходу проверки.
     pub fn session_valid(&self, id: &str) -> bool {
         let Ok(mut inner) = self.inner.lock() else {
             return false;
         };
+        // Без перечитывания украденная cookie жила до TTL даже после
+        // `reset-password` из другого процесса (ревью раунда 2, 7).
+        self.reload_if_changed(&mut inner);
+        if inner.broken.is_some() {
+            return false;
+        }
         inner
             .sessions
             .retain(|_, created| created.elapsed().as_secs() < SESSION_TTL_SECONDS);
@@ -804,6 +864,11 @@ impl WebAuth {
                 .as_ref()
                 .map(|stored| stored.backup_codes.clone())
                 .unwrap_or_default(),
+            // Смена пароля не должна обнулять защиту от повтора кода.
+            totp_last_step: previous
+                .as_ref()
+                .map(|stored| stored.totp_last_step)
+                .unwrap_or(0),
         };
         // Запись сериализуем отдельным мьютексом: два писателя (UI и
         // reset-password из другого процесса) не должны перетирать tmp-файлы,
@@ -1095,6 +1160,7 @@ pub fn reset_password_to_temp(state_dir: &str, username: &str) -> Result<String,
         totp_secret: None,
         totp_pending: false,
         backup_codes: Vec::new(),
+        totp_last_step: 0,
     };
     persist_to(&path, &stored)?;
     Ok(password)
