@@ -68,6 +68,11 @@
   `POST /api/v0/transfers/downloads/{user}` — 405 (soularr зовёт его через
   `slskd_api.transfers.enqueue`); формы ответа per-user листинга под подозрением. Осталось:
   Tubifarry и `aurral` не прогонялись.
+  **Прогон aurral (25.12, 0.12.1–0.12.2):** 12 из 12 нужных маршрутов отвечают 200/201/204;
+  не хватает четырёх, которые aurral молча обходит — `GET /api/v0/searches` (405),
+  `GET /api/v0/events` (404), `DELETE /transfers/downloads/all/completed` (404),
+  `PUT /api/v0/shares` (404); `GET /searches/{id}?includeResponses=true` не вкладывает
+  `responses`. Подробности — `docs/compat-matrix.md`.
 - ✅ **Снять O(n²)**: `put_download` пересчитывает семейство ретраев по обратному индексу рёбер
   (`RetryIndex`), а не проходом по всей истории: 10 000 записей = 95 мс (9.5 µs/запись, от длины истории
   не зависит), было 4000 = 20.8 с. Гейт в CI — `tests/queue_budget.rs` (стоимость записи не растёт;
