@@ -139,6 +139,20 @@ jobs:
       - name: Check all targets on MSRV
         run: cargo check --all-targets --locked
 
+  openapi:
+    name: OpenAPI drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Спека docs/openapi.json обязана перечислять ровно те (path, method),
+      # что объявлены в src/api.rs: новый маршрут без спеки — красный CI.
+      - name: Check spec against axum routes
+        run: python3 scripts/openapi-drift.py
+
   audit:
     name: cargo audit
     runs-on: ubuntu-24.04

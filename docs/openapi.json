@@ -1,0 +1,3499 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "slskrd",
+    "version": "0.11.0",
+    "description": "HTTP API демона slskrd: собственный API `/api/*` и slskd-совместимый слой `/api/v0/*`. Аутентификация — bearer-ключ, `X-API-Key` или cookie веб-сессии. Спека покрывает маршруты из `src/api.rs`; для маршрутов без стабильной схемы ответа схема честно оставлена пустой.",
+    "license": {
+      "name": "MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:5030",
+      "description": "Локальный демон по умолчанию"
+    }
+  ],
+  "tags": [
+    {
+      "name": "system",
+      "description": "Состояние, статистика, диагностика"
+    },
+    {
+      "name": "auth",
+      "description": "Вход и веб-сессия"
+    },
+    {
+      "name": "downloads",
+      "description": "Загрузки"
+    },
+    {
+      "name": "queue",
+      "description": "Очередь передач"
+    },
+    {
+      "name": "peers",
+      "description": "Репутация пиров"
+    },
+    {
+      "name": "search",
+      "description": "Поиск и каталоги пиров"
+    },
+    {
+      "name": "uploads",
+      "description": "Исходящие передачи"
+    },
+    {
+      "name": "admin",
+      "description": "Настройки, креды, 2FA, API-ключ"
+    },
+    {
+      "name": "v0",
+      "description": "slskd-совместимый слой"
+    },
+    {
+      "name": "web",
+      "description": "Веб-интерфейс"
+    }
+  ],
+  "security": [
+    {
+      "bearerAuth": []
+    },
+    {
+      "sessionCookie": []
+    }
+  ],
+  "paths": {
+    "/": {
+      "get": {
+        "operationId": "get",
+        "tags": [
+          "web"
+        ],
+        "summary": "Веб-интерфейс",
+        "description": "Одностраничная админ-панель. Отдаёт HTML, не JSON.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "HTML админ-панели",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "get_healthz",
+        "tags": [
+          "system"
+        ],
+        "summary": "Проверка живости",
+        "description": "Лёгкая проверка без обращения к Soulseek.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Демон отвечает",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/session": {
+      "get": {
+        "operationId": "get_api_session",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Состояние веб-сессии",
+        "description": "Возвращает `{authenticated, username, suggested_username, default_password, totp_enabled, totp_pending}`. Публичный: браузер вызывает его до входа.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Состояние сессии",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/login": {
+      "post": {
+        "operationId": "post_api_login",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Вход в веб-панель",
+        "description": "При успехе `204` и cookie `slskrd_session` (HttpOnly, SameSite=Strict). Обмена API-ключа на сессию нет. При включённом втором факторе нужен `code`.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string",
+                    "description": "TOTP-код или резервный код, если 2FA включён"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Сессия создана, выставлена cookie"
+          },
+          "401": {
+            "$ref": "#/components/responses/LoginFailed"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/logout": {
+      "post": {
+        "operationId": "post_api_logout",
+        "tags": [
+          "auth"
+        ],
+        "summary": "Выход из веб-панели",
+        "description": "Уничтожает сессию, если cookie предъявлена, и сбрасывает cookie. Всегда `204`.",
+        "security": [],
+        "responses": {
+          "204": {
+            "description": "Сессия завершена"
+          }
+        }
+      }
+    },
+    "/api/status": {
+      "get": {
+        "operationId": "get_api_status",
+        "tags": [
+          "system"
+        ],
+        "summary": "Состояние демона",
+        "description": "Версия, аптайм, счётчики загрузок, последняя ошибка и деградация персистентности.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/stats": {
+      "get": {
+        "operationId": "get_api_stats",
+        "tags": [
+          "system"
+        ],
+        "summary": "Счётчики",
+        "description": "Счётчики поисков, передач, байтов, пиров и слотов.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/mcp/calls": {
+      "get": {
+        "operationId": "get_api_mcp_calls",
+        "tags": [
+          "system"
+        ],
+        "summary": "Журнал вызовов MCP",
+        "description": "Последние вызовы MCP-адаптера и их исходы.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_mcp_calls",
+        "tags": [
+          "system"
+        ],
+        "summary": "Записать вызов MCP",
+        "description": "Принимает запись о вызове от MCP-адаптера.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Запись принята",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      }
+    },
+    "/api/webhooks": {
+      "get": {
+        "operationId": "get_api_webhooks",
+        "tags": [
+          "system"
+        ],
+        "summary": "Вебхуки",
+        "description": "Настроенные endpoints, попытки доставки, последние доставки и счётчики.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/diagnostics": {
+      "get": {
+        "operationId": "get_api_diagnostics",
+        "tags": [
+          "system"
+        ],
+        "summary": "Диагностика",
+        "description": "Отказы по кодам, свежие отказы, худшие пиры, состояние поиска/сессии/персистентности.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/config": {
+      "get": {
+        "operationId": "get_api_config",
+        "tags": [
+          "system"
+        ],
+        "summary": "Эффективная конфигурация",
+        "description": "Несекретная конфигурация процесса.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/metrics": {
+      "get": {
+        "operationId": "get_api_metrics",
+        "tags": [
+          "system"
+        ],
+        "summary": "Метрики Prometheus",
+        "description": "Текст в формате Prometheus exposition, не JSON.",
+        "responses": {
+          "200": {
+            "description": "Метрики в текстовом формате",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/downloads": {
+      "get": {
+        "operationId": "get_api_downloads",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Список загрузок",
+        "description": "Новые в конце: сортировка по `created_at`, затем по id.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000
+            },
+            "description": "Сколько последних записей вернуть"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Список записей загрузок",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DownloadRecord"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_downloads",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Заказать загрузку",
+        "description": "Заказывает один файл. Если `user` не задан, движок сам выбирает лучшего пира. Ответ `202` с `downloadId`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "remotePath"
+                ],
+                "properties": {
+                  "user": {
+                    "type": "string"
+                  },
+                  "remotePath": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "want_lossless": {
+                    "type": "boolean"
+                  },
+                  "attribs": {
+                    "type": "object",
+                    "description": "Аудио-атрибуты выбранного кандидата"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Загрузка принята",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "downloadId": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/downloads/cancel": {
+      "post": {
+        "operationId": "post_api_downloads_cancel",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Отменить загрузку по id в теле",
+        "description": "То же, что `DELETE /api/downloads/{id}`, но id передаётся в теле.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "id"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Исход отмены",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      }
+    },
+    "/api/downloads/delete": {
+      "post": {
+        "operationId": "post_api_downloads_delete",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Пакетное удаление записей",
+        "description": "Удаляет до 500 записей по `ids` либо все завершённые при `all: true`. `files` (по умолчанию true) удаляет и каталог загрузки.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "all": {
+                    "type": "boolean",
+                    "description": "Удалить все завершённые"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "succeeded",
+                      "failed",
+                      "cancelled"
+                    ]
+                  },
+                  "files": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Исходы по каждому id (`deleted`/`skipped`/`missing`/`failed`)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      }
+    },
+    "/api/downloads/{id}": {
+      "get": {
+        "operationId": "get_api_downloads_id",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Одна загрузка",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id записи загрузки"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Запись загрузки",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DownloadRecord"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_downloads_id",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Отменить загрузку",
+        "description": "Отменяет передачу. `?files=true` также удаляет каталог `download_dir/<id>`.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id записи загрузки"
+          },
+          {
+            "name": "files",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Удалить и файлы загрузки"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Исход отмены (`outcome`, в т.ч. `already_finished`)",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/downloads/{id}/retry": {
+      "post": {
+        "operationId": "post_api_downloads_id_retry",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Повторить загрузку",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id записи загрузки"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Повтор поставлен",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
+    },
+    "/api/downloads/{id}/pause": {
+      "post": {
+        "operationId": "post_api_downloads_id_pause",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Пауза загрузки",
+        "description": "`.part` сохраняется.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id записи загрузки"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Загрузка на паузе",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/downloads/{id}/resume": {
+      "post": {
+        "operationId": "post_api_downloads_id_resume",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Снять с паузы",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id записи загрузки"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Загрузка возвращена в очередь",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/downloads/{id}/priority": {
+      "post": {
+        "operationId": "post_api_downloads_id_priority",
+        "tags": [
+          "downloads"
+        ],
+        "summary": "Приоритет в очереди",
+        "description": "Чем выше приоритет, тем раньше начнётся передача.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id записи загрузки"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "priority"
+                ],
+                "properties": {
+                  "priority": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Приоритет изменён",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      }
+    },
+    "/api/queue": {
+      "get": {
+        "operationId": "get_api_queue",
+        "tags": [
+          "queue"
+        ],
+        "summary": "Очередь ожидания",
+        "description": "Ожидающие передачи в порядке FIFO внутри слоёв приоритета.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/queue/reorder": {
+      "post": {
+        "operationId": "post_api_queue_reorder",
+        "tags": [
+          "queue"
+        ],
+        "summary": "Переставить очередь",
+        "description": "Полный новый порядок ожидающих передач.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "ids"
+                ],
+                "properties": {
+                  "ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Новый порядок",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      }
+    },
+    "/api/peers": {
+      "get": {
+        "operationId": "get_api_peers",
+        "tags": [
+          "peers"
+        ],
+        "summary": "Репутация пиров",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Сколько пиров вернуть"
+          },
+          {
+            "name": "banned_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Только забаненные"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Список пиров",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/peers/{user}": {
+      "get": {
+        "operationId": "get_api_peers_user",
+        "tags": [
+          "peers"
+        ],
+        "summary": "Один пир",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Статистика пира",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/peers/{user}/ban": {
+      "post": {
+        "operationId": "post_api_peers_user_ban",
+        "tags": [
+          "peers"
+        ],
+        "summary": "Забанить пира",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Пир забанен",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_peers_user_ban",
+        "tags": [
+          "peers"
+        ],
+        "summary": "Разбанить пира",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Бан снят",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/searches": {
+      "post": {
+        "operationId": "post_api_searches",
+        "tags": [
+          "search"
+        ],
+        "summary": "Блокирующий поиск",
+        "description": "Ждёт ответы сети и возвращает отфильтрованный/обрезанный список. `retryable: true` при 503.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "query"
+                ],
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 50
+                  },
+                  "dedupe": {
+                    "type": "boolean",
+                    "description": "Отсечь дубли одного трека"
+                  },
+                  "lossless_only": {
+                    "type": "boolean"
+                  },
+                  "free_slot_only": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Хиты поиска",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/searches/stream": {
+      "get": {
+        "operationId": "get_api_searches_stream",
+        "tags": [
+          "search"
+        ],
+        "summary": "Живой поиск (SSE)",
+        "description": "Server-Sent Events: события `results`, затем `done`. Не более 4 одновременных потоков; сверх лимита — `429` с `Retry-After`.",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Поисковая строка"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Сколько хитов отдавать"
+          },
+          {
+            "name": "dedupe",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Отсечь дубли одного трека"
+          },
+          {
+            "name": "lossless_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Только lossless"
+          },
+          {
+            "name": "free_slot_only",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Только пиры со свободным слотом"
+          },
+          {
+            "name": "timeout_seconds",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "Таймаут поиска"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Поток SSE",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/fetch": {
+      "post": {
+        "operationId": "post_api_fetch",
+        "tags": [
+          "search"
+        ],
+        "summary": "Найти и скачать",
+        "description": "Поиск и заказ лучшего совпадения одним вызовом; при неуспехе в пределах `wait_seconds` возвращает id для опроса.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "query"
+                ],
+                "properties": {
+                  "query": {
+                    "type": "string"
+                  },
+                  "lossless": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "wait_seconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 30
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Результат подбора и заказа",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/users/{name}/folders": {
+      "get": {
+        "operationId": "get_api_users_name_folders",
+        "tags": [
+          "search"
+        ],
+        "summary": "Каталоги пира",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Начать с вложенного каталога"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Дерево/сводка каталогов",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/users/{name}/folders/contents": {
+      "get": {
+        "operationId": "get_api_users_name_folders_contents",
+        "tags": [
+          "search"
+        ],
+        "summary": "Файлы каталога пира",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          },
+          {
+            "name": "folder",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Каталог (точное написание)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Файлы каталога",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/users/{name}/folder-order": {
+      "post": {
+        "operationId": "post_api_users_name_folder_order",
+        "tags": [
+          "search"
+        ],
+        "summary": "Заказать каталог целиком",
+        "description": "Частичный успех не ошибка: ответ несёт счётчики и id созданных загрузок.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "folder"
+                ],
+                "properties": {
+                  "folder": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Счётчики заказа",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/uploads": {
+      "get": {
+        "operationId": "get_api_uploads",
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Исходящие передачи",
+        "description": "Кто качает у нас: позиции в очереди и скорость.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_uploads",
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Отменить исходящую передачу",
+        "parameters": [
+          {
+            "name": "username",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Кто качает"
+          },
+          {
+            "name": "filename",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя файла"
+          },
+          {
+            "name": "remove",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Удалить и запись"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Передача отменена",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        }
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "operationId": "get_api_settings",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Настройки (read-only)",
+        "description": "Версия, аптайм, логин Soulseek без пароля, пути, порты, флаг API-ключа.",
+        "responses": {
+          "200": {
+            "description": "Успешный ответ",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/credentials": {
+      "post": {
+        "operationId": "post_api_credentials",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Сменить логин/пароль панели",
+        "description": "Только веб-сессия; API-ключ получает `403 session_required`. Требует текущий пароль.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "current_password"
+                ],
+                "properties": {
+                  "current_password": {
+                    "type": "string"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "password": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Креды обновлены"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/SessionOnly"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          }
+        }
+      }
+    },
+    "/api/totp/init": {
+      "post": {
+        "operationId": "post_api_totp_init",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Начать включение 2FA",
+        "description": "Только сессия. Возвращает `{secret, uri}`; повторный вызов перевыдаёт секрет до подтверждения.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "current_password": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Секрет и otpauth-URI",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "secret": {
+                      "type": "string"
+                    },
+                    "uri": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedOrBadPassword"
+          },
+          "403": {
+            "$ref": "#/components/responses/SessionOnly"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/totp/confirm": {
+      "post": {
+        "operationId": "post_api_totp_confirm",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Подтвердить 2FA",
+        "description": "Привязывает секрет кодом и один раз показывает резервные коды.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "2FA включён; резервные коды",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "backup_codes": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedOrBadPassword"
+          },
+          "403": {
+            "$ref": "#/components/responses/SessionOnly"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/totp/disable": {
+      "post": {
+        "operationId": "post_api_totp_disable",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Выключить 2FA",
+        "description": "Нужен действующий TOTP- или резервный код.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "2FA выключен"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedOrBadPassword"
+          },
+          "403": {
+            "$ref": "#/components/responses/SessionOnly"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/apikey": {
+      "get": {
+        "operationId": "get_api_apikey",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Показать основной API-ключ",
+        "description": "Только веб-сессия: ключ нельзя получить другим ключом.",
+        "responses": {
+          "200": {
+            "description": "Основной ключ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "apiKey": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/SessionOnly"
+          }
+        }
+      }
+    },
+    "/api/apikey/rotate": {
+      "post": {
+        "operationId": "post_api_apikey_rotate",
+        "tags": [
+          "admin"
+        ],
+        "summary": "Ротировать основной API-ключ",
+        "description": "Выдаёт новый ключ и пишет его в `<state_dir>/api_token`; старый перестаёт работать. Только сессия.",
+        "responses": {
+          "200": {
+            "description": "Новый ключ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "apiKey": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/SessionOnly"
+          }
+        }
+      }
+    },
+    "/api/v0/session": {
+      "get": {
+        "operationId": "get_api_v0_session",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: сессия",
+        "description": "Клиент проверяет `loggedIn`; при авторизованном запросе всегда true.",
+        "responses": {
+          "200": {
+            "description": "Сессия slskd",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0Session"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v0/application": {
+      "get": {
+        "operationId": "get_api_v0_application",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: приложение и сервер",
+        "description": "Soulbeet читает `server.isConnected` и `server.isLoggedIn`.",
+        "responses": {
+          "200": {
+            "description": "Состояние приложения",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0Application"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v0/options": {
+      "get": {
+        "operationId": "get_api_v0_options",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: опции",
+        "description": "Клиент читает `transfers.download.retry.attempts` (>= 1) и `directories.downloads`.",
+        "responses": {
+          "200": {
+            "description": "Опции",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0Options"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v0/files/downloads/directories": {
+      "get": {
+        "operationId": "get_api_v0_files_downloads_directories",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: каталоги загрузок",
+        "description": "Листинг `v0_download_dir`. Несуществующий корень — пустой список, не ошибка.",
+        "parameters": [
+          {
+            "name": "recursive",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Обходить вложенные каталоги"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Каталоги",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/V0DirectoryEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "description": "Ошибка чтения корня",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v0/searches": {
+      "post": {
+        "operationId": "post_api_v0_searches",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: создать поиск",
+        "description": "Асинхронный поиск: сразу возвращает статус с `isComplete=false`, результаты — через `GET .../responses`. Поле `searchText` принимается также как `text`/`query`; serde-имя `search_text` тоже валидно. `searchTimeout` — миллисекунды.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "id от клиента; иначе UUID"
+                  },
+                  "searchText": {
+                    "type": "string",
+                    "description": "Поисковая строка (обязательна непустая)"
+                  },
+                  "searchTimeout": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Таймаут в миллисекундах"
+                  },
+                  "filterResponses": {
+                    "type": "boolean"
+                  },
+                  "minimum_peer_upload_speed": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Отсечь пиров медленнее (КиБ/с)"
+                  }
+                },
+                "required": [
+                  "searchText"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Поиск создан",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SlskdSearch"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          }
+        }
+      }
+    },
+    "/api/v0/searches/{id}": {
+      "get": {
+        "operationId": "get_api_v0_searches_id",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: статус поиска",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id поиска"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Статус поиска",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SlskdSearch"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "put": {
+        "operationId": "put_api_v0_searches_id",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: остановить поиск",
+        "description": "Помечает поиск отменённым; результаты придут, когда сетевой вызов движка вернётся.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id поиска"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Отмена запрошена"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v0_searches_id",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: удалить поиск",
+        "description": "Идемпотентно: `204` и для уже удалённого поиска.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id поиска"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Поиск удалён"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v0/searches/{id}/responses": {
+      "get": {
+        "operationId": "get_api_v0_searches_id_responses",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: ответы пиров",
+        "description": "Пока поиск идёт — пустой массив; после завершения — сгруппированные ответы пиров.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id поиска"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ответы пиров",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SlskdSearchResponse"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v0/transfers/downloads": {
+      "get": {
+        "operationId": "get_api_v0_transfers_downloads",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: все загрузки",
+        "description": "Все передачи, сгруппированные по пиру и каталогу.",
+        "responses": {
+          "200": {
+            "description": "Группы передач",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SlskdTransferGroup"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
+    "/api/v0/transfers/downloads/batches": {
+      "post": {
+        "operationId": "post_api_v0_transfers_downloads_batches",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: заказать батч",
+        "description": "Идемпотентность по `id` клиента: повтор даёт `409`. Коды: `201` — все файлы приняты, `207` — часть, `200` — ни один. Разрешено ключу `read_only`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "files",
+                  "options"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "id батча от клиента; иначе UUID"
+                  },
+                  "username": {
+                    "type": "string"
+                  },
+                  "files": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/SlskdBatchFile"
+                    }
+                  },
+                  "options": {
+                    "$ref": "#/components/schemas/SlskdBatchOptions"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Все файлы приняты",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0BatchResponse"
+                }
+              }
+            }
+          },
+          "207": {
+            "description": "Часть файлов принята",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0BatchResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Ни один файл не принят",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0BatchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/UnprocessableEntity"
+          },
+          "500": {
+            "description": "`options` отсутствует (поведение slskd)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v0/transfers/downloads/{user}": {
+      "get": {
+        "operationId": "get_api_v0_transfers_downloads_user",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: загрузки одного пира",
+        "description": "`404`, если у пира нет ни одной передачи.",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Группы передач пира",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SlskdTransferGroup"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v0/transfers/downloads/{user}/{id}": {
+      "get": {
+        "operationId": "get_api_v0_transfers_downloads_user_id",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: одна передача",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id передачи"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Передача",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SlskdTransferFile"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v0_transfers_downloads_user_id",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: отменить передачу",
+        "description": "Отменяет активную передачу; `remove=true` удаляет и запись (принятый файл в стейджинге не трогается).",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id передачи"
+          },
+          {
+            "name": "remove",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "description": "Удалить запись передачи"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Отменено"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v0/transfers/downloads/{user}/{id}/position": {
+      "get": {
+        "operationId": "get_api_v0_transfers_downloads_user_id_position",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: место в очереди пира",
+        "description": "Голое целое; `404`, если место неизвестно или передача не найдена.",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id передачи"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Место в очереди",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    },
+    "/api/v0/users/{name}/status": {
+      "get": {
+        "operationId": "get_api_v0_users_name_status",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: присутствие пира",
+        "description": "`404` для забаненного пира (slskd так сообщает о блокировке). При таймауте сети — `Online`.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Присутствие",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "presence"
+                  ],
+                  "properties": {
+                    "presence": {
+                      "type": "string",
+                      "enum": [
+                        "Online",
+                        "Away",
+                        "Offline"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Основной API-ключ или ключ из `[api_keys.*]`; эквивалент заголовка `X-API-Key`."
+      },
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "slskrd_session",
+        "description": "Cookie веб-сессии из `POST /api/login` (HttpOnly, SameSite=Strict). Даёт права администратора, но не проходит session-only проверки для смены кредов и управления ключом."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "Человекочитаемый текст"
+          },
+          "code": {
+            "type": "string",
+            "description": "Машинный код ошибки"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DownloadRecord": {
+        "type": "object",
+        "description": "Запись загрузки движка; точный набор полей не стабилизирован в этом PR.",
+        "additionalProperties": true
+      },
+      "V0Session": {
+        "type": "object",
+        "required": [
+          "id",
+          "loggedIn",
+          "isLoggedIn",
+          "username",
+          "address",
+          "port",
+          "avatar",
+          "isAdmin",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "id сессии процесса"
+          },
+          "loggedIn": {
+            "type": "boolean"
+          },
+          "isLoggedIn": {
+            "type": "boolean"
+          },
+          "username": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer"
+          },
+          "avatar": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isAdmin": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "string",
+            "description": "Версия slskrd"
+          }
+        }
+      },
+      "V0Application": {
+        "type": "object",
+        "required": [
+          "application",
+          "server",
+          "shares",
+          "system"
+        ],
+        "properties": {
+          "application": {
+            "type": "object",
+            "required": [
+              "version"
+            ],
+            "properties": {
+              "version": {
+                "type": "string"
+              }
+            }
+          },
+          "server": {
+            "type": "object",
+            "required": [
+              "address",
+              "ipEndPoint",
+              "state",
+              "username",
+              "isConnected",
+              "isLoggedIn",
+              "isTransitioning"
+            ],
+            "properties": {
+              "address": {
+                "type": "string"
+              },
+              "ipEndPoint": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              },
+              "isConnected": {
+                "type": "boolean"
+              },
+              "isLoggedIn": {
+                "type": "boolean"
+              },
+              "isTransitioning": {
+                "type": "boolean"
+              }
+            }
+          },
+          "shares": {
+            "type": "object"
+          },
+          "system": {
+            "type": "object",
+            "required": [
+              "version"
+            ],
+            "properties": {
+              "version": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "V0Options": {
+        "type": "object",
+        "required": [
+          "directories",
+          "transfers",
+          "network"
+        ],
+        "properties": {
+          "directories": {
+            "type": "object",
+            "required": [
+              "downloads",
+              "incomplete"
+            ],
+            "properties": {
+              "downloads": {
+                "type": "string"
+              },
+              "incomplete": {
+                "type": "string"
+              }
+            }
+          },
+          "transfers": {
+            "type": "object",
+            "required": [
+              "download",
+              "upload"
+            ],
+            "properties": {
+              "download": {
+                "type": "object",
+                "required": [
+                  "retry",
+                  "destination"
+                ],
+                "properties": {
+                  "retry": {
+                    "type": "object",
+                    "required": [
+                      "attempts"
+                    ],
+                    "properties": {
+                      "attempts": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  },
+                  "destination": {
+                    "type": "string"
+                  }
+                }
+              },
+              "upload": {
+                "type": "object"
+              }
+            }
+          },
+          "network": {
+            "type": "object",
+            "required": [
+              "server",
+              "listenPort"
+            ],
+            "properties": {
+              "server": {
+                "type": "string"
+              },
+              "listenPort": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      },
+      "V0DirectoryEntry": {
+        "type": "object",
+        "required": [
+          "name",
+          "fullName"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "fullName": {
+            "type": "string"
+          }
+        }
+      },
+      "SlskdSearchFile": {
+        "type": "object",
+        "required": [
+          "filename",
+          "size",
+          "bitRate",
+          "length",
+          "sampleRate",
+          "bitDepth",
+          "extension",
+          "isVariableBitRate"
+        ],
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bitRate": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "length": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sampleRate": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bitDepth": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "extension": {
+            "type": "string",
+            "description": "Из расширения имени"
+          },
+          "isVariableBitRate": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SlskdSearchResponse": {
+        "type": "object",
+        "required": [
+          "username",
+          "files",
+          "hasFreeUploadSlot",
+          "uploadSpeed",
+          "queueLength",
+          "lockedFileCount"
+        ],
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SlskdSearchFile"
+            }
+          },
+          "hasFreeUploadSlot": {
+            "type": "boolean"
+          },
+          "uploadSpeed": {
+            "type": "integer",
+            "description": "Максимальная скорость пира"
+          },
+          "queueLength": {
+            "type": "integer"
+          },
+          "lockedFileCount": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "SlskdSearch": {
+        "type": "object",
+        "required": [
+          "id",
+          "searchText",
+          "state",
+          "isComplete",
+          "responseCount",
+          "fileCount",
+          "createdAt",
+          "startedAt",
+          "endedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "searchText": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "InProgress",
+              "Completed, TimedOut",
+              "Completed, Cancelled",
+              "Completed, Errored"
+            ]
+          },
+          "isComplete": {
+            "type": "boolean"
+          },
+          "responseCount": {
+            "type": "integer"
+          },
+          "fileCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "SlskdTransferFile": {
+        "type": "object",
+        "required": [
+          "id",
+          "batchId",
+          "username",
+          "direction",
+          "filename",
+          "size",
+          "state",
+          "requestedAt",
+          "enqueuedAt",
+          "startedAt",
+          "endedAt",
+          "bytesTransferred",
+          "averageSpeed",
+          "elapsedTime",
+          "percentComplete",
+          "remainingTime",
+          "exception",
+          "attempts",
+          "placeInQueue",
+          "removed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "batchId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": "string"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "Download"
+            ]
+          },
+          "filename": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string",
+            "description": "Флаги slskd через запятую: `Queued, Remotely`, `InProgress`, `Paused`, `Completed, Succeeded`, `Completed, Errored`, `Completed, Cancelled`"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "enqueuedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bytesTransferred": {
+            "type": "integer"
+          },
+          "averageSpeed": {
+            "type": "number"
+          },
+          "elapsedTime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "percentComplete": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "remainingTime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exception": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "placeInQueue": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "removed": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SlskdTransferDirectory": {
+        "type": "object",
+        "required": [
+          "directory",
+          "files"
+        ],
+        "properties": {
+          "directory": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SlskdTransferFile"
+            }
+          }
+        }
+      },
+      "SlskdTransferGroup": {
+        "type": "object",
+        "required": [
+          "username",
+          "directories"
+        ],
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "directories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SlskdTransferDirectory"
+            }
+          }
+        }
+      },
+      "SlskdBatchFile": {
+        "type": "object",
+        "required": [
+          "filename"
+        ],
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          }
+        }
+      },
+      "SlskdBatchOptions": {
+        "type": "object",
+        "required": [
+          "destination"
+        ],
+        "properties": {
+          "destination": {
+            "type": "string",
+            "description": "Относительный путь под v0_download_dir"
+          }
+        }
+      },
+      "V0BatchResponse": {
+        "type": "object",
+        "required": [
+          "batch",
+          "failures"
+        ],
+        "properties": {
+          "batch": {
+            "type": "object",
+            "required": [
+              "id",
+              "username",
+              "transfers"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              },
+              "transfers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "filename"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "filename": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "failures": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "filename",
+                "message"
+              ],
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Нет или неверный credential",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Роль ключа или правило сессии запрещают действие",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "SessionOnly": {
+        "description": "Действие доступно только из веб-сессии",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "LoginFailed": {
+        "description": "Неверная пара логин/пароль (`bad_credentials`) или требуется код 2FA (`totp_required`)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UnauthorizedOrBadPassword": {
+        "description": "Нет сессии/токена или неверный текущий пароль",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "BadRequest": {
+        "description": "Ошибка валидации",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Неизвестный id, пир или передача",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Conflict": {
+        "description": "Конфликт состояния или уже существующий id",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "UnprocessableEntity": {
+        "description": "Тело не разбирается как JSON",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "TooManyRequests": {
+        "description": "Слишком много запросов; см. Retry-After",
+        "headers": {
+          "Retry-After": {
+            "description": "Секунды до повтора",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {}
+          }
+        }
+      },
+      "ServiceUnavailable": {
+        "description": "Повторяемый отказ сети или персистентности (`retryable: true`)",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}
