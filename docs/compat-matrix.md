@@ -102,6 +102,19 @@ services:
 * Downloads were ordered with `destination = compat-test` so the run could not touch the
   library.
 
+### `remove=true` leaves succeeded files in place (deliberate)
+
+`DELETE /api/v0/transfers/downloads/{user}/{id}?remove=true` removes the transfer record and,
+for unfinished transfers, the partial files. A transfer that already **succeeded** keeps its
+file in the staging directory — the code says so on purpose
+(`src/api.rs`, `v0_cancel_download`): the client owns the staging volume and the deletion is
+its job. Verified during the cleanup of this run: ten `succeeded` records were deleted with
+`files: true`, the records disappeared, and the files stayed on disk.
+
+If a consumer relies on slskd removing finished files through this call, it will leak disk
+space. Decide before calling: either delete the file yourself, or use the file's path from
+`GET /api/v0/transfers/downloads`.
+
 ## Limitations of this run
 
 - **One consumer.** soularr only. Tubifarry (Lidarr plugin) and `aurral` are not covered yet.
