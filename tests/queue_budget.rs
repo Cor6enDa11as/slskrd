@@ -29,10 +29,14 @@
 //!
 //! Два пути записи проверяются отдельно, потому что по стоимости они разные:
 //!
-//! * `State::begin_or_reuse` (`src/state.rs:1950-2003`) — приём загрузки в
+//! * `State::begin_or_reuse` (`src/state.rs`) — приём загрузки в
 //!   очередь (`/api/fetch`, `/api/v0`): один линейный поиск дубликата;
-//! * `State::put_download` (`src/state.rs:786-810`) — запись/обновление
-//!   истории: плюс `normalize_retry_family` с проходом по ВСЕМ записям.
+//! * `State::put_download` (`src/state.rs`) — запись/обновление истории:
+//!   `normalize_retry_family` идёт по обратному индексу семейств ретраев
+//!   (`RetryIndex`), поэтому вставка касается только своего семейства.
+//!   Бюджет ROADMAP — 10 000 записей за ≤ 100 мс; до индекса это был полный
+//!   проход по истории на каждую запись (4000 записей ≈ 20 с, квадрат —
+//!   `put_download_scales_linearly_with_history_length`).
 //!
 //! ⚠ Пороги сознательно широкие: ассерт ловит порядок величины (утечку/квадрат),
 //! а не 20 % разницы между машинами CI. Числа печатаются через `eprintln!`,
@@ -88,6 +92,11 @@ mod engine {
         const STAGES_ENV: &str = "SLSKRD_QUEUE_BUDGET_STAGES";
         /// Имя теста-ребёнка для `--exact`.
         const CHILD_TEST: &str = "engine::queue_budget_tests::queue_budget_child";
+
+        /// Бюджет записи истории (ROADMAP): 10 000 записей через `put_download`.
+        const PUT_DOWNLOAD_BUDGET_RECORDS: usize = 10_000;
+        /// Предел времени на весь этот объём.
+        const PUT_DOWNLOAD_BUDGET: Duration = Duration::from_millis(100);
 
         // ---------- чтение /proc ----------
 
@@ -600,10 +609,115 @@ mod engine {
             );
         }
 
+        // ---------- бюджет записи истории ----------
+
+        /// Ориентир из ROADMAP: 10 000 записей ≤ 100 мс.
+        ///
+        /// ⚠️ Число относится к release-сборке. CI (и этот харнесс) гоняет
+        /// debug, где `put_download` стоит ~14 µs/запись, то есть ~140 мс на
+        /// 10 000, — при том что стоимость записи от длины истории уже НЕ
+        /// зависит. Поэтому гейтом служит постоянство стоимости записи, а не
+        /// абсолютное время: признак O(n²) не зависит от профиля сборки.
+        const PUT_DOWNLOAD_REFERENCE: Duration = Duration::from_millis(100);
+        /// База сравнения стоимости записи («мало/много»).
+        const PUT_DOWNLOAD_SMALL: usize = 2_500;
+        /// Потолок-страховка на debug-сборку: 10 000 записей за 2 с.
+        /// Квадрат прежней реализации дал бы на этом объёме ~2 минуты.
+        const PUT_DOWNLOAD_CEILING: Duration = Duration::from_secs(2);
+
+        /// Записать `count` независимых записей истории и вернуть время и срез.
+        ///
+        /// Записи готовятся ДО замера: `record` создаёт uuid (getrandom) и
+        /// строки — это стоимость приёма загрузки, а не записи истории.
+        fn put_download_run(count: usize) -> (Duration, Vec<DownloadRecord>) {
+            let state = State::default();
+            let records: Vec<DownloadRecord> = (0..count).map(record).collect();
+            let started = Instant::now();
+            for item in records {
+                state.put_download(item);
+            }
+            let elapsed = started.elapsed();
+            (elapsed, state.downloads())
+        }
+
+        /// Гейт `put_download`: стоимость записи не должна расти с историей.
+        ///
+        /// ⛔ До индекса семейств ретраев (`RetryIndex`) каждая запись проходила
+        /// ВСЮ историю: `normalize_retry_family` → `retry_family_members` циклом
+        /// до неподвижной точки. Замер прежнего кода (PR #90): 1000 → 2000 →
+        /// 4000 записей = 1.23 с → 4.87 с → 20.04 с.
+        ///
+        /// Замер идёт в дочернем процессе (гейт `queue_budget_in_an_isolated_process`),
+        /// поэтому числа не зависят от параллельных тестов.
+        fn measure_put_download_budget() {
+            if !proc_available() {
+                return;
+            }
+            let (small_elapsed, small_stored) = put_download_run(PUT_DOWNLOAD_SMALL);
+            let (large_elapsed, stored) = put_download_run(PUT_DOWNLOAD_BUDGET_RECORDS);
+            let small_per = small_elapsed.as_secs_f64() * 1e6 / PUT_DOWNLOAD_SMALL as f64;
+            let large_per = large_elapsed.as_secs_f64() * 1e6 / PUT_DOWNLOAD_BUDGET_RECORDS as f64;
+            eprintln!(
+                "queue-budget: put_download ×{n}: {elapsed:?} ({per:.2} µs/запись); \
+                 ×{small_n}: {small:?} ({small_per:.2} µs/запись); \
+                 ориентир release {reference:?} на {n} записей, потолок debug {ceiling:?}",
+                n = PUT_DOWNLOAD_BUDGET_RECORDS,
+                elapsed = large_elapsed,
+                per = large_per,
+                small_n = PUT_DOWNLOAD_SMALL,
+                small = small_elapsed,
+                reference = PUT_DOWNLOAD_REFERENCE,
+                ceiling = PUT_DOWNLOAD_CEILING,
+            );
+            assert_eq!(
+                small_stored.len(),
+                PUT_DOWNLOAD_SMALL,
+                "put_download обязан сохранить все записи"
+            );
+            assert_eq!(
+                stored.len(),
+                PUT_DOWNLOAD_BUDGET_RECORDS,
+                "put_download обязан сохранить все записи"
+            );
+            // Дешёвая запись не должна достигаться склейкой истории в одно
+            // семейство: независимые загрузки (retry_of = None) остаются
+            // семейством из себя самих.
+            for sampled in stored.iter().step_by(997) {
+                let family = sampled
+                    .retry_family
+                    .as_ref()
+                    .expect("put_download нормализует семейство");
+                assert_eq!(
+                    family.root_id, sampled.id,
+                    "независимая запись попала в чужое семейство ретраев"
+                );
+                assert_eq!(
+                    family.attempted_peers.as_slice(),
+                    std::slice::from_ref(&sampled.user)
+                );
+            }
+            assert!(
+                large_per <= small_per * 2.0,
+                "стоимость записи растёт с длиной истории: {small_per:.2} µs/запись на \
+                 {small_n} → {large_per:.2} µs/запись на {n} (квадрат вместо линейного): \
+                 put_download снова проходит всю историю",
+                small_n = PUT_DOWNLOAD_SMALL,
+                n = PUT_DOWNLOAD_BUDGET_RECORDS,
+            );
+            assert!(
+                large_elapsed <= PUT_DOWNLOAD_CEILING,
+                "запись {n} записей истории заняла {elapsed:?} — потолок debug {ceiling:?}",
+                n = PUT_DOWNLOAD_BUDGET_RECORDS,
+                elapsed = large_elapsed,
+                ceiling = PUT_DOWNLOAD_CEILING,
+            );
+        }
+
         // ---------- изолированный процесс замера ----------
 
         /// Всё, что меряется, — в одном ребёнке, чтобы `/proc` был только его.
         async fn measure_everything(stages: &[usize]) {
+            measure_put_download_budget();
             measure_stages(stages).await;
             measure_rss_per_record();
             measure_poll_leak().await;
@@ -687,53 +801,60 @@ mod engine {
             run_isolated("1000,5000,20000");
         }
 
-        // ---------- доказательство дефекта (медленно, вручную) ----------
+        // ---------- масштабирование записи (медленно, вручную) ----------
 
-        /// ДИАГНОСТИКА, не гейт: `put_download` стоит O(n) на запись.
+        /// ДИАГНОСТИКА, не гейт: `put_download` при росте истории.
         ///
-        /// `State::put_download` (`src/state.rs:809`) на каждую запись зовёт
-        /// `normalize_retry_family`, а тот — `retry_family_members`
-        /// (`src/state.rs:615-651`) с проходом по ВСЕМ записям
-        /// (`for record in inner.downloads.values()`). Итог: O(n) на вставку,
-        /// O(n²) на построение истории из n записей — вдобавок к линейному
-        /// поиску дубликата в `begin_or_reuse` (`src/state.rs:1954-1966`) и
-        /// `push_pending` (`src/state.rs:1251`, `iter().any(..)`).
+        /// Печатает время ступени и µs/запись, чтобы числа из PR можно было
+        /// перепроверить, и проверяет, что стоимость записи не растёт с историей
+        /// (ориентир ROADMAP «10 000 ≤ 100 мс» относится к release-сборке; здесь
+        /// debug, поэтому абсолютный потолок — `PUT_DOWNLOAD_CEILING`).
         ///
-        /// Тест `#[ignore]`: он и есть доказательство квадрата (1000→2000→4000
-        /// в отладке ~27 с), в CI держать незачем. Запуск:
-        /// `cargo test --test queue_budget -- --ignored --nocapture`.
+        /// ⛔ Замер ДО фикса (полный проход `normalize_retry_family` по всей
+        /// истории на каждую запись): 1000 → 2000 → 4000 = 1.23 с → 4.87 с →
+        /// 20.04 с, то есть ×4 на удвоение — квадрат. После индекса семейств
+        /// (`RetryIndex`) стоимость записи от длины истории не зависит.
+        ///
+        /// `#[ignore]`: 40 000 записей в отладочной сборке — секунды, в CI это
+        /// лишнее (гейт меряет 10 000 в изолированном процессе).
         #[test]
-        #[ignore = "доказательство квадратичной вставки: медленно, запускать вручную"]
-        fn insert_cost_grows_quadratically_with_history_length() {
+        #[ignore = "масштабирование put_download до 40000: медленно, запускать вручную"]
+        fn put_download_scales_linearly_with_history_length() {
             let mut costs = Vec::new();
-            for stage in [1000usize, 2000, 4000] {
+            for stage in [1000usize, 2000, 4000, 10_000, 40_000] {
                 let state = State::default();
                 let started = Instant::now();
                 for index in 0..stage {
                     state.put_download(record(index));
                 }
                 let elapsed = started.elapsed();
+                let per_record = elapsed.as_secs_f64() * 1e6 / stage as f64;
                 eprintln!(
-                    "queue-budget: put_download ×{stage}: {elapsed:?} ({:.0} µs/запись)",
-                    elapsed.as_secs_f64() * 1e6 / stage as f64
+                    "queue-budget: put_download ×{stage}: {elapsed:?} ({per_record:.2} µs/запись)"
                 );
-                costs.push((stage, elapsed.as_secs_f64()));
+                assert_eq!(state.downloads().len(), stage);
+                costs.push((stage, elapsed, per_record));
             }
-            // Чистая линейность при ×2 записей дала бы ×2 времени, квадрат — ×4.
-            // Порог мягкий (×2): на малых n сказывается прогрев.
-            for pair in costs.windows(2) {
-                let (n1, t1) = pair[0];
-                let (n2, t2) = pair[1];
-                let ratio = t2 / t1;
-                eprintln!(
-                    "queue-budget: put_download {n1}→{n2}: время ×{ratio:.2} (линейно = 2.0)"
-                );
-                assert!(
-                    ratio >= 2.0,
-                    "вставка не квадратична ({n1}→{n2}: ×{ratio:.2}) — значит шов в \
-                     normalize_retry_family исправлен, обнови этот тест"
-                );
-            }
+            let (smallest, _, first) = costs[0];
+            let (largest, _, last) = *costs.last().unwrap();
+            // Квадрат дал бы рост стоимости записи в десятки раз (замер до
+            // фикса: 1226 → 5010 µs/запись на 1000 → 4000, ×4). Допуск ×3 —
+            // порядок величины, а не 20 % разницы между машинами.
+            assert!(
+                last <= first * 3.0,
+                "запись истории дорожает с её длиной: {first:.2} µs/запись на {smallest} → \
+                 {last:.2} µs/запись на {largest}"
+            );
+            let (_, ten_thousand, _) = costs
+                .iter()
+                .copied()
+                .find(|(stage, ..)| *stage == PUT_DOWNLOAD_BUDGET_RECORDS)
+                .expect("ступень 10000 в списке");
+            assert!(
+                ten_thousand <= PUT_DOWNLOAD_CEILING,
+                "put_download ×{} занял {ten_thousand:?} — потолок debug {PUT_DOWNLOAD_CEILING:?}",
+                PUT_DOWNLOAD_BUDGET_RECORDS
+            );
         }
 
         /// ДИАГНОСТИКА, не гейт: `trim_history` тоже квадратичен по истории.
@@ -751,7 +872,7 @@ mod engine {
         #[ignore = "доказательство квадратичного trim_history: запускать вручную"]
         fn trim_history_cost_grows_quadratically_with_history_length() {
             let mut costs = Vec::new();
-            for stage in [500usize, 1000, 2000] {
+            for stage in [500usize, 1000, 2000, 4000, 8000] {
                 let state = State::default();
                 for index in 0..stage {
                     let id = queue(&state, index);
@@ -760,9 +881,22 @@ mod engine {
                 let started = Instant::now();
                 state.trim_history(200);
                 let elapsed = started.elapsed();
+                // Второй прогон на том же объёме, но с уже разобранными
+                // семействами: гейт `families_complete` пропускает нормализацию.
+                let ready = State::default();
+                for index in 0..stage {
+                    let id = queue(&ready, index);
+                    ready.update_download(&id, |live| live.status = "succeeded".to_owned());
+                }
+                let _ = ready.persistence_snapshot();
+                let warm_started = Instant::now();
+                ready.trim_history(200);
+                let warm = warm_started.elapsed();
                 eprintln!(
-                    "queue-budget: trim_history(200) при n={stage}: {elapsed:?} ({:.0} µs/запись)",
-                    elapsed.as_secs_f64() * 1e6 / stage as f64
+                    "queue-budget: trim_history(200) при n={stage}: {elapsed:?} (холодно, с \
+                     нормализацией) / {warm:?} (семейства готовы) — {:.0} / {:.0} µs/запись",
+                    elapsed.as_secs_f64() * 1e6 / stage as f64,
+                    warm.as_secs_f64() * 1e6 / stage as f64
                 );
                 costs.push((stage, elapsed.as_secs_f64()));
             }
