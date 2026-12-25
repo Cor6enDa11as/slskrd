@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  # Ручной прогон: проверить сборку, не выпуская тег.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -24,19 +26,41 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      # ⛔ `rust-toolchain.toml` пинит 1.101.0 (появился после v0.11.0), а
-      # `actions-rust-cross` ставит свой stable: у пиненного тулчейна нет
-      # musl-таргета, и сборка падает «can't find crate for `core`»
-      # (v0.12.0, run 51809205330). Ставим таргет для тулчейна из файла.
+      # ⛔ `rust-toolchain.toml` пинит 1.101.0: у пиненного тулчейна нет
+      # musl-таргета по умолчанию (v0.12.0, run 51809205330 — «can't find crate
+      # for `core`»). Ставим таргет явно.
       - name: Add the musl target for the pinned toolchain
         run: rustup target add ${{ matrix.target }}
 
+      # ⛔ `houseabsolute/actions-rust-cross` больше не используется: он тянет
+      # `bootstrap-ubi.sh` с raw.githubusercontent и падает «sh: Syntax error»
+      # (v0.12.4, run 51847807572 — дважды, включая rerun). Сборка теперь
+      # самодостаточна: x86_64-musl — штатный musl-gcc, aarch64-musl — Zig как
+      # кросс-линкер (musl для обеих архитектур идёт в комплекте).
+      - name: Install musl-gcc (x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Zig and cargo-zigbuild (aarch64)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          curl -sSLO https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz
+          tar -xf zig-linux-x86_64-0.13.0.tar.xz
+          echo "$PWD/zig-linux-x86_64-0.13.0" >> "$GITHUB_PATH"
+          cargo install --locked cargo-zigbuild --version ^0.19
+
       - name: Build static binary
-        uses: houseabsolute/actions-rust-cross@v1
-        with:
-          command: build
-          target: ${{ matrix.target }}
-          args: --release --locked
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            cargo zigbuild --release --locked --target "${{ matrix.target }}"
+          else
+            cargo build --release --locked --target "${{ matrix.target }}"
+          fi
 
       - name: Stage artifact
         run: |
