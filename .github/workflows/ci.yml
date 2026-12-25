@@ -68,6 +68,28 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
+      # Бюджеты из ROADMAP.md («Бюджеты (измеряются, а не обсуждаются)»).
+      # Порог 6 МиБ = 6 * 1024 * 1024: в таблице 4.6 МБ при бюджете ≤ 6 МБ.
+      # Гейт нужен, чтобы «лёгкий» не стал лозунгом: тяжёлая зависимость или
+      # случайно включённая фича видны здесь, а не в RSS на проде.
+      - name: Check binary size budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          size=$(stat -c%s target/release/slskrd)
+          echo "binary: $size bytes ($((size / 1024 / 1024)) MiB), budget 6291456 bytes (6 MiB)"
+          test "$size" -le 6291456
+
+      # Крейты в Cargo.lock: 134 при бюджете ≤ 140. Новый крейт — только с
+      # обоснованием в PR (ROADMAP, P2), поэтому число здесь и есть гейт.
+      - name: Check crate budget in Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          crates=$(grep -c '^\[\[package\]\]' Cargo.lock)
+          echo "packages in Cargo.lock: $crates, budget 140"
+          test "$crates" -le 140
+
   mcp:
     name: MCP adapter checks
     runs-on: ubuntu-24.04
