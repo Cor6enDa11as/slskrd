@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, Request, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     middleware::Next,
     response::{
@@ -3295,6 +3295,93 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Тело запроса `/api/v0/*`: ключи регистронезависимы, как у slskd.
+///
+/// ASP.NET Core (slskd) биндит JSON без учёта регистра, поэтому .NET-клиенты
+/// (Tubifarry и другие) шлют `{"SearchText":…}`, `{"Filename":…}`, `{"Files":…}`
+/// и ждут успеха. `serde` сравнивает имена точно, и такой запрос получал 400.
+/// Экстрактор читает тело как `Value`, приводит ключи к camelCase на всех
+/// уровнях и только потом десериализует в целевой тип. Наш `/api/*` остаётся
+/// строгим: там по-прежнему обычный `Json`.
+pub(crate) struct SlskdJson<T>(pub T);
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for SlskdJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // ⛔ `Bytes` (как и `Json`) применяет `DefaultBodyLimit` (2 МиБ).
+        // Чтение тела без лимита было бы OOM демона на одном запросе.
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|rejection| rejection.into_response())?;
+        // Мусор в теле — 400 с JSON-ошибкой, а не паника и не пустой 422.
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| invalid_body(&format!("тело не JSON: {error}")))?;
+        serde_json::from_value(camelize_keys(value))
+            .map(SlskdJson)
+            .map_err(|error| invalid_body(&format!("тело не соответствует схеме: {error}")))
+    }
+}
+
+fn invalid_body(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": message, "code": "invalid_json" })),
+    )
+        .into_response()
+}
+
+/// `SearchText` → `searchText`. Опускается только первая ASCII-заглавная
+/// буква: полный нижний регистр превратил бы `apiKey` в `apikey` и сломал
+/// поля, которые у slskd тоже camelCase.
+fn camel_key(key: &str) -> String {
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_uppercase() => {
+            let mut out = String::with_capacity(key.len());
+            out.push(first.to_ascii_lowercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        _ => key.to_owned(),
+    }
+}
+
+/// Рекурсивно приводит ключи объектов к camelCase (объекты и массивы
+/// объектов — `[{Filename,…}]`, `{"Options":{"Destination":…}}`). Если пришли
+/// ОБА написания, побеждает точный camelCase: он был валиден и раньше и не
+/// должен затираться «угаданным» PascalCase.
+fn camelize_keys(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut exact = serde_json::Map::with_capacity(map.len());
+            let mut loose = serde_json::Map::new();
+            for (key, value) in map {
+                let value = camelize_keys(value);
+                let normalized = camel_key(&key);
+                if normalized == key {
+                    exact.insert(normalized, value);
+                } else {
+                    loose.entry(normalized).or_insert(value);
+                }
+            }
+            for (key, value) in loose {
+                exact.entry(key).or_insert(value);
+            }
+            serde_json::Value::Object(exact)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(camelize_keys).collect())
+        }
+        other => other,
+    }
+}
+
 /// Сколько держать завершённый поиск, если клиент его так и не удалил.
 const SEARCH_RETENTION: Duration = Duration::from_secs(30 * 60);
 /// Сколько поисков держать одновременно (защита от роста памяти).
@@ -3960,7 +4047,7 @@ pub(crate) struct V0SearchRequest {
 async fn v0_create_search(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<V0SearchRequest>,
+    SlskdJson(request): SlskdJson<V0SearchRequest>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -4374,7 +4461,7 @@ async fn v0_user_directory(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Path(user): Path<String>,
-    Json(request): Json<SlskdDirectoryRequest>,
+    SlskdJson(request): SlskdJson<SlskdDirectoryRequest>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -4609,7 +4696,7 @@ async fn v0_enqueue_user(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Path(user): Path<String>,
-    Json(request): Json<V0EnqueueRequest>,
+    SlskdJson(request): SlskdJson<V0EnqueueRequest>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -4695,7 +4782,7 @@ enum V0EnqueueRequest {
 async fn v0_batch(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Json(request): Json<SlskdBatchRequest>,
+    SlskdJson(request): SlskdJson<SlskdBatchRequest>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -4788,6 +4875,45 @@ async fn v0_batch(
 #[cfg(test)]
 mod v0_tests {
     use super::*;
+
+    #[test]
+    fn camel_key_lowers_only_the_first_ascii_letter() {
+        assert_eq!(camel_key("SearchText"), "searchText");
+        assert_eq!(camel_key("Files"), "files");
+        // ⛔ Полный нижний регистр сломал бы `apiKey` → `apikey`.
+        assert_eq!(camel_key("apiKey"), "apiKey");
+        assert_eq!(camel_key("destination"), "destination");
+        // Не-ASCII первая буква не трогается: имена полей у нас латиницей.
+        assert_eq!(camel_key("Ключ"), "Ключ");
+    }
+
+    #[test]
+    fn camelize_keys_walks_objects_and_arrays_but_keeps_exact_camel() {
+        let body: serde_json::Value = serde_json::from_str(
+            r#"{"Id":"b","Files":[{"Filename":"a.flac","Size":1}],"Options":{"Destination":"D"},"apiKey":"k"}"#,
+        )
+        .unwrap();
+        let normalized = camelize_keys(body);
+        assert_eq!(normalized["id"], "b");
+        assert_eq!(normalized["files"][0]["filename"], "a.flac");
+        assert_eq!(normalized["files"][0]["size"], 1);
+        assert_eq!(normalized["options"]["destination"], "D");
+        assert_eq!(normalized["apiKey"], "k");
+
+        // Оба написания сразу: побеждает точный camelCase.
+        let both: serde_json::Value = serde_json::from_str(r#"{"Size":1,"size":2}"#).unwrap();
+        assert_eq!(camelize_keys(both)["size"], 2);
+    }
+
+    #[test]
+    fn pascal_case_body_deserializes_like_camel_case() {
+        let pascal: serde_json::Value =
+            serde_json::from_str(r#"{"Id":"p","SearchText":"song"}"#).unwrap();
+        let request: V0SearchRequest =
+            serde_json::from_value(camelize_keys(pascal)).expect("PascalCase must parse");
+        assert_eq!(request.id.as_deref(), Some("p"));
+        assert_eq!(request.search_text, "song");
+    }
 
     #[test]
     fn rfc3339_formats_epoch_and_a_modern_stamp() {

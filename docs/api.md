@@ -103,6 +103,12 @@ with `retryable: true`.
 
 The subset Soulbeet needs. Same auth as `/api/*` (key or session), same key.
 
+Request keys here are **case-insensitive**, as in slskd (ASP.NET Core binds JSON that
+way): `{"SearchText": …}`, `{"Filename": …, "Size": …}` and `{"Files": …, "Options":
+{"Destination": …}}` are accepted exactly like their camelCase spellings. Only the first
+letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. Our own
+`/api/*` stays strict: there the keys must be camelCase as documented.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/v0/session` | `{id, loggedIn}` (always logged in when authorized) |
@@ -131,6 +137,7 @@ Batched files land in `<v0_download_dir>/<destination>/<basename>`, so the clien
 `bad_current_password`, `username_required`, `password_too_short`, `login_throttled`,
 `not_found`, `unknown_id`, `duplicate_id`, `bad_request`, `invalid_priority`,
 `not_pausable`, `not_paused`, `already_paused`, `not_failed`, `cancelled`,
+`invalid_json` (a `/api/v0` body that is not JSON or does not match the schema),
 `search_failed`, `fetch_failed`, `too_many_live_searches`, `browse_failed`,
 `folder_contents_failed`, `folder_order_failed`, `no_audio_files`, `pause_failed`,
 `resume_failed`, `priority_failed`, `reorder_failed`, `transfer_failed`,

@@ -1607,5 +1607,151 @@ mod engine {
             p1_tests::set_listing_delay(None);
             engine.shutdown().await.unwrap();
         }
+
+        /// Тела `/api/v0/*` регистронезависимы, как в slskd на ASP.NET Core:
+        /// .NET-клиенты (Tubifarry) шлют `SearchText`/`Filename`/`Files`/`Options`
+        /// и до этой правки получали 400 (прод 0.12.2).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_bodies_accept_pascal_case_like_slskd() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(vec![hit()]));
+            let app = crate::api::router(
+                engine.clone(),
+                None,
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |method: &'static str, uri: &'static str, body: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            async fn json(response: axum::response::Response) -> serde_json::Value {
+                let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+                    .await
+                    .unwrap();
+                serde_json::from_slice(&bytes).unwrap()
+            }
+
+            // 1. PascalCase: `SearchText`/`Id` — 201 и поиск создан под этим id.
+            let response = call(
+                "POST",
+                "/api/v0/searches",
+                r#"{"Id":"pascal-search","SearchText":"pascal song"}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 201, "PascalCase-поиск — как у slskd");
+            let created = json(response).await;
+            assert_eq!(created["id"], "pascal-search");
+            assert_eq!(created["isComplete"], false);
+            let response = call("GET", "/api/v0/searches/pascal-search", "").await;
+            assert_eq!(response.status(), 200, "поиск действительно создан");
+            json(response).await;
+
+            // 2. Регресс camelCase: `searchText`/`id` по-прежнему 201.
+            let response = call(
+                "POST",
+                "/api/v0/searches",
+                r#"{"id":"camel-search","searchText":"camel song"}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 201, "camelCase не должен сломаться");
+            let created = json(response).await;
+            assert_eq!(created["id"], "camel-search");
+
+            // 3. Голый массив `[{"Filename","Size"}]` — 201, как у slskd_api.
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/ghost-peer",
+                r#"[{"Filename":"Music\\Artist\\01 Pascal.flac","Size":42}]"#,
+            )
+            .await;
+            assert_eq!(response.status(), 201, "PascalCase-массив файлов");
+            let body = json(response).await;
+            assert!(body["enqueued"].is_array(), "{body}");
+            assert!(body["failed"].is_array(), "{body}");
+
+            // 4. Конверт `{"Files":[…],"Options":{"Destination":…}}` — 201,
+            //    и вложенный destination реально применён к записи.
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/ghost-peer",
+                r#"{"Id":"pascal-envelope","Files":[{"Filename":"Music\\Artist\\02 Envelope.flac","Size":7}],"Options":{"Destination":"PascalDest"}}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 201, "PascalCase-конверт");
+            json(response).await;
+            assert!(
+                f.state
+                    .downloads()
+                    .iter()
+                    .any(|record| record.destination.as_deref() == Some("PascalDest")),
+                "Options.Destination обязан дойти до записи: {:?}",
+                f.state.downloads()
+            );
+
+            // 5. Батч: `Username`/`Files`/`Options.Destination` — 201.
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/batches",
+                r#"{"Id":"pascal-batch","Username":"ghost-peer","Files":[{"Filename":"Music\\Artist\\03 Batch.flac","Size":9}],"Options":{"Destination":"PascalBatchDest"}}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 201, "PascalCase-батч");
+            let body = json(response).await;
+            assert_eq!(body["batch"]["id"], "pascal-batch");
+            assert!(
+                f.state
+                    .downloads()
+                    .iter()
+                    .any(|record| record.destination.as_deref() == Some("PascalBatchDest")),
+                "destination батча применён: {:?}",
+                f.state.downloads()
+            );
+
+            // 6. Мусор в теле — 400 с JSON-ошибкой, а не паника/500.
+            let response = call("POST", "/api/v0/searches", "not json at all").await;
+            assert_eq!(response.status(), 400, "не-JSON тело — 400");
+            let body = json(response).await;
+            assert_eq!(body["code"], "invalid_json");
+
+            // 7. Лимит тела (2 МиБ) продолжает работать: `Bytes` применяет
+            //    `DefaultBodyLimit` так же, как прежний `Json`.
+            let big = format!(r#"{{"searchText":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v0/searches")
+                        .header("content-type", "application/json")
+                        .body(Body::from(big))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                413,
+                "тело больше 2 МиБ обязано отсекаться"
+            );
+
+            engine.shutdown().await.unwrap();
+        }
     }
 }
