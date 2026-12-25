@@ -66,7 +66,7 @@ jobs:
             -e CARGO_TARGET_DIR=/project/target \
             --entrypoint /bin/bash \
             ghcr.io/cross-rs/aarch64-unknown-linux-musl:0.2.5 \
-            -lc 'export PATH=/root/.cargo/bin:$PATH; cargo build --release --locked --target aarch64-unknown-linux-musl'
+            -lc 'export PATH=/usr/local/cargo/bin:/root/.cargo/bin:$PATH; command -v cargo || { echo "cargo not found; CARGO_HOME=${CARGO_HOME:-unset}"; ls -d /usr/local/cargo /root/.cargo 2>/dev/null; exit 1; }; cargo build --release --locked --target aarch64-unknown-linux-musl'
 
       - name: Build static binary (x86_64 native musl)
         if: matrix.target == 'x86_64-unknown-linux-musl'
