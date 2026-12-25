@@ -6,26 +6,26 @@
 //! нестабильной сетью». Здесь это факты из кода, а не рассуждение:
 //!
 //! * единственная точка инкремента — `State::record_session_drop`
-//!   (`src/state.rs:916-920`), вызывается ровно один раз из `supervise_session`
-//!   (`src/engine.rs:3568`) под охраной `client.session_loss().is_some()`
-//!   (`src/engine.rs:3561-3563`);
+//!   (`src/state.rs`), вызывается ровно один раз из `supervise_session`
+//!   (`src/engine.rs`) под охраной `session_loss(..).is_some()`;
 //! * «восстановление» — это `client.connect()` + `client.login() == Ok(true)`,
-//!   после которого движок пишет `session.reconnected` и снимает `last_error`
-//!   (`src/engine.rs:3569-3574`); счётчик при этом НЕ обнуляется — он за всю
-//!   жизнь процесса (`src/state.rs:604-607`);
-//! * `degraded` — это ТОЛЬКО здоровье хранилища (`src/api.rs:1347-1350`,
-//!   `src/api.rs:1498`), сессия на него не влияет.
+//!   после которого движок пишет `session.reconnected` и снимает ТОЛЬКО
+//!   ошибку сессии (`State::clear_session_error`); чужие `last_error`
+//!   (хранилище, поиск) остаются. Счётчик при этом НЕ обнуляется — он за всю
+//!   жизнь процесса (`src/state.rs`);
+//! * `degraded` — это ТОЛЬКО здоровье хранилища (`persistence_error` в
+//!   `src/api.rs`), сессия на него не влияет;
+//! * `/api/status` отдаёт `session_drops` и `session_loss` (причина потери
+//!   прямо сейчас или `null`) — видимость вместо нового 503.
 //!
 //! Граница офлайна. Потеря сессии выставляется библиотекой внутри актора
 //! сервера (`SessionWatch::record` в `soulseek-rs-lib`), публичного сеттера у
 //! `Client` нет, а `supervise_session` на реальной потере делает `connect` +
-//! `login` и при отказе завершает процесс (`std::process::exit(3)`,
-//! `src/engine.rs:3575-3587`) — в тестовом бинаре это убило бы весь прогон.
-//! Поэтому офлайн проверяется всё, что наблюдаемо без сети: контракт счётчика
-//! (+1 за событие, монотонность, отсутствие ложных срабатываний), отражение в
-//! `/api/metrics`, `/api/stats`, `/api/diagnostics`, `/api/status`, связь
-//! `degraded` с хранилищем и снятие `last_error` шагом восстановления. Ветка
-//! `session_loss() == Some(_)` требует тестового шва — см. отчёт.
+//! `login` и при отказе завершает процесс (`std::process::exit(3)`) — в
+//! тестовом бинаре это убило бы весь прогон. Поэтому полный путь идёт через
+//! `engine::session_test_seams` (`force_loss` + `reconnect_ok`): шов подменяет
+//! факт потери и исход переподключения, а выход из процесса отключает только
+//! пока взведён. Прод-поведение шов не меняет — он `cfg(test)`.
 #![allow(
     dead_code,
     clippy::type_complexity,
@@ -281,9 +281,19 @@ mod engine {
             let status: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(status["degraded"], serde_json::json!(false));
             assert_eq!(status["last_error"], serde_json::Value::Null);
-            // TODO(фикс): добавить session_drops в /api/status — см. отчёт PR.
-            eprintln!(
-                "session-recovery: /api/status пока не отдаёт session_drops (кандидат на фикс)"
+            assert_eq!(
+                status["session_drops"].as_u64(),
+                Some(5),
+                "/api/status обязан отдавать счётчик потерь: {body}"
+            );
+            assert!(
+                status.get("session_loss").is_some(),
+                "/api/status обязан отдавать состояние сессии: {body}"
+            );
+            assert_eq!(
+                status["session_loss"],
+                serde_json::Value::Null,
+                "сессия жива — потери прямо сейчас нет: {body}"
             );
 
             // Ломаем хранилище честным способом: каталог на месте временного файла.
@@ -326,38 +336,193 @@ mod engine {
             assert_eq!(code, 200, "после починки хранилища статус снова 200");
         }
 
-        /// Шаг восстановления (`state.set_error(None)`, `src/engine.rs:3573`)
-        /// снимает `last_error`, но не трогает историю потерь.
+        /// Ошибка сессии снимается восстановлением, а ЧУЖАЯ ошибка (хранилище)
+        /// остаётся: `src/engine.rs` на удачном логине зовёт `clear_session_error`,
+        /// а не `set_error(None)`.
         #[test]
-        fn recovery_clears_last_error_and_keeps_drop_history() {
+        fn recovery_clears_session_error_and_keeps_foreign_errors() {
             let f = Fixture::new();
             let engine = f.engine();
-            f.state.set_error(Some("соединение потеряно".into()));
+            f.state.set_error(Some("state.json не записался".into()));
+            f.state
+                .set_session_error("сессия потеряна: соединение оборвалось".to_owned());
             f.state.record_session_drop();
 
             let diagnostics = engine.diagnostics();
             assert_eq!(
                 diagnostics["session"]["last_error"].as_str(),
-                Some("соединение потеряно")
+                Some("сессия потеряна: соединение оборвалось"),
+                "пока сессия потеряна, last_error объясняет молчание сети"
             );
             assert_eq!(diagnostics["session"]["drops"].as_u64(), Some(1));
 
             // Ровно то, что делает `supervise_session` после удачного логина.
-            f.state.set_error(None);
+            f.state.clear_session_error();
 
             let diagnostics = engine.diagnostics();
-            assert_eq!(diagnostics["session"]["last_error"].as_str(), None);
+            assert_eq!(
+                diagnostics["session"]["last_error"].as_str(),
+                Some("state.json не записался"),
+                "восстановление сессии не смеет стирать чужую ошибку"
+            );
             assert_eq!(
                 diagnostics["session"]["drops"].as_u64(),
                 Some(1),
                 "восстановление не обнуляет счётчик потерь"
             );
+            assert_eq!(f.state.session_error(), None);
             assert_eq!(engine.stats()["session_drops"].as_u64(), Some(1));
             assert_eq!(
                 engine.persistence_error(),
                 None,
-                "«нормальное» по коду = last_error снят, хранилище здорово, \
-                 счётчик остался историческим"
+                "хранилище здесь здорово: ошибка в last_error — из прошлого"
+            );
+        }
+
+        /// Собирает имена `event`-полей из tracing: так видно, что
+        /// `session.reconnected` действительно опубликован, а не «должен был».
+        #[derive(Clone, Default)]
+        struct EventNames(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        impl EventNames {
+            fn snapshot(&self) -> Vec<String> {
+                self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+            }
+        }
+
+        /// Минимальный подписчик: только имя `event`-поля, без вывода в stdout.
+        impl tracing::Subscriber for EventNames {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                use tracing::field::{Field, Visit};
+                struct Name(Option<String>);
+                impl Visit for Name {
+                    fn record_str(&mut self, field: &Field, value: &str) {
+                        if field.name() == "event" {
+                            self.0 = Some(value.to_owned());
+                        }
+                    }
+                    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                        if field.name() == "event" && self.0.is_none() {
+                            self.0 = Some(format!("{value:?}"));
+                        }
+                    }
+                }
+                let mut name = Name(None);
+                event.record(&mut name);
+                if let Some(name) = name.0 {
+                    self.0.lock().unwrap_or_else(|p| p.into_inner()).push(name);
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        /// Полный путь через шов: потеря → reconnect → `session.reconnected`,
+        /// состояние вернулось в норму, `degraded` остался про хранилище.
+        #[tokio::test]
+        async fn full_path_loss_then_reconnect_restores_state_and_publishes_event() {
+            use super::session_test_seams as seams;
+            let f = Fixture::new();
+            let engine = f.engine();
+            let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
+
+            seams::force_loss(SessionLoss::Disconnected);
+            seams::reconnect_ok();
+            // «Потеря прямо сейчас» видна тем же полем, что отдаёт /api/status.
+            assert_eq!(
+                engine.session_loss(),
+                Some("disconnected"),
+                "шов обязан выставлять ровно ту потерю, что видит сторож"
+            );
+            assert_eq!(f.state.session_drops(), 0);
+            // То же видно и снаружи: /api/status честно показывает потерю, но
+            // 503 при этом не вводится — он остаётся за хранилищем.
+            let (code, body) = get(engine.clone(), "/api/status").await;
+            assert_eq!(code, 200, "потеря сессии — не повод для 503: {body}");
+            let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(status["session_drops"].as_u64(), Some(0));
+            assert_eq!(status["session_loss"], serde_json::json!("disconnected"));
+            assert_eq!(status["degraded"], serde_json::json!(false));
+
+            let names = EventNames::default();
+            tracing::subscriber::with_default(names.clone(), || {
+                supervise_session(&mut client, &f.state)
+            });
+            seams::reset();
+
+            assert_eq!(
+                f.state.session_drops(),
+                1,
+                "одна потеря — ровно +1 к счётчику"
+            );
+            assert!(
+                names.snapshot().iter().any(|n| n == "session.reconnected"),
+                "событие восстановления обязано быть опубликовано: {:?}",
+                names.snapshot()
+            );
+            // Состояние вернулось в норму: причина снята, потеря больше не видна.
+            assert_eq!(f.state.session_error(), None);
+            assert_eq!(f.state.last_error(), None);
+            assert_eq!(engine.session_loss(), None);
+            assert_eq!(
+                f.state.session_drops(),
+                1,
+                "счётчик остаётся историческим и после восстановления"
+            );
+            assert_eq!(engine.persistence_error(), None);
+
+            let (code, body) = get(engine, "/api/status").await;
+            assert_eq!(code, 200, "{body}");
+            let status: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(status["session_drops"].as_u64(), Some(1));
+            assert_eq!(
+                status["session_loss"],
+                serde_json::Value::Null,
+                "после восстановления потери нет: {body}"
+            );
+            assert_eq!(status["degraded"], serde_json::json!(false));
+            assert_eq!(status["last_error"], serde_json::Value::Null);
+        }
+
+        /// Отказной reconnect: шов не даёт процессу выйти, потеря остаётся
+        /// видимой, счётчик уже учёл событие.
+        #[test]
+        fn rejected_reconnect_does_not_exit_and_keeps_the_loss_visible() {
+            use super::session_test_seams as seams;
+            let f = Fixture::new();
+            let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
+
+            seams::force_loss(SessionLoss::Displaced);
+            seams::reconnect_rejected();
+            supervise_session(&mut client, &f.state);
+            seams::reset();
+
+            assert_eq!(
+                f.state.session_drops(),
+                1,
+                "потеря учитывается до попытки переподключения"
+            );
+            assert!(
+                f.state
+                    .session_error()
+                    .is_some_and(|error| error.contains("другой вход")),
+                "причина потери обязана остаться в состоянии: {:?}",
+                f.state.session_error()
             );
         }
 

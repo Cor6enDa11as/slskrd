@@ -1495,6 +1495,10 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
             "uptime_seconds": state.engine.uptime_seconds(),
             "total_downloads": state.engine.state.downloads().len(),
             "last_error": state.engine.state.last_error(),
+            // Потеря сессии — это видимость, а не деградация: 503 остаётся за
+            // хранилищем (`persistence_error`), здесь только факты.
+            "session_drops": state.engine.state.session_drops(),
+            "session_loss": state.engine.session_loss(),
             "degraded": persistence_error.is_some(),
             "persistence_error": persistence_error,
         })),

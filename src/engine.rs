@@ -6,7 +6,7 @@ pub use control::Request;
 use control::{Caller, Operation, WorkerControl};
 
 use soulseek_rs::{
-    CancelHandle, Client, ClientSettings, DownloadStatus, PeerAddress, SearchResult,
+    CancelHandle, Client, ClientSettings, DownloadStatus, PeerAddress, SearchResult, SessionLoss,
 };
 use std::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -776,6 +776,18 @@ impl Engine {
         self.store.health_error()
     }
 
+    /// Потеряна ли сессия прямо сейчас и почему: тот же факт, что видит сторож
+    /// сессии (`Client::session_loss()`), в машинном виде для `/api/status`.
+    /// `None` — сессия жива (или клиент ещё не создан).
+    pub fn session_loss(&self) -> Option<&'static str> {
+        let client = self.client.as_ref()?;
+        let guard = client.read().unwrap_or_else(|p| p.into_inner());
+        session_loss(&guard).map(|loss| match loss {
+            SessionLoss::Displaced => "displaced",
+            SessionLoss::Disconnected => "disconnected",
+        })
+    }
+
     /// Поиск без обрезки — внутренний, для автоподбора.
     pub async fn search(&self, query: String) -> Result<Vec<SearchHit>, String> {
         self.search_with_options(query, None, None)
@@ -1312,7 +1324,7 @@ fn run_engine(
         // Переподключение — единственная операция, которой нужен &mut Client.
         let session_lost = {
             let guard = client.read().unwrap_or_else(|p| p.into_inner());
-            guard.session_loss().is_some()
+            session_loss(&guard).is_some()
         };
         if session_lost {
             let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
@@ -3554,37 +3566,163 @@ fn pump_queue(
     }
 }
 
+/// Почему сессия потеряна — по данным библиотеки. В тестах значение может
+/// подменить шов `session_test_seams`: `SessionWatch` живёт приватно в
+/// soulseek-rs-lib, публичного сеттера у `Client` нет.
+fn session_loss(client: &Client) -> Option<SessionLoss> {
+    #[cfg(test)]
+    if let Some(forced) = session_test_seams::forced_loss() {
+        return Some(forced);
+    }
+    client.session_loss()
+}
+
+/// Причина потери по-русски: попадает и в журнал, и в `last_error`.
+fn loss_reason(loss: SessionLoss) -> &'static str {
+    match loss {
+        SessionLoss::Displaced => "другой вход занял этот логин",
+        SessionLoss::Disconnected => "соединение с сервером оборвалось",
+    }
+}
+
+/// Исход переподключения — ровно три состояния, которые различает сторож.
+pub(crate) enum Reconnect {
+    /// `connect` + `login` прошли: сессия снова жива.
+    Restored,
+    /// Сервер отказал в логине (`Ok(false)`).
+    Rejected,
+    /// Не удалось ни соединиться, ни залогиниться.
+    Unreachable(String),
+}
+
+/// Попытка вернуть сессию. В тестах исход подменяется швом: офлайн
+/// `connect`/`login` не проходят, а настоящий отказ в проде — это `exit(3)`.
+fn reconnect_session(client: &mut Client) -> Reconnect {
+    #[cfg(test)]
+    if let Some(outcome) = session_test_seams::take_reconnect() {
+        return outcome;
+    }
+    match client.connect() {
+        Ok(()) => match client.login() {
+            Ok(true) => Reconnect::Restored,
+            Ok(false) => Reconnect::Rejected,
+            Err(error) => Reconnect::Unreachable(format!("ошибка логина: {error}")),
+        },
+        Err(error) => Reconnect::Unreachable(format!("переподключение не удалось: {error}")),
+    }
+}
+
 /// Сторож сессии: библиотека держит одно соединение с сервером и сама не
 /// перелогинивается. Потеря видна через `session_loss()`; лечим переподключением,
 /// а если сервер не пускает — выходим, чтобы systemd поднял процесс начисто.
 fn supervise_session(client: &mut Client, state: &Arc<State>) {
-    if client.session_loss().is_none() {
+    let Some(loss) = session_loss(client) else {
         return;
-    }
+    };
     warn!(
         event = "session.dropped",
+        loss = loss_reason(loss),
         "сессия потеряна — переподключаюсь"
     );
     state.record_session_drop();
-    match client.connect() {
-        Ok(()) => match client.login() {
-            Ok(true) => {
-                info!(event = "session.reconnected", "сессия восстановлена");
-                state.set_error(None);
-            }
-            Ok(false) => {
-                warn!("логин отклонён сервером — выходим для полного перезапуска");
-                std::process::exit(3);
-            }
-            Err(error) => {
-                warn!("ошибка логина: {error} — выходим для перезапуска");
-                std::process::exit(3);
-            }
-        },
-        Err(error) => {
-            warn!("переподключение не удалось: {error} — выходим");
-            std::process::exit(3);
+    // Причина потери фиксируется отдельной ячейкой: она не должна затирать
+    // чужие `last_error`, а восстановление снимет только её.
+    state.set_session_error(format!("сессия потеряна: {}", loss_reason(loss)));
+    match reconnect_session(client) {
+        Reconnect::Restored => {
+            info!(event = "session.reconnected", "сессия восстановлена");
+            #[cfg(test)]
+            session_test_seams::on_restored();
+            state.clear_session_error();
         }
+        Reconnect::Rejected => abandon_session("логин отклонён сервером"),
+        Reconnect::Unreachable(error) => abandon_session(&error),
+    }
+}
+
+/// Отказ переподключения: в проде выходим, чтобы systemd поднял процесс начисто.
+/// Тестовый шов оставляет процесс живым — иначе прогон тестов умирал бы здесь.
+fn abandon_session(reason: &str) {
+    #[cfg(test)]
+    if session_test_seams::exit_disarmed() {
+        warn!("{reason} — выход из процесса отключён тестовым швом");
+        return;
+    }
+    warn!("{reason} — выходим для полного перезапуска");
+    std::process::exit(3);
+}
+
+/// Швы сторожа сессии — только для тестов, не публичный API.
+///
+/// Потеря сессии в библиотеке выставляется изнутри актора
+/// (`SessionWatch::record`), а `Client` не отдаёт ни `SessionWatch`, ни сеттера,
+/// поэтому офлайн ветку `session_loss() == Some(_)` не пройти. Шов подменяет
+/// ровно три вещи: факт потери, исход `connect`+`login` и выход из процесса.
+/// Прод-поведение (`exit(3)`) не меняется: оно отключается только пока шов
+/// взведён, и только в `cfg(test)`.
+#[cfg(test)]
+pub(crate) mod session_test_seams {
+    #![allow(dead_code)]
+    use super::{Reconnect, SessionLoss};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    /// 0 — потери нет, иначе `SessionLoss as u8`.
+    static FORCED_LOSS: AtomicU8 = AtomicU8::new(0);
+    /// 0 — не подменять, 1 — `Restored`, 2 — `Rejected`.
+    static NEXT_RECONNECT: AtomicU8 = AtomicU8::new(0);
+    /// Пока взведён — `abandon_session` не завершает процесс.
+    static EXIT_DISARMED: AtomicBool = AtomicBool::new(false);
+
+    /// Сделать вид, что сессия потеряна указанным образом, и не дать тесту
+    /// умереть, если переподключение окажется отказным.
+    pub fn force_loss(loss: SessionLoss) {
+        FORCED_LOSS.store(loss as u8, Ordering::SeqCst);
+        EXIT_DISARMED.store(true, Ordering::SeqCst);
+    }
+
+    /// Следующая попытка «переподключения» завершится успехом.
+    pub fn reconnect_ok() {
+        NEXT_RECONNECT.store(1, Ordering::SeqCst);
+        EXIT_DISARMED.store(true, Ordering::SeqCst);
+    }
+
+    /// Следующая попытка «переподключения» будет отклонена сервером.
+    pub fn reconnect_rejected() {
+        NEXT_RECONNECT.store(2, Ordering::SeqCst);
+        EXIT_DISARMED.store(true, Ordering::SeqCst);
+    }
+
+    /// Снять все подмены: дальше сторож работает как в проде.
+    pub fn reset() {
+        FORCED_LOSS.store(0, Ordering::SeqCst);
+        NEXT_RECONNECT.store(0, Ordering::SeqCst);
+        EXIT_DISARMED.store(false, Ordering::SeqCst);
+    }
+
+    pub fn forced_loss() -> Option<SessionLoss> {
+        match FORCED_LOSS.load(Ordering::SeqCst) {
+            1 => Some(SessionLoss::Displaced),
+            2 => Some(SessionLoss::Disconnected),
+            _ => None,
+        }
+    }
+
+    pub fn take_reconnect() -> Option<Reconnect> {
+        match NEXT_RECONNECT.swap(0, Ordering::SeqCst) {
+            1 => Some(Reconnect::Restored),
+            2 => Some(Reconnect::Rejected),
+            _ => None,
+        }
+    }
+
+    pub fn exit_disarmed() -> bool {
+        EXIT_DISARMED.load(Ordering::SeqCst)
+    }
+
+    /// Успешное восстановление гасит подменённую потерю — как настоящий
+    /// `SessionWatch::clear()` в библиотеке.
+    pub fn on_restored() {
+        FORCED_LOSS.store(0, Ordering::SeqCst);
     }
 }
 
