@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "slskrd",
-    "version": "0.12.1",
+    "version": "0.12.2",
     "description": "HTTP API демона slskrd: собственный API `/api/*` и slskd-совместимый слой `/api/v0/*`. Аутентификация — bearer-ключ, `X-API-Key` или cookie веб-сессии. Спека покрывает маршруты из `src/api.rs`; для маршрутов без стабильной схемы ответа схема честно оставлена пустой.",
     "license": {
       "name": "MIT"
