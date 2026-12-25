@@ -110,12 +110,16 @@ pub enum Command {
     /// асинхронно — ждём его в потоке движка, как поиск.
     Browse {
         user: String,
+        /// Бюджет ожидания ответа (`None` — `browse_timeout_seconds`).
+        timeout: Option<std::time::Duration>,
         reply: tokio::sync::oneshot::Sender<Result<Vec<FolderEntry>, String>>,
     },
     /// Содержимое одной папки пира (peer code 36→37) — без листинга целиком.
     FolderContents {
         user: String,
         folder: String,
+        /// Бюджет ожидания ответа (`None` — `browse_timeout_seconds`).
+        timeout: Option<std::time::Duration>,
         reply: tokio::sync::oneshot::Sender<Result<FolderEntry, String>>,
     },
     /// Заказ целой папки одним шагом: содержимое пира + по загрузке на файл.
@@ -1077,8 +1081,27 @@ impl Engine {
     /// Листинг расшаренного каталога пира. Обычная очередь: это не старт
     /// загрузки, задержка за поиском допустима.
     pub async fn browse(&self, user: String) -> Result<Vec<FolderEntry>, String> {
+        self.browse_within(user, None).await
+    }
+
+    /// То же, но с бюджетом ожидания ответа пира. `None` — админский
+    /// `browse_timeout_seconds`. HTTP-слой даёт свой (меньший) бюджет, чтобы
+    /// ожидание в движке кончалось вместе с HTTP-вызовом: иначе после
+    /// таймаута клиента движок ещё минуту отвечал бы «листинг уже запрошен».
+    pub async fn browse_within(
+        &self,
+        user: String,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Vec<FolderEntry>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
-        let caller = self.enqueue(&self.tx_normal, Command::Browse { user, reply })?;
+        let caller = self.enqueue(
+            &self.tx_normal,
+            Command::Browse {
+                user,
+                timeout,
+                reply,
+            },
+        )?;
         caller.wait(rx).await
     }
 
@@ -1088,16 +1111,35 @@ impl Engine {
         user: String,
         folder: String,
     ) -> Result<FolderEntry, String> {
+        self.folder_contents_within(user, folder, None).await
+    }
+
+    /// Содержимое одной папки с бюджетом ответа — см. [`Engine::browse_within`].
+    pub async fn folder_contents_within(
+        &self,
+        user: String,
+        folder: String,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<FolderEntry, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let caller = self.enqueue(
             &self.tx_normal,
             Command::FolderContents {
                 user,
                 folder,
+                timeout,
                 reply,
             },
         )?;
         caller.wait(rx).await
+    }
+
+    /// Бюджет одного HTTP-вызова листинга: админский `browse_timeout_seconds`,
+    /// но не выше [`LISTING_BUDGET_CAP`]. Админский таймаут — про ожидание
+    /// одного ответа пира (по умолчанию 90 с), а клиенты (`slskd_api` в
+    /// soularr) ждут ответ 60 с и на большем просто рвут соединение.
+    pub fn listing_budget(&self) -> std::time::Duration {
+        listing_budget_secs(self.config.browse_timeout_seconds)
     }
 
     /// Заказ целой папки: срочная очередь — владелец ждёт, что пошло качаться.
@@ -1188,6 +1230,41 @@ impl Engine {
 /// Absolute budget from enqueue through search to side-effect admission.
 /// After acceptance the caller waits for the actual result, never a false timeout.
 const COMMAND_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Потолок бюджета HTTP-вызова листинга. `slskd_api` (и soularr на нём) по
+/// умолчанию ждёт ответ 60 с (`request_timeout`) и на большем рвёт соединение
+/// (`ReadTimeout`), помечая пира «broken». 20 с — втрое меньше клиентского
+/// ожидания и вдвое меньше worst-case двух походов прежней реализации
+/// (2 × `browse_timeout_seconds` = 180 с по умолчанию).
+pub const LISTING_BUDGET_CAP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Бюджет HTTP-вызова листинга из админского `browse_timeout_seconds`:
+/// не меньше секунды (ноль смысла не имеет) и не больше [`LISTING_BUDGET_CAP`].
+fn listing_budget_secs(admin_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(admin_secs.max(1)).min(LISTING_BUDGET_CAP)
+}
+
+#[cfg(test)]
+mod listing_budget_tests {
+    use super::*;
+
+    #[test]
+    fn budget_caps_the_admin_timeout_below_the_client_wait() {
+        // Админский таймаут по умолчанию — 90 с, но клиент `slskd_api` ждёт
+        // 60 с и на большем рвёт вызов: бюджет обязан быть ниже.
+        assert_eq!(listing_budget_secs(90), LISTING_BUDGET_CAP);
+        assert_eq!(listing_budget_secs(5), std::time::Duration::from_secs(5));
+        // Ноль не превращается в «ждать вечно» и не даёт нулевой бюджет.
+        assert_eq!(listing_budget_secs(0), std::time::Duration::from_secs(1));
+        assert!(LISTING_BUDGET_CAP < std::time::Duration::from_secs(60));
+    }
+}
+
+/// Бюджет одного ожидания ответа пира: явный от вызывающего или админский
+/// `browse_timeout_seconds`.
+fn peer_budget(requested: Option<std::time::Duration>, config: &Config) -> std::time::Duration {
+    requested.unwrap_or_else(|| std::time::Duration::from_secs(config.browse_timeout_seconds))
+}
 
 /// Ёмкость каждого канала. Реальный трафик — единицы команд в минуту;
 /// маленькая ёмкость делает переполнение заметным сразу, а не «потом».
@@ -1435,7 +1512,11 @@ fn run_engine(
                 };
                 let _ = reply.send(outcome);
             }
-            Command::Browse { user, reply } => {
+            Command::Browse {
+                user,
+                timeout,
+                reply,
+            } => {
                 if pending_peer_waits
                     .iter()
                     .any(|wait| wait.user == user && matches!(wait.reply, PeerWaitReply::Browse(_)))
@@ -1443,18 +1524,24 @@ fn run_engine(
                     let _ = reply.send(Err(format!(
                         "листинг {user} уже запрошен: ответ ещё не пришёл"
                     )));
+                } else if let Some(directories) = client.take_browse_result(&user) {
+                    // Листинг уже пришёл, но его никто не забрал: предыдущий
+                    // вызов истёк по бюджету, а ответ опоздал. Библиотека
+                    // держит такой ответ `PEER_REPLY_TTL` (10 мин) — отдаём
+                    // его без нового похода к пиру.
+                    let _ = reply.send(Ok(folder_entries(directories)));
                 } else {
-                    let _ = client.take_browse_result(&user);
+                    #[cfg(test)]
+                    p1_tests::before_listing(&user);
+                    let budget = peer_budget(timeout, &config);
                     match client.browse_user(&user) {
                         Ok(()) => {
-                            let timeout_secs = config.browse_timeout_seconds;
                             pending_peer_waits.push(PendingPeerWait {
                                 user,
                                 folder: None,
                                 what: "листинг расшаренного",
-                                deadline: std::time::Instant::now()
-                                    + std::time::Duration::from_secs(timeout_secs),
-                                timeout_secs,
+                                deadline: std::time::Instant::now() + budget,
+                                timeout_secs: budget.as_secs().max(1),
                                 reply: PeerWaitReply::Browse(reply),
                             });
                         }
@@ -1467,6 +1554,7 @@ fn run_engine(
             Command::FolderContents {
                 user,
                 folder,
+                timeout,
                 reply,
             } => {
                 if pending_peer_waits.iter().any(|wait| {
@@ -1475,18 +1563,22 @@ fn run_engine(
                     let _ = reply.send(Err(format!(
                         "содержимое папки {user}/{folder} уже запрошено: ответ ещё не пришёл"
                     )));
+                } else if let Some(directories) = client.take_folder_contents(&user, &folder) {
+                    // Ответ на прошлый запрос этой папки уже пришёл без
+                    // получателя — отдаём из кэша библиотеки, без похода.
+                    let _ = reply.send(Ok(folder_entry_from_dirs(&folder, directories)));
                 } else {
-                    let _ = client.take_folder_contents(&user, &folder);
+                    #[cfg(test)]
+                    p1_tests::before_listing(&user);
+                    let budget = peer_budget(timeout, &config);
                     match client.request_folder_contents(&user, &folder) {
                         Ok(()) => {
-                            let timeout_secs = config.browse_timeout_seconds;
                             pending_peer_waits.push(PendingPeerWait {
                                 user,
                                 folder: Some(folder),
                                 what: "содержимое папки",
-                                deadline: std::time::Instant::now()
-                                    + std::time::Duration::from_secs(timeout_secs),
-                                timeout_secs,
+                                deadline: std::time::Instant::now() + budget,
+                                timeout_secs: budget.as_secs().max(1),
                                 reply: PeerWaitReply::FolderContents(reply),
                             });
                         }

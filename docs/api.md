@@ -120,7 +120,7 @@ The subset Soulbeet needs. Same auth as `/api/*` (key or session), same key.
 | GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |
-| POST | `/api/v0/users/{user}/directory` | `{directory}` → `[{name, fileCount, files:[{filename, size, code, extension, attributes}]}]` as `slskd_api.users.directory()` expects; `404` if the peer is blacklisted, `503 directory_unavailable` if the peer returns no listing |
+| POST | `/api/v0/users/{user}/directory` | `{directory}` → `[{name, fileCount, files:[{filename, size, code, extension, attributes}]}]` as `slskd_api.users.directory()` expects; `404` if the peer is blacklisted, `503 directory_unavailable` if the peer returns no listing, `503 directory_timeout` (`retryable`) if the peer does not answer within the budget (`browse_timeout_seconds`, capped at 20 s — below the 60 s `slskd_api` client timeout) |
 
 Batched files land in `<v0_download_dir>/<destination>/<basename>`, so the client mounts
 `v0_download_dir` as its `DOWNLOAD_PATH` (see `examples/compose.soulbeet.yaml`).
