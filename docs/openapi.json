@@ -2489,8 +2489,8 @@
         "tags": [
           "v0"
         ],
-        "summary": "slskd: загрузки одного пира",
-        "description": "`404`, если у пира нет ни одной передачи.",
+        "summary": "slskd: загрузки одного пира (один объект UserResponse)",
+        "description": "`200` — ОДИН объект `{username, directories:[{directory, fileCount, files:[…]}]}`, как `UserResponse` в slskd (а не список групп: список отдаёт `GET /api/v0/transfers/downloads`). `404`, если у пира нет ни одной передачи.",
         "parameters": [
           {
             "name": "user",
@@ -2504,14 +2504,11 @@
         ],
         "responses": {
           "200": {
-            "description": "Группы передач пира",
+            "description": "Передачи пира одним объектом",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/SlskdTransferGroup"
-                  }
+                  "$ref": "#/components/schemas/SlskdTransferGroup"
                 }
               }
             }
@@ -2524,6 +2521,87 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          }
+        }
+      },
+      "post": {
+        "operationId": "post_api_v0_transfers_downloads_user",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: заказать файлы у пира (enqueue)",
+        "description": "Тело — ГОЛЫЙ МАССИВ `[{\"filename\",\"size\"}]`, как у slskd и его клиента `slskd_api` (`session.post(url, json=files)`); объект `{files, options?, id?}` тоже принимается (расширение: `id` даёт идемпотентность, повтор — `409`). Ответ как у slskd: `201 {enqueued, failed}` даже при частичных отказах (в отличие от батча). Пустой `destination`/его отсутствие — путь из настроек. Разрешено ключу `read_only`.",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/SlskdBatchFile"
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "required": [
+                      "files"
+                    ],
+                    "properties": {
+                      "files": {
+                        "type": "array",
+                        "items": {
+                          "$ref": "#/components/schemas/SlskdBatchFile"
+                        }
+                      },
+                      "id": {
+                        "type": "string",
+                        "description": "id батча от клиента; иначе UUID"
+                      },
+                      "options": {
+                        "$ref": "#/components/schemas/SlskdBatchOptions"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Файлы приняты (частичные отказы — в `failed`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/V0EnqueueResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Пустой список файлов или недопустимый `destination`"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "description": "Батч с таким `id` уже существует"
           }
         }
       }
@@ -3255,11 +3333,16 @@
         "type": "object",
         "required": [
           "directory",
+          "fileCount",
           "files"
         ],
         "properties": {
           "directory": {
             "type": "string"
+          },
+          "fileCount": {
+            "type": "integer",
+            "description": "Число файлов в каталоге (у slskd — DirectoryResponse.FileCount)"
           },
           "files": {
             "type": "array",
@@ -3357,6 +3440,51 @@
             }
           },
           "failures": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "filename",
+                "message"
+              ],
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "V0EnqueueResponse": {
+        "type": "object",
+        "required": [
+          "enqueued",
+          "failed"
+        ],
+        "properties": {
+          "enqueued": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "id",
+                "filename"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "filename": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "failed": {
             "type": "array",
             "items": {
               "type": "object",
