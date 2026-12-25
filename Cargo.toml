@@ -20,26 +20,32 @@ axum = { version = "0.7", default-features = false, features = ["json", "http1",
 axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
 # Крипто-провайдер выбираем сами: ring собирается без cmake/nasm и переживает
 # кросс-сборку aarch64-musl (aws-lc-rs требует внешний тулчейн).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Без `logging`: rustls пишет в `log`, а log-бэкенд в демоне не установлен —
+# записи всё равно выбрасывались, поэтому фича только тянула крейт `log`.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
-tracing = "0.1"
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+# `attributes` (proc-macro `tracing-attributes`) и `log`-мост проекту не нужны:
+# в коде нет `#[instrument]`, события идут напрямую в tracing-subscriber.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 # CIDR для машинных API-ключей (ограничение по адресу клиента).
 ipnet = "2"
 # Пароль веб-морды хранится хешем argon2id (смена — в «Настройках»).
-argon2 = "0.5"
+# Соль для argon2id берём из UUID (OS RNG), поэтому фича `rand` не нужна.
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash"] }
 # SHA-1 для TOTP (RFC 6238) берём у `ring` — тот же провайдер, что у TLS:
 # своя компрессионная функция в security-коде не нужна, а лишних крейтов нет.
 ring = "0.17"
 libc = "0.2"
 
 [dev-dependencies]
-tower = { version = "0.4", features = ["util"] }
+# ServiceExt (`oneshot`) в тестах; `log`/`make` из дефолтных фич не нужны.
+tower = { version = "0.4", default-features = false, features = ["util"] }
 
 [profile.release]
 opt-level = "s"
