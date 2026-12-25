@@ -3,6 +3,25 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.1
+
+- **slskd compatibility gap closed:** `POST /api/v0/transfers/downloads/{username}` — the
+  obsolete route soularr actually calls through `slskd_api.transfers.enqueue`. Body is a bare
+  array `[{"filename","size"}]` like slskd's `IEnumerable<QueueDownloadRequest>`; answer is
+  `201 {"enqueued":[…],"failed":[…]}`. Before this, soularr's native enqueue got `405` and
+  needed a rewrite shim (see `docs/compat-matrix.md`).
+- `GET /api/v0/transfers/downloads/{username}` returns one `UserResponse` object
+  (`{username, directories}`) as slskd does, not a list of groups; directories carry
+  `fileCount`. The list form stays on `GET /api/v0/transfers/downloads`.
+- `read_only` API keys may enqueue per-user downloads (same class of action as batches).
+- Dependency audit: 134 → 130 packages in `Cargo.lock`, no new crates, no upgrades —
+  unused features dropped (`rustls/logging`, `toml` parse-only, `tracing` without
+  attributes/log bridge, `argon2` without `rand`).
+- CI now gates three road-map budgets: release binary ≤ 6 MiB, ≤ 140 packages in
+  `Cargo.lock`, and startup to `/api/status` ≤ 1 s (measured ~270–390 ms).
+- Tests: ENOSPC on every write stage, and resume after `SIGKILL` (queue, pause, partial
+  file) are pinned by integration tests.
+
 ## 0.12.0
 
 - History writes no longer cost O(n²): retry families are looked up through a
