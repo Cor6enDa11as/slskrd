@@ -3,6 +3,18 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.2
+
+- Two routes that the `slskd_api` 0.2.4 client (used by soularr) calls and we answered `404`:
+  - `GET /api/v0/application/version` — a bare JSON string as slskd returns. Until our own
+    version reaches the route-shape floor (`0.22.3`) it reports that floor, because clients
+    branch on `slskd_version_check("0.22.2")` to decide whether `users/{u}/directory` is a
+    list or a single object. Own version stays in `/api/v0/application`.
+  - `POST /api/v0/users/{username}/directory` `{"directory": "…"}` — one directory of a peer
+    in slskd's `Directory` shape (`name`, `fileCount`, `files[]` with full backslash paths,
+    `extension`, `code`, `isLocked`, `attributeCount`, `attributes` pairs). Served from the
+    existing browse path, banned peer answers `404` like slskd.
+
 ## 0.12.1
 
 - **slskd compatibility gap closed:** `POST /api/v0/transfers/downloads/{username}` — the
