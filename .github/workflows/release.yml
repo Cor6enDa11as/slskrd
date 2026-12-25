@@ -44,29 +44,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - name: Make the target directory writable for the cross container
+      # ⛔ Cross-образ НЕ содержит Rust: он `FROM scratch` с одним musl-тулчейном
+      # в `/x-tools/.../bin` и рассчитан на CLI `cross`, который монтирует тулчейн
+      # хоста. Запускать в нём `cargo` напрямую бессмысленно (127, run 51851388906).
+      # Ставим сам CLI и собираем им.
+      - name: Install cross (aarch64)
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: mkdir -p target
+        run: cargo install cross --version 0.2.5 --locked
 
-      # ⛔ Zig как кросс-линкер здесь не годится: clang в Zig 0.13 не знает
-      # `-mfix-cortex-a53-843419`, который rustc добавляет для aarch64-musl
-      # (run 51849378531: «Unknown Clang option»). Берём официальный
-      # cross-образ: внутри готовый GCC-тулчейн с musl-либами.
-      - name: Build static binary (aarch64 via cross image)
+      - name: Build static binary (aarch64 via cross)
         if: matrix.target == 'aarch64-unknown-linux-musl'
-        run: |
-          set -euo pipefail
-          # ⛔ У образа нет `cargo` в PATH по умолчанию (run 51850433181:
-          # «exec: "cargo": executable file not found»): тулчейн лежит в
-          # /root/.cargo/bin, а entrypoint рассчитан на `cross`. Заходим через
-          # bash и выставляем PATH сами.
-          docker run --rm \
-            -v "$PWD":/project \
-            -w /project \
-            -e CARGO_TARGET_DIR=/project/target \
-            --entrypoint /bin/bash \
-            ghcr.io/cross-rs/aarch64-unknown-linux-musl:0.2.5 \
-            -lc 'export PATH=/root/.cargo/bin:$PATH; cargo build --release --locked --target aarch64-unknown-linux-musl'
+        run: cross build --release --locked --target aarch64-unknown-linux-musl
 
       - name: Build static binary (x86_64 native musl)
         if: matrix.target == 'x86_64-unknown-linux-musl'
