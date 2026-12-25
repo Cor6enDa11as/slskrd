@@ -23,6 +23,21 @@ tests link the modules through `#[path]`, and `id`-based code must refer to them
 | `webauth` | bin | web credentials, argon2id, sessions, password reset, file writers |
 | `web` | bin | the embedded single-file UI (`web/index.html` via `include_str!`) |
 
+### Dependency features
+
+Every feature in `Cargo.toml` must point at code that uses it; `default-features = false`
+is the norm, not the exception.
+
+| Crate | Features | Why exactly these |
+| --- | --- | --- |
+| `tokio` | `rt-multi-thread`, `macros`, `net`, `signal`, `time`, `sync` | runtime + `#[tokio::main]`/`#[tokio::test]`, `TcpListener` in `main`, `ctrl_c`, `sleep`/`timeout`, `oneshot`. No `fs`/`process` code exists. |
+| `axum` | `json`, `http1`, `query`, `tokio` | the router returns JSON, serves HTTP/1, uses `Query<...>` extractors. |
+| `tracing` | `std` | no `#[instrument]`, no `log` backend — `attributes`/`log` would be dead weight. |
+| `tracing-subscriber` | `fmt`, `env-filter` | `fmt()` + `EnvFilter::try_from_default_env`. |
+| `argon2` | `alloc`, `password-hash` | salts come from `Uuid::new_v4()` (OS RNG), so `rand` is unused. |
+| `toml` | `parse` | config is only read (`from_str`), never written. |
+| `rustls` | `ring`, `std`, `tls12` | no `logging`: nothing installs a `log` backend, so those records were dropped. |
+
 ## Request path
 
 ```
