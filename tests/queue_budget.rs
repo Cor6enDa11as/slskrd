@@ -872,7 +872,7 @@ mod engine {
         #[ignore = "доказательство квадратичного trim_history: запускать вручную"]
         fn trim_history_cost_grows_quadratically_with_history_length() {
             let mut costs = Vec::new();
-            for stage in [500usize, 1000, 2000] {
+            for stage in [500usize, 1000, 2000, 4000, 8000] {
                 let state = State::default();
                 for index in 0..stage {
                     let id = queue(&state, index);
@@ -881,9 +881,22 @@ mod engine {
                 let started = Instant::now();
                 state.trim_history(200);
                 let elapsed = started.elapsed();
+                // Второй прогон на том же объёме, но с уже разобранными
+                // семействами: гейт `families_complete` пропускает нормализацию.
+                let ready = State::default();
+                for index in 0..stage {
+                    let id = queue(&ready, index);
+                    ready.update_download(&id, |live| live.status = "succeeded".to_owned());
+                }
+                let _ = ready.persistence_snapshot();
+                let warm_started = Instant::now();
+                ready.trim_history(200);
+                let warm = warm_started.elapsed();
                 eprintln!(
-                    "queue-budget: trim_history(200) при n={stage}: {elapsed:?} ({:.0} µs/запись)",
-                    elapsed.as_secs_f64() * 1e6 / stage as f64
+                    "queue-budget: trim_history(200) при n={stage}: {elapsed:?} (холодно, с \
+                     нормализацией) / {warm:?} (семейства готовы) — {:.0} / {:.0} µs/запись",
+                    elapsed.as_secs_f64() * 1e6 / stage as f64,
+                    warm.as_secs_f64() * 1e6 / stage as f64
                 );
                 costs.push((stage, elapsed.as_secs_f64()));
             }

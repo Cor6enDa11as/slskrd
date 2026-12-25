@@ -912,6 +912,62 @@ fn normalize_retry_families(inner: &mut Inner) {
     }
 }
 
+/// Все ли записи уже разобраны по семействам.
+///
+/// ⛔ Полная нормализация на каждом сохранении и каждом срезе истории стоила
+/// O(n) дорогих операций (клон строки пира, `Vec`, `BTreeSet` на запись) — на
+/// 8000 записях это сотни миллисекунд в самом горячем пути `save_state`.
+/// Запись без `retry_family` — единственный признак «ещё не разобрана»: все
+/// точки записи (`put_download`, `begin_or_reuse`, `begin_retry_or_reuse`,
+/// `set_retry_parent`) проставляют семейство, а записи, поднятые с диска,
+/// получают его при первом же проходе. Проверка — проход без аллокаций, он
+/// дешевле одной нормализации на порядки.
+fn families_complete(inner: &Inner) -> bool {
+    inner
+        .downloads
+        .values()
+        .all(|record| record.retry_family.is_some())
+}
+
+/// Есть ли в истории хоть одно семейство ретраев (цепочка или общий корень).
+///
+/// ⛔ `trim_history` обязан нормализовать семейства ДО удаления: иначе пиры
+/// удаляемых записей не перейдут выжившим, а `succeeded_id` на уже срезанную
+/// запись перестанет блокировать новый ретрай (регресс ловится тестом
+/// `trimmed_success_still_blocks_retry_without_returning_a_missing_existing_id`).
+/// Но платить за это на каждом срезе незачем: у обычной истории (независимые
+/// загрузки) семейств нет вовсе, и проход ничего не меняет. Проверка дешёвая —
+/// ни одной аллокации.
+fn has_retry_families(inner: &Inner) -> bool {
+    inner.downloads.values().any(|record| {
+        record.retry_of.is_some()
+            || record.retry_family.as_ref().is_some_and(|family| {
+                family.root_id != record.id || family.attempted_peers.len() > 1
+            })
+    })
+}
+
+/// Разобрать семейства, только если есть неразобранные записи.
+///
+/// Запись без `retry_family` — единственный признак «ещё не разобрана»: все
+/// точки записи (`put_download`, `begin_or_reuse`, `begin_retry_or_reuse`,
+/// `set_retry_parent`) проставляют семейство, а записи, поднятые с диска,
+/// получают его при первом же проходе. Проверка — проход без аллокаций, он
+/// дешевле одной нормализации на порядки, а сама нормализация на 8000 записях
+/// стоит сотни миллисекунд в самом горячем пути `save_state`.
+fn normalize_retry_families_if_needed(inner: &mut Inner) {
+    if !families_complete(inner) {
+        normalize_retry_families(inner);
+    }
+}
+
+/// Нормализовать перед срезом истории: семейства есть, или записи не разобраны.
+fn normalize_retry_families_before_trim(inner: &mut Inner) {
+    if !families_complete(inner) || has_retry_families(inner) {
+        normalize_retry_families(inner);
+    }
+}
+
 fn existing_retry_member(
     inner: &Inner,
     family: &RetryFamily,
@@ -997,7 +1053,7 @@ impl State {
         if inner.downloads.len() <= keep {
             return;
         }
-        normalize_retry_families(&mut inner);
+        normalize_retry_families_before_trim(&mut inner);
         let mut finished: Vec<(String, u64)> = inner
             .downloads
             .iter()
@@ -1674,7 +1730,7 @@ impl State {
         &self,
     ) -> (Vec<DownloadRecord>, Vec<(String, String, String, u64)>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        normalize_retry_families(&mut inner);
+        normalize_retry_families_if_needed(&mut inner);
         (
             inner.downloads.values().cloned().collect(),
             inner.pending.clone(),
