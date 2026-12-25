@@ -53,6 +53,29 @@ The command reads only `state_dir` from the TOML, writes a one-time argon2id has
 and change the pair in Settings. There is no e-mail recovery and no reset button in the UI
 by design — shell access to the host is the root of trust.
 
+## Two-factor sign-in (TOTP)
+
+RFC 6238: 6 digits, 30-second step, ±1 step tolerance, 160-bit secret. Nothing leaves the
+host — the secret lives in `<state_dir>/web_auth.json` (mode 0600) and codes are computed
+locally by any authenticator app (Aegis, 1Password, KeePassXC, Google Authenticator).
+
+Settings → *Two-factor sign-in*:
+
+1. **Enable** (current password required) → the panel shows a base32 secret and an
+   `otpauth://` link. There is no QR code: the UI runs under a CSP that forbids external
+   scripts and no encoder is bundled, so type the secret into the app or open the link.
+2. Enter the current code → **Confirm**. Ten backup codes are shown **once**; only argon2id
+   hashes are stored. Lose the list and the codes are gone — recovery is `reset-password`,
+   which removes TOTP together with the password.
+3. Sign-in becomes two steps: password, then the six-digit code or one backup code (burned
+   on use). A wrong password and a wrong code answer the same `bad_credentials`; repeated
+   wrong codes are throttled by the same per-IP counter as passwords.
+4. **Disable** requires a live code — a bare password does not turn the factor off.
+
+TOTP attaches only to a real credentials file: on the built-in `admin`/`admin` the API
+refuses (`slskrd reset-password` is the way back if the secret or the app is lost; it
+prints that TOTP was removed).
+
 ## Machine API keys
 
 Humans sign in with a cookie session; scripts, Soulbeet and the MCP server use API keys.
@@ -157,6 +180,15 @@ systemctl restart slskrd && curl -s http://127.0.0.1:5030/healthz
 
 Back up first (previous section). `x86_64-unknown-linux-musl` is published for the same
 tag; `ghcr.io/cor6enda11as/slskrd:latest` is a multi-arch container image.
+
+## Webhooks
+
+Terminal outcomes (`succeeded`, `failed`, `cancelled`) can be pushed to an HTTP endpoint
+instead of polled: `webhook_urls`, `webhook_events`, `webhook_attempts` (1..10, linear
+backoff capped at 2 s) and `webhook_token` → header `X-Slskrd-Token`. The last 50
+deliveries and per-endpoint counters are in `GET /api/webhooks`; Prometheus series are
+`slskrd_webhook_deliveries_total` / `slskrd_webhook_failures_total`. Payloads and the
+"queued file never started" case: [webhooks.md](webhooks.md).
 
 ## Diagnostics
 

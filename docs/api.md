@@ -2,7 +2,12 @@
 
 Base URL: `http://127.0.0.1:5030` unless you changed `http_bind` (or the `https_bind`
 with TLS). Every response is JSON; errors carry `{"error": "<human text>", "code":
-"<machine code>"}`. Version: 0.10.x.
+"<machine code>"}`. Version: 0.12.x.
+
+Machine-readable contract: [`openapi.json`](openapi.json) — OpenAPI 3.1 for every route,
+including the slskd-compatible `/api/v0` layer. CI (`OpenAPI drift`) fails when a route in
+`src/api.rs` has no entry there or when `info.version` diverges from `Cargo.toml`, so the
+spec is never a stale document.
 
 ## Authentication
 
