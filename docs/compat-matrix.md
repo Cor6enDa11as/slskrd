@@ -173,3 +173,41 @@ completed transfers through the API.
   extra round-trip to `/responses`; slskd embeds the array on that flag — worth matching.
 - aurral sends `X-API-KEY`; `slskrd` accepts it (header names are case-insensitive and the
   gate reads `X-Api-Key`).
+
+## Tubifarry (2026-12-25, slskrd 0.12.2)
+
+[Tubifarry](https://github.com/TypNull/Tubifarry) is a Lidarr plugin (C#, `2.4.0.1 develop`)
+that turns slskd into a Lidarr **indexer + download client** (`SlskdIndexer`,
+`SlskdDownloadManager`).
+
+What the run established:
+
+| Step | Result |
+| --- | --- |
+| Plugin package | releases ship `tubi-net8.zip` / `tubi-net10.zip`; unpacked into `/config/plugins/TypNull/Tubifarry/` |
+| Plugin loaded by Lidarr | **yes** — `GET /api/v1/plugin` lists `Tubifarry 2.4.0.1 (develop)` with its settings schema |
+| Indexer created via `POST /api/v1/indexer` | **201** — fields `baseUrl`, `apiKey`, `fileLimit`, `maximumPeerQueueLength`, `minimumPeerUploadSpeed`, `includeFileExtensions`, … |
+| Indexer connection test (`POST /api/v1/indexer/test`) | **200 `{}`** — Tubifarry reached `slskrd` |
+| Album search through Lidarr | **blocked by the environment**: Lidarr's own metadata backend `api.lidarr.audio` answers **403 (Cloudflare)**, so `POST /api/v1/release` fails with `503 SkyHookException` before Tubifarry's part |
+
+### JSON key case: slskd accepts PascalCase, `slskrd` does not
+
+Verified by hand against the daemon (0.12.2):
+
+| Body | `slskrd` answer |
+| --- | --- |
+| `{"searchText":"…"}` | **201** |
+| `{"SearchText":"…"}` | **400** `searchText обязателен` |
+| `{"Filename":"…","Size":42}` (bare array) | **400** deserialization error |
+
+slskd runs on ASP.NET Core, whose JSON binder is **case-insensitive** by default, so a .NET
+consumer (Tubifarry is one) may send `PascalCase` and still be served. For `slskrd` every such
+POST fails. Fix direction: normalise request keys case-insensitively (lowercase the first
+letter, recursively) for `/api/v0` bodies, and keep the camelCase form working.
+
+### Not verified
+
+- A full search→download cycle through Tubifarry: needs Lidarr metadata (403) or a
+  fixture-seeded library, plus a real Lidarr release-selection run.
+- Its download-client path (`SlskdDownloadManager`) — it is only reached after an indexer
+  search returns a release.
