@@ -208,6 +208,21 @@ impl Store {
         })())
     }
 
+    /// Test-only seam: fail the next write at `stage` (`before_write`,
+    /// `after_write`, `after_file_sync`, `before_rename`, `after_rename`,
+    /// `after_dir_sync`). A failed write must never publish a partial
+    /// generation, so the fault is injected before or after the real I/O step.
+    #[cfg(test)]
+    pub fn fail_at(&self, stage: &'static str) {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner()) = Some(stage);
+    }
+
+    /// Test-only seam: stop injecting failures.
+    #[cfg(test)]
+    pub fn clear_fault(&self) {
+        *self.fault.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     fn stage(&self, name: &'static str) -> io::Result<()> {
         #[cfg(test)]
         {
@@ -290,6 +305,37 @@ mod tests {
         state
     }
 
+    /// Every boundary of the atomic write, in the order `write_snapshot` hits it.
+    const WRITE_STAGES: [&str; 6] = [
+        "before_write",
+        "after_write",
+        "after_file_sync",
+        "before_rename",
+        "after_rename",
+        "after_dir_sync",
+    ];
+
+    fn temporary_file(store: &Store) -> PathBuf {
+        store
+            .path
+            .parent()
+            .expect("state path has a parent")
+            .join("state.json.tmp")
+    }
+
+    fn directory(store: &Store) -> PathBuf {
+        store
+            .path
+            .parent()
+            .expect("state path has a parent")
+            .to_path_buf()
+    }
+
+    fn committed_generation(store: &Store) -> serde_json::Value {
+        let text = std::fs::read_to_string(&store.path).expect("committed state.json");
+        serde_json::from_str(&text).expect("committed state.json must stay valid JSON")
+    }
+
     #[test]
     fn clones_share_the_save_mutex() {
         let store = store();
@@ -369,14 +415,7 @@ mod tests {
     #[test]
     fn injected_io_failures_leave_an_old_or_new_coherent_generation() {
         // Process-level injection verifies ordering/visibility, not physical power loss.
-        for stage in [
-            "before_write",
-            "after_write",
-            "after_file_sync",
-            "before_rename",
-            "after_rename",
-            "after_dir_sync",
-        ] {
+        for stage in WRITE_STAGES {
             let store = store();
             store.save_state(&state("old")).unwrap();
             *store.fault.lock().unwrap() = Some(stage);
@@ -400,6 +439,164 @@ mod tests {
             store.save_state(&state("recovered")).unwrap();
             assert!(store.health_error().is_none());
             std::fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn injected_failure_at_every_stage_leaves_no_temporary_file_and_the_next_save_wins() {
+        // "Disk full" means write_snapshot returns Err; nothing may be left for
+        // the next attempt to trip over, and the retry must produce a full generation.
+        for stage in WRITE_STAGES {
+            let store = store();
+            store.save_state(&state("old")).unwrap();
+            let dir = directory(&store);
+
+            store.fail_at(stage);
+            assert!(store.save_state(&state("new")).is_err(), "{stage}");
+            assert!(
+                !temporary_file(&store).exists(),
+                "{stage} left a state.json.tmp behind"
+            );
+
+            store.clear_fault();
+            // The previously committed generation must still be readable as-is.
+            let snapshot = store
+                .load_snapshot()
+                .unwrap_or_else(|e| panic!("{stage}: {e}"));
+            let expected = if ["after_rename", "after_dir_sync"].contains(&stage) {
+                "new"
+            } else {
+                "old"
+            };
+            assert_eq!(snapshot.downloads.len(), 1, "{stage}");
+            assert_eq!(snapshot.downloads[0].id, expected, "{stage}");
+            assert_eq!(snapshot.pending[0].0, expected, "{stage}");
+
+            store
+                .save_state(&state("retry"))
+                .unwrap_or_else(|e| panic!("{stage}: {e}"));
+            assert!(store.health_error().is_none(), "{stage}");
+            let snapshot = Store::new(&dir).load_snapshot().unwrap();
+            assert_eq!(snapshot.downloads[0].id, "retry", "{stage}");
+            assert_eq!(snapshot.pending[0].0, "retry", "{stage}");
+            assert!(!temporary_file(&store).exists(), "{stage}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn injected_failure_never_publishes_a_partial_generation() {
+        // The interesting claim is byte-level: before the rename the committed
+        // file is untouched, after it the file is a complete new generation --
+        // never a truncated or interleaved one.
+        for stage in WRITE_STAGES {
+            let store = store();
+            store.save_state(&state("old")).unwrap();
+            let dir = directory(&store);
+            let before = std::fs::read(&store.path).unwrap();
+
+            store.fail_at(stage);
+            assert!(store.save_state(&state("new")).is_err(), "{stage}");
+
+            let after = std::fs::read(&store.path)
+                .unwrap_or_else(|e| panic!("{stage} lost the canonical file: {e}"));
+            let renamed = ["after_rename", "after_dir_sync"].contains(&stage);
+            let expected = if renamed { "new" } else { "old" };
+            if renamed {
+                assert_ne!(after, before, "{stage} must commit the new generation");
+            } else {
+                assert_eq!(after, before, "{stage} rewrote the committed generation");
+            }
+
+            let generation = committed_generation(&store);
+            assert_eq!(generation["version"], 1, "{stage}");
+            assert_eq!(
+                generation["downloads"].as_array().unwrap().len(),
+                1,
+                "{stage}"
+            );
+            assert_eq!(generation["downloads"][0]["id"], expected, "{stage}");
+            assert_eq!(generation["pending"][0][0], expected, "{stage}");
+
+            store.clear_fault();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn injected_failure_health_is_shared_sticky_and_cleared_by_the_next_save() {
+        let store = store();
+        store.save_state(&state("old")).unwrap();
+        let clone = store.clone();
+        assert!(clone.health_error().is_none());
+
+        store.fail_at("after_file_sync");
+        let error = store.save_state(&state("new")).unwrap_err();
+        assert!(error.to_string().contains("after_file_sync"), "{error}");
+        let health = clone
+            .health_error()
+            .expect("a clone must see the writer's health error");
+        assert_eq!(health, store.health_error().unwrap());
+        assert!(health.contains("after_file_sync"), "{health}");
+
+        store.clear_fault();
+        // Dropping the injection and reading the old generation must not hide
+        // that the last write failed.
+        assert!(clone.load_snapshot().is_ok());
+        assert!(
+            store.health_error().is_some(),
+            "reads must not clear write errors"
+        );
+        assert!(clone.health_error().is_some());
+
+        clone.save_state(&state("recovered")).unwrap();
+        assert!(store.health_error().is_none());
+        assert_eq!(
+            Store::new(&directory(&store)).load().unwrap()[0].id,
+            "recovered"
+        );
+        std::fs::remove_dir_all(directory(&store)).unwrap();
+    }
+
+    #[test]
+    fn failed_first_save_publishes_nothing_before_the_rename() {
+        // A fresh state directory has no previous generation to fall back on,
+        // so a partial file would be read as the real one on the next start.
+        for stage in WRITE_STAGES {
+            let store = store();
+            let dir = directory(&store);
+            store.fail_at(stage);
+            assert!(store.save_state(&state("first")).is_err(), "{stage}");
+            assert!(
+                !temporary_file(&store).exists(),
+                "{stage} left a state.json.tmp behind"
+            );
+
+            let renamed = ["after_rename", "after_dir_sync"].contains(&stage);
+            assert_eq!(
+                store.path.exists(),
+                renamed,
+                "{stage} published a canonical file too early"
+            );
+            let snapshot = Store::new(&dir)
+                .load_snapshot()
+                .unwrap_or_else(|e| panic!("{stage}: {e}"));
+            if renamed {
+                assert_eq!(snapshot.downloads[0].id, "first", "{stage}");
+            } else {
+                assert!(snapshot.downloads.is_empty(), "{stage}");
+                assert!(snapshot.pending.is_empty(), "{stage}");
+            }
+            assert!(
+                store.health_error().unwrap().contains(stage),
+                "{stage} must be reported as a health error"
+            );
+
+            store.clear_fault();
+            store.save_state(&state("first")).unwrap();
+            assert!(store.health_error().is_none(), "{stage}");
+            assert_eq!(Store::new(&dir).load_pending().unwrap()[0].0, "first");
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 

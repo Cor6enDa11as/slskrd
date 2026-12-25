@@ -421,6 +421,99 @@ fn actual_write_error_is_returned_shared_and_sticky_until_success() {
 }
 
 #[test]
+fn an_interrupted_temporary_file_is_never_read_as_canonical_state() {
+    // Оборванная запись живёт только в state.json.tmp; читатель обязан её
+    // игнорировать, иначе «диск кончился» подменит состояние полу-JSON'ом.
+    let dir = temp_dir("partial-tmp");
+    let store = Store::new(&dir);
+    std::fs::write(
+        dir.join("state.json.tmp"),
+        r#"{"version":1,"downloads":[{"id":"half"#,
+    )
+    .unwrap();
+
+    assert!(
+        store.load().unwrap().is_empty(),
+        "полуфайл не должен читаться"
+    );
+    store.save(&[record("a", "succeeded")]).unwrap();
+    assert!(
+        !dir.join("state.json.tmp").exists(),
+        "мусор должен исчезнуть"
+    );
+    assert_eq!(Store::new(&dir).load().unwrap()[0].id, "a");
+
+    // Уже сохранённое поколение тоже не перебивается мусором рядом.
+    std::fs::write(
+        dir.join("state.json.tmp"),
+        "{\"version\":1,\"downloads\":[{",
+    )
+    .unwrap();
+    let loaded = Store::new(&dir).load().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].id, "a");
+    assert!(Store::new(&dir).health_error().is_none());
+}
+
+/// Настоящий ENOSPC, без инъекции: крошечный tmpfs заполняется записью.
+/// Без CAP_SYS_ADMIN (обычный CI-раннер) тест честно пропускается.
+#[cfg(target_os = "linux")]
+#[test]
+fn real_enospc_keeps_the_previous_generation_and_recovers() {
+    struct Mounted(std::path::PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    let root = temp_dir("enospc");
+    let tiny = root.join("tiny");
+    std::fs::create_dir(&tiny).unwrap();
+    let mounted = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "-o", "size=64k", "tmpfs"])
+        .arg(&tiny)
+        .status()
+        .unwrap_or_else(|e| panic!("mount не запускается: {e}"));
+    if !mounted.success() {
+        eprintln!("пропуск: нет прав на tmpfs (нужен CAP_SYS_ADMIN)");
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    let tiny = Mounted(tiny);
+
+    let store = Store::new(&tiny.0);
+    store.save(&[record("old", "succeeded")]).unwrap();
+    let committed = std::fs::read(tiny.0.join("state.json")).unwrap();
+
+    let mut huge = record("new", "succeeded");
+    huge.remote_path = "x".repeat(256 * 1024);
+    let error = store.save(std::slice::from_ref(&huge)).unwrap_err();
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::StorageFull,
+        "ожидался ENOSPC, получено: {error}"
+    );
+
+    assert_eq!(
+        std::fs::read(tiny.0.join("state.json")).unwrap(),
+        committed,
+        "неудачная запись не должна трогать сохранённое поколение"
+    );
+    assert!(
+        !tiny.0.join("state.json.tmp").exists(),
+        "остался state.json.tmp"
+    );
+    assert!(store.health_error().is_some(), "ошибка обязана быть видна");
+    assert_eq!(Store::new(&tiny.0).load().unwrap()[0].id, "old");
+
+    // Освободившееся место (tmp удалён) — следующая запись снова проходит.
+    store.save(&[record("small", "succeeded")]).unwrap();
+    assert!(store.health_error().is_none());
+    assert_eq!(Store::new(&tiny.0).load().unwrap()[0].id, "small");
+}
+
+#[test]
 fn stale_temporary_file_is_replaced_but_directory_blocker_is_an_error() {
     let dir = temp_dir("stale-tmp");
     let store = Store::new(&dir);
