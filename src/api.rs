@@ -4500,14 +4500,17 @@ fn slskd_directory(entry: &FolderEntry) -> serde_json::Value {
     })
 }
 
-/// Файл в форме slskd `File` / `slskd_api.UserFile`: `filename` — ПОЛНЫЙ путь
-/// с бэкслешами (клиент сравнивает его с именами из результатов поиска),
-/// `code` 0 — «нормальный», `isLocked` false. Атрибуты сети (битрейт,
-/// длительность, VBR, частота, разрядность) — парами `{type, value}`.
-fn slskd_user_file(directory: &str, file: &FolderFile) -> serde_json::Value {
+/// Файл в форме slskd `File` / `slskd_api.UserFile`.
+///
+/// ⛔ `filename` — ТОЛЬКО имя файла, без каталога. Пир отдаёт листинг так же, а
+/// клиент сам склеивает `file_dir + \\ + filename`: soularr делает ровно это
+/// (`soularr.py:700`), и полный путь здесь давал «music\\Bola\\Soup\\music\\Bola\\Soup\\01.flac» —
+/// загрузки падали в `Completed, Errored`, а soularr сообщал «slskd did not report
+/// N of N enqueued files». Каталог клиент берёт из `name` этой же структуры.
+fn slskd_user_file(_directory: &str, file: &FolderFile) -> serde_json::Value {
     let attributes = slskd_file_attributes(file);
     json!({
-        "filename": peer_file_path(directory, &file.name),
+        "filename": file.name,
         "size": file.size,
         "code": 0,
         "extension": file_extension(&file.name),
@@ -4535,16 +4538,6 @@ fn slskd_file_attributes(file: &FolderFile) -> Vec<serde_json::Value> {
         attributes.push(json!({ "type": 5, "value": bit_depth }));
     }
     attributes
-}
-
-/// `каталог\файл` без задвоения разделителя (Soulseek — бэкслеш).
-fn peer_file_path(directory: &str, name: &str) -> String {
-    let directory = directory.trim_end_matches('\\');
-    if directory.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{directory}\\{name}")
-    }
 }
 
 fn file_extension(name: &str) -> String {
@@ -5554,7 +5547,10 @@ mod v0_slskd_api_contract_tests {
         assert_eq!(directory.files.len(), 2);
 
         let track = &directory.files[0];
-        assert_eq!(track.filename, "shared\\Korn\\(1994) Korn\\1-01 Blind.flac");
+        assert_eq!(
+            track.filename, "1-01 Blind.flac",
+            "filename — имя файла: каталог клиент склеивает сам (soularr.py:700)"
+        );
         assert_eq!(track.size, 32_373_872);
         assert_eq!(track.code, 0);
         assert_eq!(track.extension, "flac", "расширение в нижнем регистре");
@@ -5570,20 +5566,6 @@ mod v0_slskd_api_contract_tests {
             "необъявленные атрибуты не выдумываем"
         );
         assert!(cover.attributes.is_empty());
-    }
-
-    /// Хвостовой бэкслеш папки не удваивается: пир и клиент видят один путь.
-    #[test]
-    fn v0_directory_file_path_joins_once() {
-        assert_eq!(
-            peer_file_path("shared\\Korn\\", "x.flac"),
-            "shared\\Korn\\x.flac"
-        );
-        assert_eq!(
-            peer_file_path("shared\\Korn\\\\", "x.flac"),
-            "shared\\Korn\\x.flac"
-        );
-        assert_eq!(peer_file_path("", "x.flac"), "x.flac");
     }
 
     /// Каталог из результатов поиска приходит с другим регистром/хвостовым
