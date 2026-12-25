@@ -201,18 +201,27 @@ impl Config {
     }
 
     pub fn load(path: &str) -> Result<Self, String> {
+        Self::load_with(path, |name| std::env::var(name).ok())
+    }
+
+    /// Та же загрузка с явно переданным окружением: `getenv` возвращает значение
+    /// переменной. Прод-путь — `load` поверх `std::env::var`; тесты подают
+    /// окружение сами, иначе результат зависел бы от того, что экспортировано в
+    /// шелле (например, `SLSKRD_API_TOKEN` из окружения разработчика закрывал бы
+    /// сценарий «наружу без ключа» и тест молча зеленел бы на другой проверке).
+    fn load_with(path: &str, getenv: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let text = std::fs::read_to_string(Path::new(path))
             .map_err(|error| format!("read {path}: {error}"))?;
         let mut config: Config =
             toml::from_str(&text).map_err(|error| format!("parse {path}: {error}"))?;
         // Пароль можно задавать переменной окружения — так он не попадает в файл.
         if config.password.is_empty() {
-            if let Ok(password) = std::env::var("SLSKRD_PASSWORD") {
+            if let Some(password) = getenv("SLSKRD_PASSWORD") {
                 config.password = password;
             }
         }
         if config.username.is_empty() {
-            if let Ok(username) = std::env::var("SLSKRD_USERNAME") {
+            if let Some(username) = getenv("SLSKRD_USERNAME") {
                 config.username = username;
             }
         }
@@ -288,7 +297,7 @@ impl Config {
         // Токен приёмника — секрет: пустое поле в файле заменяется переменной
         // окружения, чтобы значение не попадало в конфиг (как у паролей).
         if config.webhook_token.trim().is_empty() {
-            if let Ok(token) = std::env::var("SLSKRD_WEBHOOK_TOKEN") {
+            if let Some(token) = getenv("SLSKRD_WEBHOOK_TOKEN") {
                 config.webhook_token = token;
             }
         }
@@ -310,21 +319,21 @@ impl Config {
         // конфиг (важно для контейнеров: конфиг монтируется, секрет — в env).
         // Веб-креды — тоже из окружения: пароль не попадает в файл конфига.
         if config.web_username.trim().is_empty() {
-            if let Ok(name) = std::env::var("SLSKRD_WEB_USERNAME") {
+            if let Some(name) = getenv("SLSKRD_WEB_USERNAME") {
                 if !name.trim().is_empty() {
                     config.web_username = name;
                 }
             }
         }
         if config.web_password.trim().is_empty() {
-            if let Ok(password) = std::env::var("SLSKRD_WEB_PASSWORD") {
+            if let Some(password) = getenv("SLSKRD_WEB_PASSWORD") {
                 if !password.trim().is_empty() {
                     config.web_password = password;
                 }
             }
         }
         if config.api_token.trim().is_empty() {
-            if let Ok(token) = std::env::var("SLSKRD_API_TOKEN") {
+            if let Some(token) = getenv("SLSKRD_API_TOKEN") {
                 if !token.trim().is_empty() {
                     config.api_token = token;
                 }
@@ -418,24 +427,57 @@ mod https_config_tests {
         std::fs::remove_file(path).ok();
     }
 
+    /// Загрузка с пустым окружением: иначе результат зависит от того, что
+    /// экспортировано в шелле. В частности `SLSKRD_API_TOKEN` из окружения
+    /// разработчика подставлялся в конфиг без ключей, и проверка «наружу без
+    /// кредов — отказ» не выполнялась вовсе (тест падал на `Ok`).
+    fn load_without_env(path: &str) -> Result<Config, String> {
+        Config::load_with(path, |_| None)
+    }
+
+    const EXPOSED_HTTPS: &str = "username = \"u\"\npassword = \"p\"\n\
+        http_bind = \"127.0.0.1:5030\"\nhttps_bind = \"0.0.0.0:5031\"\n\
+        https_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n";
+
     #[test]
-    fn https_bind_outside_loopback_without_keys_is_refused() {
+    fn https_bind_outside_loopback_without_credentials_is_refused() {
         // http на loopback, https наружу и ни одного ключа: раньше проверка
         // смотрела только http_bind, и API был открыт без аутентификации.
-        let path = write_config(
-            "tls-exposed",
-            "username = \"u\"\npassword = \"p\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"0.0.0.0:5031\"\nhttps_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n",
-        );
-        let error = Config::load(&path).unwrap_err();
+        let path = write_config("tls-exposed", EXPOSED_HTTPS);
+        let error = load_without_env(&path).unwrap_err();
         assert!(error.contains("без api_token"), "получено: {error}");
+        // В отказе должен быть назван виновный листенер, иначе по журналу
+        // непонятно, что именно выставлено наружу.
+        assert!(error.contains("https_bind"), "получено: {error}");
+
+        // Та же конфигурация с ключом из окружения допустима: токен закрывает
+        // API не хуже, чем значение в файле. Подставляем его явно — настоящий
+        // env не читаем, поэтому тест детерминирован.
+        let config = Config::load_with(&path, |name| {
+            (name == "SLSKRD_API_TOKEN").then(|| "0123456789abcdef0123".to_owned())
+        })
+        .expect("токен из окружения закрывает выставленный наружу API");
+        assert_eq!(config.api_token, "0123456789abcdef0123");
         std::fs::remove_file(path).ok();
 
-        // С ключом та же конфигурация допустима (это и есть штатный HTTPS).
+        // То же для http-листенера: отказ не должен зависеть от TLS.
+        let http_exposed = write_config(
+            "http-exposed",
+            "username = \"u\"\npassword = \"p\"\nhttp_bind = \"0.0.0.0:5030\"\n",
+        );
+        let error = load_without_env(&http_exposed).unwrap_err();
+        assert!(error.contains("без api_token"), "получено: {error}");
+        std::fs::remove_file(http_exposed).ok();
+
+        // С ключом в файле та же HTTPS-конфигурация допустима (штатный режим).
         let path = write_config(
             "tls-with-key",
-            "username = \"u\"\npassword = \"p\"\napi_token = \"0123456789abcdef0123\"\nhttp_bind = \"127.0.0.1:5030\"\nhttps_bind = \"0.0.0.0:5031\"\nhttps_cert = \"/tmp/cert.pem\"\nhttps_key = \"/tmp/key.pem\"\n",
+            &format!("{EXPOSED_HTTPS}api_token = \"0123456789abcdef0123\"\n"),
         );
-        assert!(Config::load(&path).is_ok(), "https наружу с ключом законен");
+        assert!(
+            load_without_env(&path).is_ok(),
+            "https наружу с ключом законен"
+        );
         std::fs::remove_file(path).ok();
     }
 
