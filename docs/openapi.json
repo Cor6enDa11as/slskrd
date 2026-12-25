@@ -2399,7 +2399,8 @@
                 "type": "object",
                 "required": [
                   "username",
-                  "files"
+                  "files",
+                  "options"
                 ],
                 "properties": {
                   "id": {

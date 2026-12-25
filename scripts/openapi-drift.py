@@ -18,6 +18,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 API_SOURCE = REPO / "src" / "api.rs"
 SPEC = REPO / "docs" / "openapi.json"
+MANIFEST = REPO / "Cargo.toml"
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 ROUTE_RE = re.compile(r'\.route\(\s*"([^"]+)"')
@@ -84,6 +85,22 @@ def spec_routes(spec):
     return routes
 
 
+def cargo_version(text):
+    """Return `version = "…"` from the `[package]` section, without a TOML parser."""
+    in_package = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_package = stripped == "[package]"
+            continue
+        if not in_package:
+            continue
+        match = re.match(r'version\s*=\s*"([^"]+)"', stripped)
+        if match:
+            return match.group(1)
+    raise ValueError("no version in [package]")
+
+
 def main():
     if not API_SOURCE.is_file():
         print(f"openapi drift: source not found: {API_SOURCE}", file=sys.stderr)
@@ -120,6 +137,22 @@ def main():
             f"code: {len(source_routes)} pairs / {len({p for p, _ in source_routes})} paths; "
             f"spec: {len(documented)} pairs / {len(spec.get('paths', {}))} paths"
         )
+        return 1
+
+    if not MANIFEST.is_file():
+        print(f"openapi drift: manifest not found: {MANIFEST}", file=sys.stderr)
+        return 1
+    try:
+        manifest_version = cargo_version(MANIFEST.read_text(encoding="utf-8"))
+    except ValueError as error:
+        print(f"openapi drift: cannot parse {MANIFEST}: {error}", file=sys.stderr)
+        return 1
+
+    spec_version = spec.get("info", {}).get("version")
+    if spec_version != manifest_version:
+        print(f"openapi drift: info.version {spec_version} != Cargo.toml {manifest_version}")
+        print(f"  docs/openapi.json info.version: {spec_version}")
+        print(f"  Cargo.toml [package] version: {manifest_version}")
         return 1
 
     paths = len({path for path, _ in source_routes})
