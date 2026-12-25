@@ -510,6 +510,9 @@ pub struct Inner {
     /// незачем — их никто не читает, а поиск отдаёт тысячи записей (утечка до 400 МБ).
     pub last_search_count: usize,
     pub last_error: Option<String>,
+    /// Потеря сессии — отдельная ячейка, а не `last_error`: восстановление
+    /// обязано снимать только её, чужие ошибки (хранилище, поиск) остаются.
+    pub session_error: Option<String>,
     /// Репутация и баны пиров; сериализуется в state.json вместе с историей.
     pub peers: BTreeMap<String, PeerStats>,
     /// Сколько раз агент вызывал каждый MCP-инструмент: по этому видно, какие
@@ -907,9 +910,33 @@ impl State {
         inner.last_error = error;
     }
 
+    /// Зафиксировать потерю сессии. Живёт отдельно от `last_error`, чтобы
+    /// восстановление не стирало чужую ошибку (хранилища, поиска).
+    pub fn set_session_error(&self, error: impl Into<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.session_error = Some(error.into());
+    }
+
+    /// Снять ТОЛЬКО ошибку сессии; `last_error` от других причин не трогается.
+    pub fn clear_session_error(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.session_error = None;
+    }
+
+    /// Ошибка сессии прямо сейчас (`None` — сессия в норме).
+    pub fn session_error(&self) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.session_error.clone()
+    }
+
     pub fn last_error(&self) -> Option<String> {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.last_error.clone()
+        // Пока сессия потеряна, её причина важнее прочих: она объясняет, почему
+        // сеть молчит. После восстановления поле возвращается к чужим ошибкам.
+        inner
+            .session_error
+            .clone()
+            .or_else(|| inner.last_error.clone())
     }
 
     /// Зафиксировать разрыв соединения с сервером; возвращает новое значение.
