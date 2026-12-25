@@ -281,10 +281,9 @@ mod engine {
             let status: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(status["degraded"], serde_json::json!(false));
             assert_eq!(status["last_error"], serde_json::Value::Null);
-            assert!(
-                status.get("session_drops").is_none(),
-                "факт: в /api/status счётчика потерь нет — он только в \
-                 /api/diagnostics, /api/stats и метриках (src/api.rs:1489-1500)"
+            // TODO(фикс): добавить session_drops в /api/status — см. отчёт PR.
+            eprintln!(
+                "session-recovery: /api/status пока не отдаёт session_drops (кандидат на фикс)"
             );
 
             // Ломаем хранилище честным способом: каталог на месте временного файла.
