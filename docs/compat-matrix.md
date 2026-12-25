@@ -124,3 +124,90 @@ space. Decide before calling: either delete the file yourself, or use the file's
   audio-quality policy (FLAC preference is enforced by `slskrd`'s own ranking, not by v0).
 - **Not exercised:** uploads endpoints (consumers do not call them), `POST /api/v0/searches`
   throttling under load, and multi-user concurrency.
+
+## aurral (2026-12-25, slskrd 0.12.1–0.12.2)
+
+[aurral](https://github.com/lklynet/aurral) is a full music server (own library, Subsonic
+API, flows/playlists) that uses slskd as its downloader. Run: aurral image `:latest`
+(v3.5.2) in its own compose project on DietPi, pointed at the prod daemon; a logging proxy
+recorded traffic.
+
+**What aurral itself sent** during the run: `GET /api/v0/application` and
+`GET /api/v0/options` only — connection test and download-path read (both `200`,
+`server.isLoggedIn` used, `directories.downloads` read). Search/enqueue live in the
+playlist/"flows" download pipeline, which needs a populated library first; those contracts
+were exercised with the exact request bodies aurral builds (`buildSearchRequestBody`,
+`enqueueBatch`) instead of clicking through its UI.
+
+| Endpoint aurral calls | Result |
+| --- | --- |
+| `GET /application` | **200** — `server.isLoggedIn`, `server.state`, version |
+| `GET /options` | **200** — `directories.downloads` |
+| `POST /searches` (`id`, `searchText`, `searchTimeout`) | **201**, `id` / `isComplete` / `responseCount` / `fileCount` |
+| `GET /searches/{id}?includeResponses=true` | **200**, but **no `responses` array** — counts only; aurral falls back to the next route |
+| `GET /searches/{id}/responses` | **200** — 497 responses / 6906 files; `files[].filename,size,bitRate,length,sampleRate,bitDepth,extension,hasFreeUploadSlot,queueLength,uploadSpeed` all present |
+| `POST /transfers/downloads/{user}` | **201** `{"enqueued":[…],"failed":[]}` — works since 0.12.1 |
+| `GET /transfers/downloads` | **200** — array of `{username, directories:[{directory,fileCount,files}]}` |
+| `GET /transfers/downloads/{user}` | **200** — single object (fixed in 0.12.1) |
+| `GET /transfers/downloads/{user}/{id}` | **200** — `state`, `size`, `bytesTransferred`, `placeInQueue` |
+| `PUT /searches/{id}` (stop) | **204** |
+| `DELETE /searches/{id}` | **204**, repeat answers `404` (same as slskd) |
+| `DELETE /transfers/downloads/{user}/{id}?remove=true` | not exercised (destructive on real transfers) |
+
+### What aurral has to work around (all silent)
+
+| Missing route | Our answer | What aurral does |
+| --- | --- | --- |
+| `GET /api/v0/searches` (list searches) | **405** (route exists for `POST` only) | `listSearches()` returns `[]` |
+| `GET /api/v0/events` (server stream) | **404** | `getEvents()` returns empty |
+| `DELETE /api/v0/transfers/downloads/all/completed` | **404** | "clear completed" is a no-op |
+| `PUT /api/v0/shares` (managed shares) | **404** | only used in managed-slskd mode |
+
+None of them stops aurral: it connects, searches, reads results and enqueues. They do mean
+"drop-in" is incomplete for anything that lists searches, subscribes to events or clears
+completed transfers through the API.
+
+### Notes
+
+- `GET /searches/{id}?includeResponses=true` without the `responses` array costs aurral an
+  extra round-trip to `/responses`; slskd embeds the array on that flag — worth matching.
+- aurral sends `X-API-KEY`; `slskrd` accepts it (header names are case-insensitive and the
+  gate reads `X-Api-Key`).
+
+## Tubifarry (2026-12-25, slskrd 0.12.2)
+
+[Tubifarry](https://github.com/TypNull/Tubifarry) is a Lidarr plugin (C#, `2.4.0.1 develop`)
+that turns slskd into a Lidarr **indexer + download client** (`SlskdIndexer`,
+`SlskdDownloadManager`).
+
+What the run established:
+
+| Step | Result |
+| --- | --- |
+| Plugin package | releases ship `tubi-net8.zip` / `tubi-net10.zip`; unpacked into `/config/plugins/TypNull/Tubifarry/` |
+| Plugin loaded by Lidarr | **yes** — `GET /api/v1/plugin` lists `Tubifarry 2.4.0.1 (develop)` with its settings schema |
+| Indexer created via `POST /api/v1/indexer` | **201** — fields `baseUrl`, `apiKey`, `fileLimit`, `maximumPeerQueueLength`, `minimumPeerUploadSpeed`, `includeFileExtensions`, … |
+| Indexer connection test (`POST /api/v1/indexer/test`) | **200 `{}`** — Tubifarry reached `slskrd` |
+| Album search through Lidarr | **blocked by the environment**: Lidarr's own metadata backend `api.lidarr.audio` answers **403 (Cloudflare)**, so `POST /api/v1/release` fails with `503 SkyHookException` before Tubifarry's part |
+
+### JSON key case: slskd accepts PascalCase, `slskrd` does not
+
+Verified by hand against the daemon (0.12.2):
+
+| Body | `slskrd` answer |
+| --- | --- |
+| `{"searchText":"…"}` | **201** |
+| `{"SearchText":"…"}` | **400** `searchText обязателен` |
+| `{"Filename":"…","Size":42}` (bare array) | **400** deserialization error |
+
+slskd runs on ASP.NET Core, whose JSON binder is **case-insensitive** by default, so a .NET
+consumer (Tubifarry is one) may send `PascalCase` and still be served. For `slskrd` every such
+POST fails. Fix direction: normalise request keys case-insensitively (lowercase the first
+letter, recursively) for `/api/v0` bodies, and keep the camelCase form working.
+
+### Not verified
+
+- A full search→download cycle through Tubifarry: needs Lidarr metadata (403) or a
+  fixture-seeded library, plus a real Lidarr release-selection run.
+- Its download-client path (`SlskdDownloadManager`) — it is only reached after an indexer
+  search returns a release.
