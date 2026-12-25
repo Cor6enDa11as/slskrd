@@ -691,7 +691,10 @@ mod engine {
                     family.root_id, sampled.id,
                     "независимая запись попала в чужое семейство ретраев"
                 );
-                assert_eq!(family.attempted_peers, [sampled.user.clone()]);
+                assert_eq!(
+                    family.attempted_peers.as_slice(),
+                    std::slice::from_ref(&sampled.user)
+                );
             }
             assert!(
                 large_per <= small_per * 2.0,

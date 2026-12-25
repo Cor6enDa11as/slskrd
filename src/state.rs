@@ -797,16 +797,14 @@ fn remember_retry_peer(family: &mut RetryFamily, peer: &str) {
 /// chain cannot reveal peers that were already deleted before this migration.
 fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, Vec<String>)> {
     // Один поиск на запись: и «есть ли запись», и «есть ли у неё рёбра».
-    let (user, succeeded, isolated) = match inner.downloads.get(id) {
-        None => return None,
-        Some(record) => (
-            record.user.clone(),
-            record.status == "succeeded",
-            record.retry_of.is_none()
-                && record.retry_family.is_none()
-                && !inner.retry_index.links.contains_key(id),
-        ),
-    };
+    let record = inner.downloads.get(id)?;
+    let (user, succeeded, isolated) = (
+        record.user.clone(),
+        record.status == "succeeded",
+        record.retry_of.is_none()
+            && record.retry_family.is_none()
+            && !inner.retry_index.links.contains_key(id),
+    );
     if isolated {
         // Запись без рёбер и без детей: полный разбор дал бы ровно это
         // (`roots = {id}`, один пир, успех только если статус `succeeded`).
