@@ -1551,5 +1551,61 @@ mod engine {
             assert_eq!(body["retryable"], true);
             engine.shutdown().await.unwrap();
         }
+
+        /// Медленный пир: `POST /api/v0/users/{user}/directory` обязан
+        /// ответить ВНУТРИ бюджета (`browse_timeout_seconds`, но не больше
+        /// 20 с) и кодом `directory_timeout`, а не держать клиента до его
+        /// собственного таймаута (`slskd_api` ждёт 60 с и на большем рвёт
+        /// вызов `ReadTimeout`, помечая пира «broken»).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_user_directory_times_out_inside_its_budget() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let mut f = Fixture::new();
+            f.config.browse_timeout_seconds = 1;
+            let engine = f.start(|| Ok(Vec::new()));
+            p1_tests::set_listing_delay(Some((
+                "slow-peer".to_owned(),
+                std::time::Duration::from_secs(3),
+            )));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("directory-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+
+            let started = std::time::Instant::now();
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v0/users/slow-peer/directory")
+                        .header("content-type", "application/json")
+                        .header("x-api-key", "directory-key-0123456789")
+                        .body(Body::from(r#"{"directory":"Music\\Artist\\Album"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(response.status(), 503);
+            let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "directory_timeout");
+            assert_eq!(body["retryable"], true);
+            assert!(
+                elapsed < std::time::Duration::from_millis(1_500),
+                "ответ обязан уложиться в бюджет (1 с), а не ждать пира: {elapsed:?}"
+            );
+
+            p1_tests::set_listing_delay(None);
+            engine.shutdown().await.unwrap();
+        }
     }
 }

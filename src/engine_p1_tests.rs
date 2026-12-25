@@ -10,6 +10,26 @@ thread_local! {
     static SEARCH: RefCell<Option<Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>>> = RefCell::new(None);
     static START: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
 }
+/// Мок медленного пира: листинг от этого пира «висит» столько-то.
+/// Глобальный, а не thread_local: ставится из потока теста, читается в потоке
+/// движка (`before_listing`). Привязан к имени пира, чтобы не тормозить
+/// остальные тесты, идущие параллельно в том же бинарнике.
+static LISTING_DELAY: std::sync::Mutex<Option<(String, Duration)>> = std::sync::Mutex::new(None);
+#[allow(dead_code)] // ставится из tests/http_lifecycle.rs, не из lib-тестов
+pub(super) fn set_listing_delay(peer: Option<(String, Duration)>) {
+    *LISTING_DELAY.lock().unwrap_or_else(|p| p.into_inner()) = peer;
+}
+pub(super) fn before_listing(user: &str) {
+    let delay = LISTING_DELAY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .filter(|(peer, _)| peer == user)
+        .map(|(_, delay)| *delay);
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+}
 pub(super) fn set_search_hook(hook: Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>) {
     SEARCH.with(|slot| *slot.borrow_mut() = Some(hook));
 }

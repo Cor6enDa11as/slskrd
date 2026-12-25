@@ -4361,10 +4361,15 @@ pub(crate) struct SlskdDirectoryRequest {
 /// `slskd_api.users.directory()` ждёт именно список и soularr берёт `[0]`
 /// и `files[].filename`.
 ///
-/// Берём данные из уже существующих путей движка: `browse` (тот же, что у
-/// `GET /api/users/{name}/folders`) — он держит листинг целиком, затем
-/// `folder_contents` (тот же, что у `/folders/contents`), если каталога в
-/// листинге нет. Своей сети тут нет.
+/// Порядок походов: сперва `folder_contents` (peer code 36) — он несёт имя
+/// папки сам, пир навигирует по пути и отвечает содержимым ОДНОЙ папки за
+/// один round-trip. `browse` (весь листинг) — только запасной путь, когда
+/// прямой запрос не дал файлов; зато он же отдаёт уже пришедший листинг из
+/// кэша клиента, не трогая сеть.
+///
+/// Весь хендлер уложен в бюджет [`Engine::listing_budget`] (≤ 20 с):
+/// `slskd_api` в soularr ждёт 60 с и на большем рвёт вызов `ReadTimeout`,
+/// помечая пира «broken».
 async fn v0_user_directory(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -4393,35 +4398,79 @@ async fn v0_user_directory(
         return StatusCode::NOT_FOUND.into_response();
     }
     let directory = request.directory;
-    let listed = match state.engine.browse(user.clone()).await {
-        Ok(folders) => find_directory(folders, &directory),
-        Err(error) => {
-            tracing::debug!("browse {user}: {error}");
-            None
-        }
-    };
-    let entry = match listed {
-        Some(entry) => entry,
-        None => match state
+    let budget = state.engine.listing_budget();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut timed_out = false;
+    let mut last_error: Option<String> = None;
+
+    // Первый поход — прямой запрос папки: один round-trip вместо листинга
+    // целиком. На него уходит 2/3 бюджета, остаток — запасному `browse`.
+    let direct_budget = budget * 2 / 3;
+    let mut empty_direct: Option<FolderEntry> = None;
+    match tokio::time::timeout(
+        direct_budget,
+        state
             .engine
-            .folder_contents(user.clone(), directory.clone())
-            .await
+            .folder_contents_within(user.clone(), directory.clone(), Some(direct_budget)),
+    )
+    .await
+    {
+        Ok(Ok(entry)) if !entry.files.is_empty() => {
+            return Json(json!([slskd_directory(&entry)])).into_response()
+        }
+        // Пустая папка: у части пиров code 36 не поддерживается и приходит
+        // пустой ответ. Держим его как последнее средство, но сначала
+        // проверяем листинг — там у папки наверняка есть файлы.
+        Ok(Ok(entry)) => empty_direct = Some(entry),
+        Ok(Err(error)) => last_error = Some(error),
+        Err(_) => timed_out = true,
+    }
+
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    // Меньше секунды — второй поход всё равно не успеет: отвечаем сразу,
+    // не заставляя клиента ждать сверх бюджета.
+    if left > std::time::Duration::from_secs(1) {
+        match tokio::time::timeout(left, state.engine.browse_within(user.clone(), Some(left))).await
         {
-            Ok(entry) => entry,
-            Err(error) => {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({
-                        "error": error,
-                        "code": "directory_unavailable",
-                        "retryable": true,
-                    })),
-                )
-                    .into_response()
+            Ok(Ok(folders)) => {
+                if let Some(entry) = find_directory(folders, &directory) {
+                    return Json(json!([slskd_directory(&entry)])).into_response();
+                }
+                last_error = Some(format!("пир {user} не расшарил каталог {directory}"));
             }
-        },
-    };
-    Json(json!([slskd_directory(&entry)])).into_response()
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => timed_out = true,
+        }
+    }
+
+    if timed_out {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!(
+                    "пир {user} не отдал каталог за {:.0} с",
+                    budget.as_secs_f64()
+                ),
+                "code": "directory_timeout",
+                "retryable": true,
+            })),
+        )
+            .into_response();
+    }
+    // Ответ пришёл, но файлов в нём нет: отдаём пустой каталог (как раньше),
+    // чтобы клиент не принял «папка пуста» за ошибку сети.
+    if let Some(entry) = empty_direct {
+        return Json(json!([slskd_directory(&entry)])).into_response();
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": last_error.unwrap_or_else(|| "пир не отдал каталог".to_owned()),
+            "code": "directory_unavailable",
+            "retryable": true,
+        })),
+    )
+        .into_response()
 }
 
 /// Каталог из листинга по имени: сравнение терпит хвостовые бэкслеши и регистр
