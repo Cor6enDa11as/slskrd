@@ -1343,6 +1343,10 @@ fn run_engine(
         if control.check().is_err() {
             break;
         }
+        // Виток виден тестам: они ждут прогресса петли по счётчику, а не по
+        // `sleep`. В проде строки нет (`cfg(test)`).
+        #[cfg(test)]
+        session_test_seams::note_engine_pass();
         let background = Operation {
             control: &control,
             request: None,
@@ -3760,43 +3764,60 @@ fn abandon_session(reason: &str) {
 pub(crate) mod session_test_seams {
     #![allow(dead_code)]
     use super::{Reconnect, SessionLoss};
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::cell::Cell;
 
-    /// 0 — потери нет, иначе `SessionLoss as u8`.
-    static FORCED_LOSS: AtomicU8 = AtomicU8::new(0);
-    /// 0 — не подменять, 1 — `Restored`, 2 — `Rejected`.
-    static NEXT_RECONNECT: AtomicU8 = AtomicU8::new(0);
-    /// Пока взведён — `abandon_session` не завершает процесс.
-    static EXIT_DISARMED: AtomicBool = AtomicBool::new(false);
+    // ⛔ Процесс-глобальные статики здесь — гонка, а не удобство: cargo гоняет
+    // тесты одного таргета параллельными потоками, а `session_loss()` читают не
+    // только тесты, которые взводят шов, но и живая петля `run_engine` (и
+    // хендлер `/api/status`). Взведённая в одном тесте потеря видна чужому
+    // движку: тот честно инкрементит `session_drops` (0 → 1) и снимает подмену
+    // через `take_reconnect` + `on_restored`, после чего `reset()` или проверка
+    // второго теста видят уже пустое состояние. Отсюда и флейк:
+    // `left: 1, right: 0` в одном тесте и `left: Null, right: "disconnected"` в
+    // другом при одном и том же коммите. Шов подменяет поведение только у той
+    // нити, которая его взвела, поэтому чужие тесты и их движки его не видят.
+    thread_local! {
+        /// 0 — потери нет, иначе `SessionLoss as u8`.
+        static FORCED_LOSS: Cell<u8> = const { Cell::new(0) };
+        /// 0 — не подменять, 1 — `Restored`, 2 — `Rejected`.
+        static NEXT_RECONNECT: Cell<u8> = const { Cell::new(0) };
+        /// Пока взведён — `abandon_session` не завершает процесс.
+        static EXIT_DISARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Сколько витков сделала живая петля `run_engine`. Только наблюдение:
+    /// тест ждёт прогресса петли по состоянию, а не по `sleep`. Счётчик общий
+    /// на процесс именно потому, что читается из чужой нити (нити петли).
+    static ENGINE_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     /// Сделать вид, что сессия потеряна указанным образом, и не дать тесту
     /// умереть, если переподключение окажется отказным.
     pub fn force_loss(loss: SessionLoss) {
-        FORCED_LOSS.store(loss as u8, Ordering::SeqCst);
-        EXIT_DISARMED.store(true, Ordering::SeqCst);
+        FORCED_LOSS.with(|cell| cell.set(loss as u8));
+        EXIT_DISARMED.with(|cell| cell.set(true));
     }
 
     /// Следующая попытка «переподключения» завершится успехом.
     pub fn reconnect_ok() {
-        NEXT_RECONNECT.store(1, Ordering::SeqCst);
-        EXIT_DISARMED.store(true, Ordering::SeqCst);
+        NEXT_RECONNECT.with(|cell| cell.set(1));
+        EXIT_DISARMED.with(|cell| cell.set(true));
     }
 
     /// Следующая попытка «переподключения» будет отклонена сервером.
     pub fn reconnect_rejected() {
-        NEXT_RECONNECT.store(2, Ordering::SeqCst);
-        EXIT_DISARMED.store(true, Ordering::SeqCst);
+        NEXT_RECONNECT.with(|cell| cell.set(2));
+        EXIT_DISARMED.with(|cell| cell.set(true));
     }
 
     /// Снять все подмены: дальше сторож работает как в проде.
     pub fn reset() {
-        FORCED_LOSS.store(0, Ordering::SeqCst);
-        NEXT_RECONNECT.store(0, Ordering::SeqCst);
-        EXIT_DISARMED.store(false, Ordering::SeqCst);
+        FORCED_LOSS.with(|cell| cell.set(0));
+        NEXT_RECONNECT.with(|cell| cell.set(0));
+        EXIT_DISARMED.with(|cell| cell.set(false));
     }
 
     pub fn forced_loss() -> Option<SessionLoss> {
-        match FORCED_LOSS.load(Ordering::SeqCst) {
+        match FORCED_LOSS.with(Cell::get) {
             1 => Some(SessionLoss::Displaced),
             2 => Some(SessionLoss::Disconnected),
             _ => None,
@@ -3804,7 +3825,7 @@ pub(crate) mod session_test_seams {
     }
 
     pub fn take_reconnect() -> Option<Reconnect> {
-        match NEXT_RECONNECT.swap(0, Ordering::SeqCst) {
+        match NEXT_RECONNECT.with(|cell| cell.replace(0)) {
             1 => Some(Reconnect::Restored),
             2 => Some(Reconnect::Rejected),
             _ => None,
@@ -3812,13 +3833,23 @@ pub(crate) mod session_test_seams {
     }
 
     pub fn exit_disarmed() -> bool {
-        EXIT_DISARMED.load(Ordering::SeqCst)
+        EXIT_DISARMED.with(Cell::get)
     }
 
     /// Успешное восстановление гасит подменённую потерю — как настоящий
     /// `SessionWatch::clear()` в библиотеке.
     pub fn on_restored() {
-        FORCED_LOSS.store(0, Ordering::SeqCst);
+        FORCED_LOSS.with(|cell| cell.set(0));
+    }
+
+    /// Отметка витка живой петли — чтобы тест дожидался её прогресса.
+    pub fn note_engine_pass() {
+        ENGINE_PASSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Сколько витков петля сделала к этому моменту.
+    pub fn engine_passes() -> usize {
+        ENGINE_PASSES.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
