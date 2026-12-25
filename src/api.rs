@@ -22,10 +22,10 @@ use axum::http::{HeaderValue, Method};
 use ipnet::IpNet;
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
-    FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
-    SearchLockedPeer, SearchRequest, SlskdBatchFile, SlskdBatchOptions, SlskdBatchRequest,
-    SlskdDownload, SlskdSearch, SlskdSearchFile, SlskdSearchResponse, SlskdTransferDirectory,
-    SlskdTransferFile, SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
+    FolderFile, FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome,
+    SearchHit, SearchLockedPeer, SearchRequest, SlskdBatchFile, SlskdBatchOptions,
+    SlskdBatchRequest, SlskdDownload, SlskdSearch, SlskdSearchFile, SlskdSearchResponse,
+    SlskdTransferDirectory, SlskdTransferFile, SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -538,6 +538,7 @@ pub fn router(
         // же X-API-Key; ключ и ворота — общие с нашим API.
         .route("/api/v0/session", get(v0_session))
         .route("/api/v0/application", get(v0_application))
+        .route("/api/v0/application/version", get(v0_application_version))
         .route("/api/v0/options", get(v0_options))
         .route("/api/v0/files/downloads/directories", get(v0_directories))
         .route("/api/v0/searches", post(v0_create_search))
@@ -563,6 +564,7 @@ pub fn router(
             get(v0_position),
         )
         .route("/api/v0/users/:name/status", get(v0_user_status))
+        .route("/api/v0/users/:user/directory", post(v0_user_directory))
         .with_state(state)
         // Слой СТРОГО на защищённые /api-роуты: морда на "/" и публичные
         // вход/сессия/выход/мастер идут мимо ворот.
@@ -3798,6 +3800,49 @@ async fn v0_application(State(state): State<ApiState>, headers: HeaderMap) -> Re
     .into_response()
 }
 
+/// Версия slskd, чью ФОРМУ `/api/v0` мы повторяем. Порог взят из клиента
+/// (`slskd_api` 0.2.4 / soularr: `slskd_version_check(target="0.22.2")` —
+/// строгое `>`): начиная с этой версии `POST users/{u}/directory` отдаёт
+/// СПИСОК каталогов, раньше там лежал один объект. soularr выбирает ветку
+/// разбора по этой версии, поэтому назвать свою (0.12.1) нельзя — он упал бы
+/// на разборе списка как словаря.
+const SLSKD_ROUTE_SHAPE_FLOOR: &str = "0.22.3";
+
+/// `(major, minor, patch)` из строки версии; хвост (`-rc1`, `+build`) режем.
+fn semver_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Что отдаём клиентам: своя версия пакета, как только она догнала форму
+/// маршрутов, иначе — порог формы (`SLSKD_ROUTE_SHAPE_FLOOR`).
+fn v0_reported_version() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    match (
+        semver_triple(version),
+        semver_triple(SLSKD_ROUTE_SHAPE_FLOOR),
+    ) {
+        (Some(own), Some(floor)) if own >= floor => version.to_owned(),
+        _ => SLSKD_ROUTE_SHAPE_FLOOR.to_owned(),
+    }
+}
+
+/// `GET /api/v0/application/version` — у slskd это ГОЛОЕ значение
+/// (`ApplicationController.GetVersion` → `Ok(Program.SemanticVersion)`, то есть
+/// `"0.24.0"` строкой в JSON), а `slskd_api.application.version()` делает
+/// `return response.json()` и ждёт `str`. Объект `{"version": …}` клиент
+/// вернул бы как `dict`, и `slskd_version_check` у soularr упал бы на
+/// `version.split`. Своя версия slskrd по-прежнему в `/api/v0/application`.
+async fn v0_application_version(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    Json(json!(v0_reported_version())).into_response()
+}
+
 /// `GET /api/v0/options` — Soulbeet читает `transfers.download.retry.attempts`
 /// и `directories.downloads`; меньше 1 в attempts он считает битым ответом.
 async fn v0_options(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -4298,6 +4343,167 @@ async fn v0_user_status(
         }
     };
     Json(json!({ "presence": presence })).into_response()
+}
+
+/// Тело `POST /api/v0/users/{user}/directory`: `DirectoryContentsRequest`
+/// slskd — `{"directory": "…"}`.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct SlskdDirectoryRequest {
+    #[serde(default)]
+    directory: String,
+}
+
+/// `POST /api/v0/users/{user}/directory` — содержимое ОДНОГО каталога пира.
+///
+/// slskd: `UsersController.Directory` → `Ok(GetDirectoryContentsAsync(...))`,
+/// то есть СПИСОК `Directory` (`[{name, files:[{filename,size,code,extension,
+/// isLocked,attributeCount,attributes}]}]`, обычно один элемент). Клиент
+/// `slskd_api.users.directory()` ждёт именно список и soularr берёт `[0]`
+/// и `files[].filename`.
+///
+/// Берём данные из уже существующих путей движка: `browse` (тот же, что у
+/// `GET /api/users/{name}/folders`) — он держит листинг целиком, затем
+/// `folder_contents` (тот же, что у `/folders/contents`), если каталога в
+/// листинге нет. Своей сети тут нет.
+async fn v0_user_directory(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+    Json(request): Json<SlskdDirectoryRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let user = user.trim().to_owned();
+    // Каталог идёт ВЕРБАТИМ (края значимы для сети), режем только для проверки.
+    if user.is_empty() || request.directory.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужны имя пира и directory"})),
+        )
+            .into_response();
+    }
+    if state
+        .engine
+        .state
+        .peer_stats(&user)
+        .is_some_and(|stats| stats.banned)
+    {
+        // Как slskd: забаненный (в чёрном списке) пир — 404.
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let directory = request.directory;
+    let listed = match state.engine.browse(user.clone()).await {
+        Ok(folders) => find_directory(folders, &directory),
+        Err(error) => {
+            tracing::debug!("browse {user}: {error}");
+            None
+        }
+    };
+    let entry = match listed {
+        Some(entry) => entry,
+        None => match state
+            .engine
+            .folder_contents(user.clone(), directory.clone())
+            .await
+        {
+            Ok(entry) => entry,
+            Err(error) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({
+                        "error": error,
+                        "code": "directory_unavailable",
+                        "retryable": true,
+                    })),
+                )
+                    .into_response()
+            }
+        },
+    };
+    Json(json!([slskd_directory(&entry)])).into_response()
+}
+
+/// Каталог из листинга по имени: сравнение терпит хвостовые бэкслеши и регистр
+/// (Soulseek-пути регистронезависимы), иначе клиент, пришедший из результатов
+/// поиска, не нашёл бы папку с тем же именем.
+fn find_directory(folders: Vec<FolderEntry>, wanted: &str) -> Option<FolderEntry> {
+    let key = directory_key(wanted);
+    folders
+        .into_iter()
+        .find(|entry| directory_key(&entry.name) == key)
+}
+
+fn directory_key(name: &str) -> String {
+    name.trim().trim_end_matches('\\').to_lowercase()
+}
+
+/// Каталог в форме slskd `Directory`: `name`, `fileCount`, `files`.
+fn slskd_directory(entry: &FolderEntry) -> serde_json::Value {
+    json!({
+        "name": entry.name,
+        "fileCount": entry.files.len(),
+        "files": entry
+            .files
+            .iter()
+            .map(|file| slskd_user_file(&entry.name, file))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Файл в форме slskd `File` / `slskd_api.UserFile`: `filename` — ПОЛНЫЙ путь
+/// с бэкслешами (клиент сравнивает его с именами из результатов поиска),
+/// `code` 0 — «нормальный», `isLocked` false. Атрибуты сети (битрейт,
+/// длительность, VBR, частота, разрядность) — парами `{type, value}`.
+fn slskd_user_file(directory: &str, file: &FolderFile) -> serde_json::Value {
+    let attributes = slskd_file_attributes(file);
+    json!({
+        "filename": peer_file_path(directory, &file.name),
+        "size": file.size,
+        "code": 0,
+        "extension": file_extension(&file.name),
+        "isLocked": false,
+        "attributeCount": attributes.len(),
+        "attributes": attributes,
+    })
+}
+
+fn slskd_file_attributes(file: &FolderFile) -> Vec<serde_json::Value> {
+    let mut attributes = Vec::new();
+    if let Some(bitrate) = file.bitrate_kbps {
+        attributes.push(json!({ "type": 0, "value": bitrate }));
+    }
+    if let Some(duration) = file.duration_seconds {
+        attributes.push(json!({ "type": 1, "value": duration }));
+    }
+    if let Some(vbr) = file.vbr {
+        attributes.push(json!({ "type": 2, "value": u8::from(vbr) }));
+    }
+    if let Some(sample_rate) = file.sample_rate_hz {
+        attributes.push(json!({ "type": 4, "value": sample_rate }));
+    }
+    if let Some(bit_depth) = file.bit_depth {
+        attributes.push(json!({ "type": 5, "value": bit_depth }));
+    }
+    attributes
+}
+
+/// `каталог\файл` без задвоения разделителя (Soulseek — бэкслеш).
+fn peer_file_path(directory: &str, name: &str) -> String {
+    let directory = directory.trim_end_matches('\\');
+    if directory.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{directory}\\{name}")
+    }
+}
+
+fn file_extension(name: &str) -> String {
+    let basename = name.rsplit('\\').next().unwrap_or(name);
+    basename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 /// Общая часть батча и per-user enqueue: один `download_to` на файл, отказы
@@ -5218,5 +5424,162 @@ mod token_gate_tests {
         req.headers_mut().insert("cookie", cookie.parse().unwrap());
         let response = gated_with(Some("secret"), web).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// Регресс на маршруты, которых ждёт `slskd_api` 0.2.4 (клиент soularr):
+/// `GET /api/v0/application/version` и `POST /api/v0/users/{user}/directory`.
+#[cfg(test)]
+mod v0_slskd_api_contract_tests {
+    use super::*;
+    use serde::Deserialize;
+
+    fn folder() -> FolderEntry {
+        FolderEntry {
+            name: "shared\\Korn\\(1994) Korn".into(),
+            files: vec![
+                FolderFile {
+                    name: "1-01 Blind.flac".into(),
+                    size: 32_373_872,
+                    bitrate_kbps: Some(1028),
+                    duration_seconds: Some(268),
+                    vbr: Some(false),
+                    sample_rate_hz: Some(44_100),
+                    bit_depth: Some(16),
+                },
+                FolderFile {
+                    name: "cover.JPG".into(),
+                    size: 120_500,
+                    bitrate_kbps: None,
+                    duration_seconds: None,
+                    vbr: None,
+                    sample_rate_hz: None,
+                    bit_depth: None,
+                },
+            ],
+        }
+    }
+
+    /// Ровно то, что объявляет `slskd_api` (`_types.py`): `UserDirectory` —
+    /// `name/fileCount/files`, `UserFile` — `filename/code/extension/size/
+    /// attributes/attributeCount`. Лишнее/недостающее поле здесь не прошло бы.
+    #[derive(Debug, Deserialize)]
+    struct UserDirectory {
+        name: String,
+        #[serde(rename = "fileCount")]
+        file_count: u32,
+        files: Vec<UserFile>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct UserFile {
+        filename: String,
+        code: u32,
+        extension: String,
+        size: u64,
+        attributes: Vec<FileAttribute>,
+        #[serde(rename = "attributeCount")]
+        attribute_count: u32,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct FileAttribute {
+        #[serde(rename = "type")]
+        kind: u32,
+        value: u32,
+    }
+
+    /// Клиент ждёт СПИСОК (в 0.22.2+ там список, до — объект); soularr берёт
+    /// `[0]` и читает `files[].filename` — имя обязано быть полным путём с
+    /// бэкслешами, как в результатах поиска, иначе сопоставление треков
+    /// сравнит только базовое имя.
+    #[test]
+    fn v0_directory_answers_the_slskd_api_user_directory_model() {
+        let body = json!([slskd_directory(&folder())]);
+        assert!(body.is_array(), "slskd_api ждёт список каталогов");
+        let parsed: Vec<UserDirectory> = serde_json::from_value(body).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let directory = &parsed[0];
+        assert_eq!(directory.name, "shared\\Korn\\(1994) Korn");
+        assert_eq!(directory.file_count, 2);
+        assert_eq!(directory.files.len(), 2);
+
+        let track = &directory.files[0];
+        assert_eq!(track.filename, "shared\\Korn\\(1994) Korn\\1-01 Blind.flac");
+        assert_eq!(track.size, 32_373_872);
+        assert_eq!(track.code, 0);
+        assert_eq!(track.extension, "flac", "расширение в нижнем регистре");
+        assert_eq!(track.attribute_count, 5);
+        let codes: Vec<u32> = track.attributes.iter().map(|a| a.kind).collect();
+        assert_eq!(codes, vec![0, 1, 2, 4, 5]);
+        assert_eq!(track.attributes[0].value, 1028);
+
+        let cover = &directory.files[1];
+        assert_eq!(cover.extension, "jpg");
+        assert_eq!(
+            cover.attribute_count, 0,
+            "необъявленные атрибуты не выдумываем"
+        );
+        assert!(cover.attributes.is_empty());
+    }
+
+    /// Хвостовой бэкслеш папки не удваивается: пир и клиент видят один путь.
+    #[test]
+    fn v0_directory_file_path_joins_once() {
+        assert_eq!(
+            peer_file_path("shared\\Korn\\", "x.flac"),
+            "shared\\Korn\\x.flac"
+        );
+        assert_eq!(
+            peer_file_path("shared\\Korn\\\\", "x.flac"),
+            "shared\\Korn\\x.flac"
+        );
+        assert_eq!(peer_file_path("", "x.flac"), "x.flac");
+    }
+
+    /// Каталог из результатов поиска приходит с другим регистром/хвостовым
+    /// разделителем — поиск в листинге обязан его найти.
+    #[test]
+    fn v0_directory_lookup_tolerates_case_and_trailing_separator() {
+        let found = find_directory(vec![folder()], "SHARED\\korn\\(1994) korn\\");
+        assert!(found.is_some(), "регистр и хвостовой бэкслеш не значимы");
+        assert!(find_directory(vec![folder()], "shared\\Korn\\(1999) Issues").is_none());
+    }
+
+    /// `slskd_api.application.version()` делает `response.json()` и ждёт `str`
+    /// (это body целиком, не объект); soularr затем сверяет его с `0.22.2`
+    /// строгим `>` и по результату выбирает форму разбора каталога.
+    #[test]
+    fn v0_version_is_a_bare_string_past_the_soularr_gate() {
+        let value = json!(v0_reported_version());
+        assert!(value.is_string(), "ожидается `\"0.22.3\"`, а не объект");
+        let reported = value.as_str().unwrap();
+        assert!(semver_triple(reported).unwrap() > (0, 22, 2), "{reported}");
+    }
+
+    /// Своя версия отдаётся, как только догонит форму маршрутов; до этого —
+    /// порог (иначе soularr разобрал бы список каталогов как словарь).
+    #[test]
+    fn v0_version_prefers_own_once_it_is_high_enough() {
+        let floor = semver_triple(SLSKD_ROUTE_SHAPE_FLOOR).unwrap();
+        let own = semver_triple(env!("CARGO_PKG_VERSION")).unwrap();
+        let expected = if own >= floor {
+            env!("CARGO_PKG_VERSION").to_owned()
+        } else {
+            SLSKD_ROUTE_SHAPE_FLOOR.to_owned()
+        };
+        assert_eq!(v0_reported_version(), expected);
+        assert_eq!(
+            semver_triple(&v0_reported_version()),
+            Some(expected_floor_or_own(own, floor))
+        );
+    }
+
+    fn expected_floor_or_own(own: (u64, u64, u64), floor: (u64, u64, u64)) -> (u64, u64, u64) {
+        if own >= floor {
+            own
+        } else {
+            floor
+        }
     }
 }
