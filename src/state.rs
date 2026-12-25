@@ -518,6 +518,10 @@ pub struct Inner {
     /// Сколько раз агент вызывал каждый MCP-инструмент: по этому видно, какие
     /// инструменты мертвы. Живёт с процессом, как и `session_drops`.
     pub mcp_calls: BTreeMap<String, McpCallStat>,
+    /// Обратный индекс рёбер семейств ретраев. Не сериализуется: он выводится
+    /// из `retry_of`/`retry_family` записей и строится по мере их загрузки,
+    /// поэтому старый `state.json` без индекса читается как обычно.
+    pub retry_index: RetryIndex,
 }
 
 /// Счётчик вызовов одного MCP-инструмента.
@@ -615,42 +619,165 @@ pub struct State {
 
 // Only the retained records are indexed. Missing ancestors contribute IDs, not
 // an all-history cache. Both retry_of and persisted roots connect legacy branches.
+//
+// ⛔ Раньше это был цикл до неподвижной точки по ВСЕМ `inner.downloads`, и
+// `put_download` (он зовёт `normalize_retry_family` на каждую запись) стоил
+// O(n) — построение истории из n записей давало O(n²): 4000 записей ≈ 20.8 с.
+// Теперь рёбра семейства (`id → retry_of` и `id → retry_family.root_id`) лежат
+// в обратном индексе `RetryIndex`, и вставка касается только своего семейства.
 fn retry_family_members(inner: &Inner, id: &str) -> Vec<String> {
-    let mut linked = std::collections::HashSet::from([id.to_owned()]);
-    loop {
-        let before = linked.len();
-        for record in inner.downloads.values() {
-            let parent = record.retry_of.as_ref();
-            let root = record.retry_family.as_ref().map(|family| &family.root_id);
-            if linked.contains(&record.id)
-                || parent.is_some_and(|p| linked.contains(p))
-                || root.is_some_and(|r| linked.contains(r))
-            {
-                linked.insert(record.id.clone());
-                if let Some(parent) = parent {
-                    linked.insert(parent.clone());
-                }
-                if let Some(root) = root {
-                    linked.insert(root.clone());
-                }
-            }
-        }
-        if linked.len() == before {
-            break;
-        }
-    }
-    let mut members: Vec<_> = inner
-        .downloads
-        .values()
-        .filter(|record| linked.contains(&record.id))
-        .map(|record| record.id.clone())
-        .collect();
+    let mut members: Vec<_> = retry_family_component(inner, id).into_iter().collect();
     members.sort_by(|a, b| {
         let a = &inner.downloads[a];
         let b = &inner.downloads[b];
         (a.created_at, &a.id).cmp(&(b.created_at, &b.id))
     });
     members
+}
+
+/// Записи семейства, связного с `id` по рёбрам `retry_of` / `retry_family.root_id`.
+///
+/// Обход идёт по обратному индексу, а не по всей истории: узлы, которых уже нет
+/// в `downloads` (подрезанные предки, ещё не загруженные корни), остаются в
+/// индексе как ключи и работают переходами — ровно как «missing ancestors
+/// contribute IDs» в прежнем полном проходе.
+fn retry_family_component(inner: &Inner, id: &str) -> std::collections::HashSet<String> {
+    let mut linked = std::collections::HashSet::new();
+    let mut expanded = std::collections::HashSet::new();
+    let mut stack = vec![id.to_owned()];
+    while let Some(node) = stack.pop() {
+        if !expanded.insert(node.clone()) {
+            continue;
+        }
+        if let Some(record) = inner.downloads.get(&node) {
+            linked.insert(node.clone());
+            if let Some(parent) = &record.retry_of {
+                stack.push(parent.clone());
+            }
+            if let Some(family) = &record.retry_family {
+                stack.push(family.root_id.clone());
+            }
+        }
+        if let Some(links) = inner.retry_index.links.get(&node) {
+            stack.extend(links.children.iter().cloned());
+            stack.extend(links.members.iter().cloned());
+        }
+    }
+    linked
+}
+
+fn index_link(links: &mut HashMap<String, NodeLinks>, node: &str, id: &str, as_child: bool) {
+    let entry = links.entry(node.to_owned()).or_default();
+    let set = if as_child {
+        &mut entry.children
+    } else {
+        &mut entry.members
+    };
+    set.insert(id.to_owned());
+}
+
+fn index_unlink(links: &mut HashMap<String, NodeLinks>, node: &str, id: &str, as_child: bool) {
+    let empty = match links.get_mut(node) {
+        Some(entry) => {
+            let set = if as_child {
+                &mut entry.children
+            } else {
+                &mut entry.members
+            };
+            set.remove(id);
+            entry.children.is_empty() && entry.members.is_empty()
+        }
+        None => false,
+    };
+    if empty {
+        links.remove(node);
+    }
+}
+
+/// Связи узла обратного индекса: кто считает его родителем и кто считает его
+/// корнем. Оба ответа нужны при обходе, поэтому живут в одной записи — иначе на
+/// каждую вставку приходилось бы два поиска по пустым таблицам.
+#[derive(Debug, Default)]
+pub struct NodeLinks {
+    /// Записи, чей `retry_of` указывает на этот узел.
+    children: std::collections::HashSet<String>,
+    /// Записи, чей `retry_family.root_id` равен этому узлу.
+    members: std::collections::HashSet<String>,
+}
+
+/// Обратный индекс рёбер семейств ретраев.
+///
+/// Прямые рёбра (`retry_of`, `retry_family.root_id`) живут в самих записях;
+/// здесь — обратные, без которых нельзя найти семейство, зная только id:
+/// детей по родителю и участников по корню. Узлы-ключи могут отсутствовать в
+/// истории (подрезанный предок) — это нормальный случай, а не мусор.
+#[derive(Debug, Default)]
+pub struct RetryIndex {
+    /// id узла → обратные рёбра.
+    ///
+    /// Одиночное семейство, чей корень — сама запись, здесь НЕ хранится: такой
+    /// узел находит себя через `downloads`, а запись на каждую загрузку в
+    /// истории стоила бы лишнюю хеш-таблицу (история — это тысячи записей).
+    links: HashMap<String, NodeLinks>,
+}
+
+impl Inner {
+    fn index_download(&mut self, record: &DownloadRecord) {
+        if let Some(parent) = record.retry_of.as_deref() {
+            index_link(&mut self.retry_index.links, parent, &record.id, true);
+        }
+        if let Some(root) = record.retry_family.as_ref().map(|f| f.root_id.as_str()) {
+            index_link(&mut self.retry_index.links, root, &record.id, false);
+        }
+    }
+
+    fn unindex_download(&mut self, record: &DownloadRecord) {
+        if let Some(parent) = record.retry_of.as_deref() {
+            index_unlink(&mut self.retry_index.links, parent, &record.id, true);
+        }
+        if let Some(root) = record.retry_family.as_ref().map(|f| f.root_id.as_str()) {
+            index_unlink(&mut self.retry_index.links, root, &record.id, false);
+        }
+    }
+
+    /// Вставить запись, поддерживая индекс в согласии с её рёбрами.
+    fn insert_download(&mut self, record: DownloadRecord) {
+        let id = record.id.clone();
+        if let Some(old) = self.remove_download(&id) {
+            drop(old);
+        }
+        self.index_download(&record);
+        self.downloads.insert(id, record);
+    }
+
+    /// Снять запись из истории и из индекса.
+    fn remove_download(&mut self, id: &str) -> Option<DownloadRecord> {
+        let record = self.downloads.remove(id)?;
+        self.unindex_download(&record);
+        Some(record)
+    }
+
+    /// Единственная точка записи `retry_family`: запись и индекс меняются вместе.
+    ///
+    /// `members` — семейство, посчитанное `normalize_retry_family`; по нему
+    /// решается, нужна ли запись в индексе (см. `RetryIndex::links`).
+    fn set_retry_family(&mut self, id: &str, family: &RetryFamily, members: &[String]) {
+        let standalone = members.len() == 1 && family.root_id == id;
+        let Some(record) = self.downloads.get_mut(id) else {
+            return;
+        };
+        let old_root = match &record.retry_family {
+            Some(old) if old.root_id != family.root_id => Some(old.root_id.clone()),
+            _ => None,
+        };
+        record.retry_family = Some(family.clone());
+        if let Some(old_root) = old_root {
+            index_unlink(&mut self.retry_index.links, &old_root, id, false);
+        }
+        if !standalone {
+            index_link(&mut self.retry_index.links, &family.root_id, id, false);
+        }
+    }
 }
 
 fn remember_retry_peer(family: &mut RetryFamily, peer: &str) {
@@ -669,8 +796,32 @@ fn remember_retry_peer(family: &mut RetryFamily, peer: &str) {
 /// siblings usable after arbitrary ancestors disappear. An incomplete legacy
 /// chain cannot reveal peers that were already deleted before this migration.
 fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, Vec<String>)> {
-    if !inner.downloads.contains_key(id) {
-        return None;
+    // Один поиск на запись: и «есть ли запись», и «есть ли у неё рёбра».
+    let (user, succeeded, isolated) = match inner.downloads.get(id) {
+        None => return None,
+        Some(record) => (
+            record.user.clone(),
+            record.status == "succeeded",
+            record.retry_of.is_none()
+                && record.retry_family.is_none()
+                && !inner.retry_index.links.contains_key(id),
+        ),
+    };
+    if isolated {
+        // Запись без рёбер и без детей: полный разбор дал бы ровно это
+        // (`roots = {id}`, один пир, успех только если статус `succeeded`).
+        // Одиночное семейство с собственным корнем в индекс не пишется —
+        // узел находит себя через `downloads` (см. `RetryIndex::links`).
+        let family = RetryFamily {
+            root_id: id.to_owned(),
+            attempted_peers: vec![user],
+            saturated: false,
+            succeeded_id: succeeded.then(|| id.to_owned()),
+        };
+        if let Some(record) = inner.downloads.get_mut(id) {
+            record.retry_family = Some(family.clone());
+        }
+        return Some((family, vec![id.to_owned()]));
     }
     let members = retry_family_members(inner, id);
     let mut roots = std::collections::BTreeSet::new();
@@ -745,7 +896,7 @@ fn normalize_retry_family(inner: &mut Inner, id: &str) -> Option<(RetryFamily, V
         .next()
         .unwrap_or_else(|| members[0].clone());
     for key in &members {
-        inner.downloads.get_mut(key).unwrap().retry_family = Some(family.clone());
+        inner.set_retry_family(key, &family, &members);
     }
     Some((family, members))
 }
@@ -786,10 +937,18 @@ fn existing_retry_member(
 }
 
 impl State {
+    /// Записать/обновить запись истории.
+    ///
+    /// ⛔ Раньше здесь на каждую запись шёл полный проход по истории
+    /// (`normalize_retry_family` → `retry_family_members`): вставка N записей
+    /// стоила O(N²) — 4000 записей ≈ 20 с. Теперь семейство пересчитывается по
+    /// обратному индексу рёбер (`RetryIndex`), то есть по своему семейству.
     pub fn put_download(&self, mut record: DownloadRecord) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         // A stale snapshot must not erase already remembered ancestry/peers.
-        if let Some(old) = inner.downloads.get(&record.id) {
+        // Старая запись снимается сразу: её место займёт эта же, а лишний
+        // поиск по `downloads` на каждую запись — заметная доля бюджета.
+        if let Some(old) = inner.remove_download(&record.id) {
             if old.retry_of.is_some() {
                 record.retry_of = old.retry_of.clone();
             }
@@ -808,7 +967,7 @@ impl State {
             }
         }
         let id = record.id.clone();
-        inner.downloads.insert(id.clone(), record);
+        inner.insert_download(record);
         normalize_retry_family(&mut inner, &id);
     }
 
@@ -856,7 +1015,7 @@ impl State {
         });
         let excess = inner.downloads.len().saturating_sub(keep);
         for (id, _) in finished.into_iter().take(excess) {
-            inner.downloads.remove(&id);
+            inner.remove_download(&id);
             inner.progress.remove(&id);
             inner.remote_queued.remove(&id);
         }
@@ -867,7 +1026,7 @@ impl State {
     /// запись — API по ней решает, что делать с файлами.
     pub fn forget_download(&self, id: &str) -> Option<DownloadRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let record = inner.downloads.remove(id)?;
+        let record = inner.remove_download(id)?;
         inner.progress.remove(id);
         inner.remote_queued.remove(id);
         inner.finalizing.remove(id);
@@ -1300,6 +1459,7 @@ impl State {
             return;
         }
         record.retry_of = Some(parent.to_owned());
+        index_link(&mut inner.retry_index.links, parent, id, true);
         normalize_retry_family(&mut inner, id);
     }
 
@@ -1380,36 +1540,33 @@ impl State {
             return Err(RetryError::IdExists);
         }
         remember_retry_peer(&mut family, user);
-        for member in members {
-            inner.downloads.get_mut(&member).unwrap().retry_family = Some(family.clone());
+        for member in &members {
+            inner.set_retry_family(member, &family, &members);
         }
-        inner.downloads.insert(
-            id.clone(),
-            DownloadRecord {
-                id: id.clone(),
-                user: user.to_owned(),
-                remote_path: remote_path.to_owned(),
-                size,
-                expected_size: size,
-                transfer_size: Some(size),
-                status: "queued".to_owned(),
-                priority: parent_priority,
-                bytes_downloaded: 0,
-                local_path: None,
-                error: None,
-                query,
-                retry_of: Some(parent_id.to_owned()),
-                retry_family: Some(family),
-                destination: None,
-                batch_id: None,
-                created_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|duration| duration.as_secs())
-                    .unwrap_or(0),
-                queue_position: None,
-                attribs: parent_attribs,
-            },
-        );
+        inner.insert_download(DownloadRecord {
+            id: id.clone(),
+            user: user.to_owned(),
+            remote_path: remote_path.to_owned(),
+            size,
+            expected_size: size,
+            transfer_size: Some(size),
+            status: "queued".to_owned(),
+            priority: parent_priority,
+            bytes_downloaded: 0,
+            local_path: None,
+            error: None,
+            query,
+            retry_of: Some(parent_id.to_owned()),
+            retry_family: Some(family),
+            destination: None,
+            batch_id: None,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0),
+            queue_position: None,
+            attribs: parent_attribs,
+        });
         Ok(BeginOutcome::Created(id))
     }
 
@@ -1994,33 +2151,30 @@ impl State {
         {
             return BeginOutcome::Existing(existing);
         }
-        inner.downloads.insert(
-            id.clone(),
-            DownloadRecord {
-                id: id.clone(),
-                user: user.to_owned(),
-                remote_path: remote_path.to_owned(),
-                size,
-                expected_size: size,
-                transfer_size: Some(size),
-                status: "queued".to_owned(),
-                priority: DEFAULT_PRIORITY,
-                bytes_downloaded: 0,
-                local_path: None,
-                error: None,
-                query: None,
-                retry_of: None,
-                retry_family: None,
-                destination: None,
-                batch_id: None,
-                created_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                queue_position: None,
-                attribs: AudioAttribs::default(),
-            },
-        );
+        inner.insert_download(DownloadRecord {
+            id: id.clone(),
+            user: user.to_owned(),
+            remote_path: remote_path.to_owned(),
+            size,
+            expected_size: size,
+            transfer_size: Some(size),
+            status: "queued".to_owned(),
+            priority: DEFAULT_PRIORITY,
+            bytes_downloaded: 0,
+            local_path: None,
+            error: None,
+            query: None,
+            retry_of: None,
+            retry_family: None,
+            destination: None,
+            batch_id: None,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            queue_position: None,
+            attribs: AudioAttribs::default(),
+        });
         BeginOutcome::Created(id)
     }
 }
