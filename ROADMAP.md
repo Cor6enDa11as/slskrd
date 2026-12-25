@@ -68,6 +68,10 @@
   `POST /api/v0/transfers/downloads/{user}` — 405 (soularr зовёт его через
   `slskd_api.transfers.enqueue`); формы ответа per-user листинга под подозрением. Осталось:
   Tubifarry и `aurral` не прогонялись.
+  **Прогон soularr без единого обхода (26.12, 0.12.4):** 10 из 10 файлов скачаны (468 МБ),
+  `POST /transfers/downloads/{user}` → 201, трекинг по id → 200, ошибок сверки нет.
+  Живой прогон вскрыл и закрыл три дефекта: таймаут `directory` (#114), 405 на per-user
+  enqueue (#109), удвоение пути в `files[].filename` (#118). Детали — `docs/compat-matrix.md`.
   **Прогон aurral (25.12, 0.12.1–0.12.2):** 12 из 12 нужных маршрутов отвечают 200/201/204;
   не хватает четырёх, которые aurral молча обходит — `GET /api/v0/searches` (405),
   `GET /api/v0/events` (404), `DELETE /transfers/downloads/all/completed` (404),

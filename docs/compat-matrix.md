@@ -115,6 +115,36 @@ If a consumer relies on slskd removing finished files through this call, it will
 space. Decide before calling: either delete the file yourself, or use the file's path from
 `GET /api/v0/transfers/downloads`.
 
+## Run 3 — soularr with no shim at all (2026-12-26, slskrd 0.12.4)
+
+The monitoring proxy and the request-rewriting shim are gone: the stock
+`mrusse08/soularr:latest` image talks to the daemon directly, Lidarr is seeded from a SQL
+fixture (its metadata backend is behind a 403), and the album is ordered for real.
+
+```
+Found match from user: gamepak for 10 tracks! Track attributes: flac
+Average sequence match ratio: 0.887
+POST /api/v0/transfers/downloads/gamepak                  → 201
+GET  /api/v0/transfers/downloads/gamepak/{id}  ×10        → 200   (soularr tracks each file)
+```
+
+Result: **10 of 10 files downloaded** — 10 `.flac` written into the daemon's download
+directory (468 MB total), records `completed/succeeded`, `did not report N of N enqueued
+files` never printed. soularr's own monitor then waits for Lidarr to import, which is a
+Lidarr-side step, not an API one.
+
+Three defects were found and fixed by this run, in order:
+
+| # | Symptom | Cause | Fix |
+| --- | --- | --- | --- |
+| 1 | `ReadTimeout` on `POST /users/{u}/directory`, peers marked broken | handler did `browse` then `folder_contents`, each with its own network timeout | 0.12.3: 20 s budget, `folder_contents` first, `503 directory_timeout` (PR #114) |
+| 2 | `POST /transfers/downloads/{user}` → 405 | route existed for `GET` only | 0.12.1: route added, body is a bare array like slskd (PR #109) |
+| 3 | `did not report 10 of 10 enqueued files`, transfers `Completed, Errored` with doubled paths | `files[].filename` was the full path; soularr prepends `file_dir` itself (`soularr.py:700`) | 0.12.4: leaf name only (PR #118) |
+
+**Config note (not an API gap):** soularr's `[Slskd] download_dir` must point at the *same*
+directory as the daemon's `download_dir`; in this run they differed, so soularr waited for
+files it could not see while the daemon had already written them.
+
 ## Limitations of this run
 
 - **One consumer.** soularr only. Tubifarry (Lidarr plugin) and `aurral` are not covered yet.
