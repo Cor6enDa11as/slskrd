@@ -3,6 +3,19 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.3
+
+- `POST /api/v0/users/{user}/directory` now answers inside a fixed budget
+  (`LISTING_BUDGET_CAP = 20 s`, also passed down to the engine as
+  `browse_within` / `folder_contents_within`). The first try is `folder_contents`
+  (peer code 36: one directory per round-trip), the full `browse` is only a fallback.
+  Exceeding the budget answers `503 {"code":"directory_timeout","retryable":true}`.
+  Why it matters: soularr's client waits 60 s and aborted with `ReadTimeout`, marking
+  peers "broken" before they could be used (see `docs/compat-matrix.md`).
+- Compatibility matrix extended with two more real consumers: **aurral** (12 routes
+  verified, 4 silently degraded) and **Tubifarry** (plugin loads, indexer test passes,
+  full cycle blocked by Lidarr's own metadata 403).
+
 ## 0.12.2
 
 - Two routes that the `slskd_api` 0.2.4 client (used by soularr) calls and we answered `404`:
