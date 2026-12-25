@@ -1107,6 +1107,134 @@ mod engine {
 
             engine.shutdown().await.unwrap();
         }
+        /// `POST /api/v0/transfers/downloads/{user}` — маршрут, которым
+        /// `slskd_api.transfers.enqueue` (soularr) заказывает файлы: тело у
+        /// клиента — ГОЛЫЙ МАССИВ, ответ slskd — `201 {enqueued, failed}`.
+        /// Заодно листинг пира обязан быть ОДНИМ объектом `{username,
+        /// directories}`, а не списком групп.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_per_user_enqueue_and_listing_match_slskd() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("per-user-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let key = "per-user-key-0123456789";
+            let call = |method: &'static str, uri: String, body: Option<&'static str>| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder()
+                        .method(method)
+                        .uri(&uri)
+                        .header("x-api-key", key);
+                    if body.is_some() {
+                        builder = builder.header("content-type", "application/json");
+                    }
+                    app.oneshot(
+                        builder
+                            .body(body.map(Body::from).unwrap_or_else(Body::empty))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            // 1. Так шлёт slskd_api: массив файлов, без обёртки `{"files":…}`.
+            let array_body = r#"[{"filename":"Music\\Artist\\01 - Track.flac","size":42}]"#;
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/ghost-peer".into(),
+                Some(array_body),
+            )
+            .await;
+            assert_eq!(response.status(), 201, "per-user enqueue — 201 как у slskd");
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body["enqueued"].is_array(), "нужен enqueued: {body}");
+            assert!(body["failed"].is_array(), "нужен failed: {body}");
+            assert!(body.get("batch").is_none(), "per-user ответ не батч");
+
+            // 2. Конверт с id: идемпотентность, повтор — 409.
+            let wrapped = r#"{"id":"per-user-batch","files":[{"filename":"Music\\Artist\\02.flac","size":7}],"options":{"destination":"PerUser"}}"#;
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/ghost-peer".into(),
+                Some(wrapped),
+            )
+            .await;
+            assert_eq!(response.status(), 201);
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/ghost-peer".into(),
+                Some(wrapped),
+            )
+            .await;
+            assert_eq!(response.status(), 409, "повтор id — конфликт");
+
+            // 3. Пустой список файлов — 400, как «At least one file is required».
+            let response = call(
+                "POST",
+                "/api/v0/transfers/downloads/ghost-peer".into(),
+                Some("[]"),
+            )
+            .await;
+            assert_eq!(response.status(), 400);
+
+            // 4. Листинг пира — один объект, а не список групп (soularr читает
+            //    `download_list["directories"]`). Запись создаём напрямую:
+            //    сеть в этом тесте не участвует.
+            f.state.begin_or_reuse(
+                "listing-dl".into(),
+                "listing-peer",
+                "Music\\Artist\\Album\\01.flac",
+                1024,
+            );
+            let response = call(
+                "GET",
+                "/api/v0/transfers/downloads/listing-peer".into(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let listing: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(listing["username"], "listing-peer");
+            let directories = listing["directories"]
+                .as_array()
+                .expect("directories — массив, а не отсутствующее поле");
+            assert_eq!(directories.len(), 1);
+            assert_eq!(directories[0]["directory"], "Music\\Artist\\Album");
+            assert_eq!(directories[0]["fileCount"], 1, "у slskd есть fileCount");
+            let files = directories[0]["files"].as_array().unwrap();
+            assert_eq!(files.len(), 1);
+            // Состояние у slskd — плоское поле `state` (не `status.state`).
+            assert!(files[0]["state"].is_string(), "{}", files[0]);
+            assert!(files[0]["status"].is_null(), "status — не поле slskd");
+
+            // 5. Пир без передач — 404, как у slskd.
+            let response = call(
+                "GET",
+                "/api/v0/transfers/downloads/nobody-here".into(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), 404);
+
+            engine.shutdown().await.unwrap();
+        }
         /// Лимит параллельных поисков: 65-й запрос получает 429 с `Retry-After`,
         /// который Soulbeet читает и по нему спит (client.rs, MAX_429_RETRIES).
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -114,7 +114,8 @@ The subset Soulbeet needs. Same auth as `/api/*` (key or session), same key.
 | GET | `/api/v0/searches/{id}/responses` | `{id, responses:[{username, files:[…], queueLength, lockedFileCount}]}` |
 | GET | `/api/v0/transfers/downloads` | all downloads grouped by user |
 | POST | `/api/v0/transfers/downloads/batches` | order a batch (`{id, files}`) — allowed for `read_only` |
-| GET | `/api/v0/transfers/downloads/{user}` | one user's downloads |
+| POST | `/api/v0/transfers/downloads/{user}` | order files from one peer — slskd body is a bare `[{filename,size}]`; answers `201 {enqueued, failed}`; allowed for `read_only` |
+| GET | `/api/v0/transfers/downloads/{user}` | one peer's downloads as `{username, directories:[{directory, fileCount, files}]}` (`404` if none) |
 | GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |

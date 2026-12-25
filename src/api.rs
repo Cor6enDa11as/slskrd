@@ -23,9 +23,9 @@ use ipnet::IpNet;
 use slskrd::state::{
     peer_rank, CancelRequest, DownloadRecord, DownloadRequest, FetchRequest, FolderEntry,
     FolderOrder, PauseOutcome, PeerStats, PriorityOutcome, ReorderError, ResumeOutcome, SearchHit,
-    SearchLockedPeer, SearchRequest, SlskdBatchRequest, SlskdDownload, SlskdSearch,
-    SlskdSearchFile, SlskdSearchResponse, SlskdTransferDirectory, SlskdTransferFile,
-    SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
+    SearchLockedPeer, SearchRequest, SlskdBatchFile, SlskdBatchOptions, SlskdBatchRequest,
+    SlskdDownload, SlskdSearch, SlskdSearchFile, SlskdSearchResponse, SlskdTransferDirectory,
+    SlskdTransferFile, SlskdTransferGroup, DEFAULT_PRIORITY, MAX_PRIORITY,
 };
 use std::net::{IpAddr, SocketAddr};
 
@@ -550,7 +550,10 @@ pub fn router(
         .route("/api/v0/searches/:id/responses", get(v0_search_responses))
         .route("/api/v0/transfers/downloads", get(v0_list_downloads))
         .route("/api/v0/transfers/downloads/batches", post(v0_batch))
-        .route("/api/v0/transfers/downloads/:user", get(v0_user_downloads))
+        .route(
+            "/api/v0/transfers/downloads/:user",
+            get(v0_user_downloads).post(v0_enqueue_user),
+        )
         .route(
             "/api/v0/transfers/downloads/:user/:id",
             get(v0_get_download).delete(v0_cancel_download),
@@ -604,13 +607,20 @@ fn presented_secret(headers: &HeaderMap) -> Option<&str> {
 fn readonly_allows(method: &Method, path: &str) -> bool {
     match *method {
         Method::GET | Method::HEAD | Method::OPTIONS => true,
-        Method::POST => matches!(
-            path,
-            "/api/searches"
-                | "/api/fetch"
-                | "/api/v0/searches"
-                | "/api/v0/transfers/downloads/batches"
-        ),
+        Method::POST => {
+            matches!(
+                path,
+                "/api/searches"
+                    | "/api/fetch"
+                    | "/api/v0/searches"
+                    | "/api/v0/transfers/downloads/batches"
+            )
+                // Заказ файлов у конкретного пира: у slskd это тот же класс
+                // действий, что батч (читать и заказывать — можно).
+                || path
+                    .strip_prefix("/api/v0/transfers/downloads/")
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+        }
         _ => false,
     }
 }
@@ -4112,9 +4122,30 @@ async fn v0_delete_search(
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn v0_transfers(records: &[DownloadRecord]) -> Vec<SlskdTransferGroup> {
+/// Группа slskd в JSON: в отличие от нашего `SlskdTransferGroup`, у slskd в
+/// каталоге есть `fileCount` (DirectoryResponse.cs). Поле аддитивное — клиенты,
+/// которые его не читают, ничего не теряют.
+fn slskd_group_json(group: &SlskdTransferGroup) -> serde_json::Value {
+    json!({
+        "username": group.username,
+        "directories": group
+            .directories
+            .iter()
+            .map(|directory| json!({
+                "directory": directory.directory,
+                "fileCount": directory.files.len(),
+                "files": directory.files,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn v0_transfers(records: &[DownloadRecord]) -> Vec<serde_json::Value> {
     let now = unix_now();
     group_transfers(records, now)
+        .iter()
+        .map(slskd_group_json)
+        .collect()
 }
 
 async fn v0_list_downloads(State(state): State<ApiState>, headers: HeaderMap) -> Response {
@@ -4141,12 +4172,15 @@ async fn v0_user_downloads(
         .into_iter()
         .filter(|record| record.user == user)
         .collect();
-    if records.is_empty() {
-        // slskd: 404, когда у пира нет передач. Клиент трактует как пусто.
-        return (StatusCode::NOT_FOUND, Json(json!("user has no transfers"))).into_response();
-    }
     records.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
-    Json(v0_transfers(&records)).into_response()
+    // ⛔ slskd на этот маршрут отдаёт ОДИН объект `UserResponse`
+    // (`{username, directories}`), а не список групп: `slskd_api.get_downloads`
+    // возвращает dict, и soularr читает `download_list["directories"]`.
+    // Список групп остаётся только у `GET /api/v0/transfers/downloads`.
+    match v0_transfers(&records).pop() {
+        Some(group) => Json(group).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!("user has no transfers"))).into_response(),
+    }
 }
 
 async fn v0_get_download(
@@ -4266,6 +4300,138 @@ async fn v0_user_status(
     Json(json!({ "presence": presence })).into_response()
 }
 
+/// Общая часть батча и per-user enqueue: один `download_to` на файл, отказы
+/// собираются в `failures` (а не роняют весь запрос).
+async fn enqueue_files(
+    state: &ApiState,
+    user: &str,
+    files: Vec<SlskdBatchFile>,
+    destination: Option<String>,
+    batch_id: &str,
+) -> (Vec<(String, String)>, Vec<serde_json::Value>) {
+    let mut transfers: Vec<(String, String)> = Vec::new();
+    let mut failures: Vec<serde_json::Value> = Vec::new();
+    for file in files {
+        if file.filename.trim().is_empty() {
+            failures.push(json!({
+                "filename": file.filename,
+                "message": "filename is required",
+            }));
+            continue;
+        }
+        match state
+            .engine
+            .download_to(
+                user.to_owned(),
+                file.filename.clone(),
+                file.size,
+                destination.clone(),
+                Some(batch_id.to_owned()),
+            )
+            .await
+        {
+            Ok(id) => transfers.push((file.filename, id)),
+            Err(error) => failures.push(json!({
+                "filename": file.filename,
+                "message": error,
+            })),
+        }
+    }
+    (transfers, failures)
+}
+
+/// `POST /api/v0/transfers/downloads/{user}` — «устаревший» в slskd маршрут,
+/// но именно его зовёт `slskd_api.transfers.enqueue` (soularr).
+///
+/// Тело у slskd — ГОЛЫЙ МАССИВ `[{"filename","size"}]`: сгенерированный клиент
+/// делает `session.post(url, json=files)`, и committed OpenAPI объявляет
+/// `type: array`. Принимаем и эту форму, и объект с `files` (плюс необязательные
+/// `options.destination` и `id` батча — расширение сверх slskd).
+///
+/// Ответ ровно как у slskd: `201` `{"enqueued":[…],"failed":[…]}` — даже когда
+/// часть файлов не принята (у slskd здесь всегда 201, в отличие от батча).
+async fn v0_enqueue_user(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+    Json(request): Json<V0EnqueueRequest>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let user = user.trim().to_owned();
+    let (files, options, id) = match request {
+        V0EnqueueRequest::Files(files) => (files, None, None),
+        V0EnqueueRequest::Envelope { files, options, id } => (files, options, id),
+    };
+    if user.is_empty() || files.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!("At least one file is required")),
+        )
+            .into_response();
+    }
+    let destination = match options.and_then(|options| options.destination) {
+        // Пустой destination — «по умолчанию», как у slskd (маршрут его вообще
+        // не принимает: путь задаётся настройками).
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => match slskrd::slskd_dest::normalize_destination(&raw) {
+            Ok(normalized) => Some(normalized),
+            Err(error) => return (StatusCode::BAD_REQUEST, Json(json!(error))).into_response(),
+        },
+        None => None,
+    };
+    let batch_id = id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !reserve_batch(&state.v0, &batch_id) {
+        return (StatusCode::CONFLICT, Json(json!("batch already exists"))).into_response();
+    }
+    let mut guard = BatchGuard {
+        state: state.v0.clone(),
+        id: batch_id.clone(),
+        armed: true,
+    };
+    let (transfers, failures) = enqueue_files(&state, &user, files, destination, &batch_id).await;
+    guard.armed = false;
+    finish_batch(
+        &state.v0,
+        &batch_id,
+        transfers
+            .iter()
+            .map(|(filename, id)| (filename.clone(), id.clone()))
+            .collect(),
+    );
+
+    let enqueued: Vec<_> = transfers
+        .iter()
+        .map(|(filename, id)| json!({ "id": id, "filename": filename }))
+        .collect();
+    (
+        StatusCode::CREATED,
+        Json(json!({ "enqueued": enqueued, "failed": failures })),
+    )
+        .into_response()
+}
+
+/// Тело `POST /api/v0/transfers/downloads/{user}`: массив (как в slskd) или
+/// объект-конверт (как у нашего батча).
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum V0EnqueueRequest {
+    /// Так шлёт `slskd_api.transfers.enqueue`: `json=files`.
+    Files(Vec<SlskdBatchFile>),
+    Envelope {
+        #[serde(default)]
+        files: Vec<SlskdBatchFile>,
+        #[serde(default)]
+        options: Option<SlskdBatchOptions>,
+        #[serde(default)]
+        id: Option<String>,
+    },
+}
+
 /// `POST /api/v0/transfers/downloads/batches` (slskd 0.26+).
 ///
 /// Идемпотентность держится на `id` клиента: резервируем его ДО первой
@@ -4327,34 +4493,8 @@ async fn v0_batch(
         armed: true,
     };
 
-    let mut transfers: Vec<(String, String)> = Vec::new();
-    let mut failures: Vec<serde_json::Value> = Vec::new();
-    for file in request.files {
-        if file.filename.trim().is_empty() {
-            failures.push(json!({
-                "filename": file.filename,
-                "message": "filename is required",
-            }));
-            continue;
-        }
-        match state
-            .engine
-            .download_to(
-                user.clone(),
-                file.filename.clone(),
-                file.size,
-                Some(destination.clone()),
-                Some(batch_id.clone()),
-            )
-            .await
-        {
-            Ok(id) => transfers.push((file.filename, id)),
-            Err(error) => failures.push(json!({
-                "filename": file.filename,
-                "message": error,
-            })),
-        }
-    }
+    let (transfers, failures) =
+        enqueue_files(&state, &user, request.files, Some(destination), &batch_id).await;
     guard.armed = false;
     finish_batch(
         &state.v0,
