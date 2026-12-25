@@ -3,6 +3,14 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.4
+
+- `POST /api/v0/users/{user}/directory`: `files[].filename` is the file name only, as the peer
+  reports it. soularr (and `slskd_api`) prepends the directory itself
+  (`soularr.py:700`), so the full path we returned doubled into
+  `music\Bola\Soup\music\Bola\Soup\01.flac`, transfers ended as `Completed, Errored` and
+  soularr concluded "did not report N of N enqueued files". The directory stays in `name`.
+
 ## 0.12.3
 
 - `POST /api/v0/users/{user}/directory` now answers inside a fixed budget
