@@ -2550,7 +2550,11 @@ fn start_download_claimed(
                 state.begin_or_reuse(uuid::Uuid::new_v4().to_string(), user, remote_path, size)
             };
             match outcome {
-                // Этот файл уже качается — второй раз не стартуем.
+                // Этот файл уже качается — второй раз не стартуем. Запись
+                // возвращается как есть: `batch_id`/`destination` не переписываем,
+                // это паритет со slskd (его `EnqueueAsync` на «уже в прогрессе»
+                // отдаёт файл в `failures` и чужие поля не трогает). Ниже по коду
+                // «заполнить пустые поля» до этой ветки не доходит намеренно.
                 BeginOutcome::Existing(id) => return Ok(BeginOutcome::Existing(id)),
                 BeginOutcome::Created(id) => id,
             }
