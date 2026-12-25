@@ -2050,6 +2050,35 @@
         }
       }
     },
+    "/api/v0/application/version": {
+      "get": {
+        "operationId": "get_api_v0_application_version",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: версия приложения",
+        "description": "slskd отвечает ГОЛЫМ значением (`ApplicationController.GetVersion` → `Ok(Program.SemanticVersion)`): строка `\"0.24.0\"`, не объект. `slskd_api.application.version()` делает `return response.json()` и ждёт `str`, а soularr сверяет его с `0.22.2` строгим `>` и по результату выбирает форму разбора `users/{user}/directory`. Поэтому здесь версия формы `/api/v0` (не ниже `0.22.3`), а собственная версия slskrd — в `/api/v0/application` и `/api/v0/session`.",
+        "responses": {
+          "200": {
+            "description": "Версия строкой",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "string",
+                  "example": "0.22.3"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/api/v0/options": {
       "get": {
         "operationId": "get_api_v0_options",
@@ -2812,6 +2841,76 @@
           }
         }
       }
+    },
+    "/api/v0/users/{user}/directory": {
+      "post": {
+        "operationId": "post_api_v0_users_user_directory",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: содержимое каталога пира",
+        "description": "Тело — `{\"directory\": \"…\"}` (`DirectoryContentsRequest`), ответ — СПИСОК каталогов `[UserDirectory]` (обычно один элемент), как `UsersController.Directory` в slskd: `slskd_api.users.directory()` ждёт список, soularr берёт `[0]` и `files[].filename` (полный путь с бэкслешами). Каталог ищется в листинге пира (`browse`), при промахе — прямой запрос содержимого папки. `404` — пир в чёрном списке; `503` — пир не отдал листинг (`code: directory_unavailable`).",
+        "parameters": [
+          {
+            "name": "user",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "directory"
+                ],
+                "properties": {
+                  "directory": {
+                    "type": "string",
+                    "description": "Каталог в форме Soulseek: `Music\\\\Artist\\\\Album`"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Список каталогов с файлами",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SlskdUserDirectory"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Пустой `directory`"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "Пир не отдал каталог (`code: directory_unavailable`)"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3500,6 +3599,86 @@
                   "type": "string"
                 }
               }
+            }
+          }
+        }
+      },
+      "SlskdUserFile": {
+        "type": "object",
+        "description": "`slskd_api._types.UserFile`",
+        "required": [
+          "filename",
+          "size",
+          "code",
+          "extension",
+          "attributes",
+          "attributeCount"
+        ],
+        "properties": {
+          "filename": {
+            "type": "string",
+            "description": "Полный путь на стороне пира, разделитель — бэкслеш"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "code": {
+            "type": "integer",
+            "description": "0 — обычный файл"
+          },
+          "extension": {
+            "type": "string",
+            "description": "Расширение в нижнем регистре"
+          },
+          "isLocked": {
+            "type": "boolean"
+          },
+          "attributeCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "attributes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "type",
+                "value"
+              ],
+              "properties": {
+                "type": {
+                  "type": "integer",
+                  "description": "0 битрейт кбит/с, 1 длительность с, 2 VBR, 4 частота Гц, 5 разрядность бит"
+                },
+                "value": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        }
+      },
+      "SlskdUserDirectory": {
+        "type": "object",
+        "description": "`slskd_api._types.UserDirectory`",
+        "required": [
+          "name",
+          "fileCount",
+          "files"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "fileCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SlskdUserFile"
             }
           }
         }

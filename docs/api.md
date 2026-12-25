@@ -107,6 +107,7 @@ The subset Soulbeet needs. Same auth as `/api/*` (key or session), same key.
 | --- | --- | --- |
 | GET | `/api/v0/session` | `{id, loggedIn}` (always logged in when authorized) |
 | GET | `/api/v0/application` | version and server info |
+| GET | `/api/v0/application/version` | bare JSON string, as slskd: the `/api/v0` shape version (≥ `0.22.3`, so `slskd_api`/soularr picks the list branch); own slskrd version stays in `/api/v0/application` |
 | GET | `/api/v0/options` | options object |
 | GET | `/api/v0/files/downloads/directories` | staging directories under `v0_download_dir` |
 | POST | `/api/v0/searches` | `{id, searchText}` → create search |
@@ -119,6 +120,7 @@ The subset Soulbeet needs. Same auth as `/api/*` (key or session), same key.
 | GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |
+| POST | `/api/v0/users/{user}/directory` | `{directory}` → `[{name, fileCount, files:[{filename, size, code, extension, attributes}]}]` as `slskd_api.users.directory()` expects; `404` if the peer is blacklisted, `503 directory_unavailable` if the peer returns no listing |
 
 Batched files land in `<v0_download_dir>/<destination>/<basename>`, so the client mounts
 `v0_download_dir` as its `DOWNLOAD_PATH` (see `examples/compose.soulbeet.yaml`).

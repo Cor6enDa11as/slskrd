@@ -1421,5 +1421,135 @@ mod engine {
             std::fs::remove_dir_all(&root).ok();
             engine.shutdown().await.unwrap();
         }
+
+        /// `GET /api/v0/application/version` — у slskd это ГОЛОЕ значение
+        /// (`ApplicationController.GetVersion` → `Ok(Program.SemanticVersion)`),
+        /// `slskd_api.application.version()` делает `return response.json()` и
+        /// ждёт `str`, а soularr сверяет его с `0.22.2` строгим `>`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_application_version_is_a_bare_string_soularr_can_compare() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("version-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let ask = |key: Option<&'static str>| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder().uri("/api/v0/application/version");
+                    if let Some(key) = key {
+                        builder = builder.header("x-api-key", key);
+                    }
+                    app.oneshot(builder.body(Body::empty()).unwrap())
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let response = ask(Some("version-key-0123456789")).await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let version = body
+                .as_str()
+                .unwrap_or_else(|| panic!("slskd_api ждёт строку, а не объект: {body}"));
+            let triple: Vec<u64> = version
+                .split('.')
+                .map(|part| part.parse().expect("версия обязана быть числовой"))
+                .collect();
+            assert!(triple.len() >= 3, "{version}");
+            assert!(
+                (triple[0], triple[1], triple[2]) > (0, 22, 2),
+                "soularr берёт `[0]` из списка каталогов только для версии > 0.22.2: {version}"
+            );
+
+            let response = ask(None).await;
+            assert_eq!(response.status(), 401, "маршрут под теми же воротами");
+            engine.shutdown().await.unwrap();
+        }
+
+        /// `POST /api/v0/users/{user}/directory` — маршрут `slskd_api.users.
+        /// directory()`: тело `{"directory": "…"}`, ответ — СПИСОК каталогов.
+        /// Оффлайн-движок ответить листингом не может, поэтому проверяем
+        /// ворота и разбор тела; форму `UserDirectory` держит юнит-тест
+        /// `v0_directory_answers_the_slskd_api_user_directory_model`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_user_directory_takes_the_slskd_body_and_lists_directories() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let mut f = Fixture::new();
+            f.config.browse_timeout_seconds = 1;
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("directory-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let post = |uri: &'static str, key: Option<&'static str>, body: &'static str| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json");
+                    if let Some(key) = key {
+                        builder = builder.header("x-api-key", key);
+                    }
+                    app.oneshot(builder.body(Body::from(body)).unwrap())
+                        .await
+                        .unwrap()
+                }
+            };
+
+            // Ворота те же, что у остального /api/v0.
+            let response = post(
+                "/api/v0/users/peer/directory",
+                None,
+                r#"{"directory":"Music\\Artist\\Album"}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 401);
+
+            // Пустой directory — 400, как у slskd (`BadRequest`).
+            let response = post(
+                "/api/v0/users/peer/directory",
+                Some("directory-key-0123456789"),
+                r#"{}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 400);
+
+            // Оффлайн-пир: движок не отдал ни листинга, ни папки — 503 с
+            // кодом, а не 200 с пустым каталогом (клиент принял бы его за
+            // «папка пуста» и выбросил альбом).
+            let response = post(
+                "/api/v0/users/peer/directory",
+                Some("directory-key-0123456789"),
+                r#"{"directory":"Music\\Artist\\Album"}"#,
+            )
+            .await;
+            assert_eq!(response.status(), 503);
+            let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], "directory_unavailable");
+            assert_eq!(body["retryable"], true);
+            engine.shutdown().await.unwrap();
+        }
     }
 }
