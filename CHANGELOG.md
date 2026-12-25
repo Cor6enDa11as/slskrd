@@ -3,6 +3,24 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.0
+
+- History writes no longer cost O(n²): retry families are looked up through a
+  reverse edge index instead of scanning the whole history on every record
+  (10 000 records: 95 ms in a debug build, per-record cost flat; was 4 000 = 20.8 s).
+  `trim_history` and `save_state` also stop re-normalising families when there is
+  nothing to normalise (trim of 8 000 records: 787 ms → 68 ms).
+- `docs/openapi.json`: OpenAPI 3.1 description of all 52 routes (60 path+method
+  pairs, 13 of them `/api/v0`), with a CI job that fails when a route is added
+  without the spec or when `info.version` diverges from `Cargo.toml`.
+- Idempotency of repeat downloads is pinned by tests: an active/queued/paused
+  record is reused (same id, progress kept), terminal outcomes start a new one.
+  `batchId` of a reused record stays unchanged — same as slskd, which answers
+  "Skipped: Already in progress" and never rewrites existing records.
+- `tests/queue_budget.rs`: the history-write budget is a real gate (per-record
+  cost must not grow with history) instead of an absolute millisecond number
+  that depended on the build profile.
+
 ## 0.10.3
 
 - Request body limit: 2 MiB. A JSON body is parsed into memory whole, so one
