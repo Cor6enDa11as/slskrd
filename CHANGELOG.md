@@ -3,6 +3,22 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.11
+
+Fourth review round, full admission path.
+
+- A record that turns terminal (or paused) while the peer is being resolved no longer gets a live
+  vendor transfer. The state is re-read before `client.download`, and the watcher exits when
+  `update_active` refuses — previously the transfer ran with no owner: real concurrency above
+  `max_active_downloads`, a file left in `transfer_dir`, and a second terminal event plus webhook
+  for the same id.
+- A vendor start failure goes through `fail_start` instead of writing `failed` directly, so a
+  cancelled download stays cancelled instead of being reported as a peer failure — which the retry
+  machinery would then treat as retryable.
+- The "live paused" adoption now matches on the transfer directory, which carries the record id.
+  Before, a stale paused entry belonging to a cancelled record could be adopted by a new record for
+  the same peer+file, leaving it `running` at zero bytes forever while holding a slot.
+
 ## 0.12.10
 
 Third review round (full admission path: `start_download_claimed`, `pump_queue`, state primitives).
