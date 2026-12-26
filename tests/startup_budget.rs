@@ -31,6 +31,12 @@ const STARTUP_BUDGET: Duration = Duration::from_secs(1);
 /// обязан завершиться сам, а не висеть до таймаута джобы.
 const READY_DEADLINE: Duration = Duration::from_secs(10);
 const API_TOKEN: &str = "startup-budget-token";
+/// Бюджет ROADMAP: RSS в простое ≤ 40 МБ.
+const RSS_BUDGET_MB: u64 = 40;
+/// Бюджет ROADMAP: потоков в простое ≤ 12. Замер на этой сборке — 6 (плюс
+/// accept-поток mock-сервера), на проде 0.12.8 — 9–11, так что запас есть и
+/// гейт ловит именно регрессию, а не шум.
+const THREADS_BUDGET: u64 = 12;
 
 static PORT_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -111,6 +117,41 @@ fn startup_reaches_api_status_within_budget() {
         elapsed.as_millis(),
         STARTUP_BUDGET.as_millis()
     );
+
+    // Бюджеты «лёгкости» меряются на том же живом процессе, что только что
+    // ответил: иначе они проверяли бы цифры из чужого окружения.
+    let pid = guard.child.id();
+    let rss_mb = proc_status_kb(pid, "VmRSS")
+        .map(|kb| kb / 1024)
+        .unwrap_or(0);
+    let threads = proc_status_kb(pid, "Threads").unwrap_or(0);
+    eprintln!(
+        "idle budgets: RSS {rss_mb} MB (budget {RSS_BUDGET_MB}), threads {threads} (budget {THREADS_BUDGET})"
+    );
+    assert!(rss_mb > 0, "не удалось прочитать VmRSS процесса {pid}");
+    assert!(
+        rss_mb <= RSS_BUDGET_MB,
+        "RSS в простое {rss_mb} MB > бюджета {RSS_BUDGET_MB} MB"
+    );
+    assert!(
+        threads <= THREADS_BUDGET,
+        "потоков в простое {threads} > бюджета {THREADS_BUDGET}"
+    );
+}
+
+/// Поле из `/proc/<pid>/status` числом (kB для памяти, штуки для `Threads`).
+fn proc_status_kb(pid: u32, field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest
+                .trim_start_matches(':')
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse().ok());
+        }
+    }
+    None
 }
 
 /// Гарантированно убивает дочерний процесс: иначе `cargo test` в CI повиснет
