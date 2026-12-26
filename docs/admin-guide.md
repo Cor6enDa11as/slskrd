@@ -25,6 +25,23 @@ Secrets belong in the environment, not in the TOML: `/etc/slskrd/env` is loaded 
 systemd unit and holds `SLSKRD_USERNAME`, `SLSKRD_PASSWORD`, `SLSKRD_API_TOKEN`,
 `SLSKRD_WEB_USERNAME`, `SLSKRD_WEB_PASSWORD` (mode 0600).
 
+## Resource limits
+
+The shipped unit (`deploy/slskrd.service`) sets guard rails, not tuning: a leak should hit a
+ceiling instead of taking the machine down.
+
+| Limit | Value | Why |
+| --- | --- | --- |
+| `MemoryMax` | 256 MB | the daemon idles at ~5 MB and peaked at **15.5 MB** under a wide search, so this is a runaway stop, not a working limit |
+| `MemoryHigh` | 192 MB | soft limit: the kernel throttles before it kills |
+| `TasksMax` | 4096 | ⛔ **one thread per peer connection** (256 KiB stack each): a single wide search measured **361 threads**. This is a floor for systems with unusually low defaults, not a tuning knob — the value shipped before (256) was 16× below the distro default and made searches silently lose peers |
+| `LimitNOFILE` | 65536 | one descriptor per peer connection, with head room |
+
+Raise `TasksMax` and `LimitNOFILE` if you run many parallel transfers on a busy share. In
+Docker the same guard rails are `mem_limit`, `memswap_limit` and `pids_limit` (see
+`examples/compose.yaml`). Current values are exposed for monitoring as `slskrd_threads` and
+`slskrd_rss_bytes` in `GET /api/metrics`.
+
 ## Web sign-in
 
 1. Open the UI (`http://127.0.0.1:5030/`, or through Tailscale/proxy — see

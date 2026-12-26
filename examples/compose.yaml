@@ -14,6 +14,13 @@ services:
       dockerfile: Dockerfile
     image: slskrd:local
     restart: unless-stopped
+    # Guard rails: memory is the real ceiling (measured: 15.5 MB at a 361-thread
+    # peak, so 256m is a stop-cran with 16x head room). pids_limit is a floor,
+    # not tuning — one thread per peer connection means a tight value makes
+    # searches silently lose peers.
+    mem_limit: 256m
+    memswap_limit: 320m
+    pids_limit: 4096
     ports:
       - "127.0.0.1:5030:5030"
     environment:
