@@ -66,8 +66,12 @@
   browse и батч-очередь совместимы — 84 ответа / 816 файлов, 10 из 10 загрузок до
   `Completed, Succeeded` с точными размерами в стейджинге. **Найдена дыра:**
   `POST /api/v0/transfers/downloads/{user}` — 405 (soularr зовёт его через
-  `slskd_api.transfers.enqueue`); формы ответа per-user листинга под подозрением. Осталось:
-  Tubifarry и `aurral` не прогонялись.
+  `slskd_api.transfers.enqueue`); формы ответа per-user листинга под подозрением.
+  **Прогон Tubifarry (26.12, 0.12.6):** indexer-путь доказан — Lidarr через плагин получил
+  **196 релизов** (`GET /api/v1/release`, 4m18s) без шимов. По дороге вскрылись и закрыты
+  PascalCase в телах (0.12.4) и регистрозависимый `includeResponses=True` (0.12.6): без второго
+  парсер Tubifarry видел 0 ответов. Не проверен только download-client — его не даёт создать сам
+  Lidarr (`POST /api/v1/downloadclient` → 400), это их сторона.
   **Прогон soularr без единого обхода (26.12, 0.12.4):** 10 из 10 файлов скачаны (468 МБ),
   `POST /transfers/downloads/{user}` → 201, трекинг по id → 200, ошибок сверки нет.
   Живой прогон вскрыл и закрыл три дефекта: таймаут `directory` (#114), 405 на per-user
