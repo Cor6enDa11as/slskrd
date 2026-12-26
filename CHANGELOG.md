@@ -3,6 +3,19 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.5
+
+- `GET /api/v0/searches` — the list of searches (slskd's `Search[]`, without `responses`,
+  ordered like slskd). Clients used to get `405` and show an empty list.
+- `GET /api/v0/searches/{id}?includeResponses=true` embeds the `responses` array; the query
+  key is accepted in camelCase and PascalCase, because ASP.NET binds it case-insensitively.
+  This is what Lidarr's Tubifarry indexer needs: without it `SlskdIndexerParser` throws
+  `NullReferenceException` and 78 real releases turn into `[]`.
+- `DELETE /api/v0/transfers/downloads/all/completed` — clears terminal records only
+  (`succeeded|failed|cancelled`); active transfers stay. slskd implements this as a soft
+  delete and never touches files, so files stay on disk unless `?files=true` is passed
+  explicitly (our extension, still bounded to `download_dir`).
+
 ## 0.12.4
 
 - `POST /api/v0/users/{user}/directory`: `files[].filename` is the file name only, as the peer
