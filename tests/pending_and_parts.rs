@@ -184,11 +184,16 @@ fn stale_part_files_are_removed_and_fresh_ones_kept() {
     std::fs::write(dir.join("now.flac.1234.part"), b"x").unwrap();
     let old = dir.join("old.flac.5678.part");
     std::fs::write(&old, b"x").unwrap();
-    // Состарить файл: время в прошлом через утилиту touch.
-    let _ = std::process::Command::new("touch")
-        .args(["-d", "3 days ago"])
-        .arg(&old)
-        .status();
+    // Состарить файл. ⛔ Не через `touch -d "3 days ago"`: busybox-touch (pmOS,
+    // Alpine) такого формата не понимает, команда молча падала, файл оставался
+    // свежим, и тест «старый .part удаляется» не проверял ничего.
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .expect("открыть .part для старения")
+        .set_modified(aged)
+        .expect("выставить mtime в прошлое");
 
     let removed = slskrd::engine::clean_stale_parts(dir.to_str().unwrap(), 86_400);
 

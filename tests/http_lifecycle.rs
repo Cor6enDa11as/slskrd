@@ -1619,11 +1619,14 @@ mod engine {
             }
             assert!(items[0]["state"].is_string());
             assert!(items[0]["isComplete"].is_boolean());
-            // Массив ответов в списке не нужен — slskd: ListAsync →
-            // WithoutResponses(). Он же раздувал бы ответ на каждый опрос.
-            assert!(
-                items[0].get("responses").is_none(),
-                "в списке не должно быть responses: {listed}"
+            // ⛔ Ключ есть ВСЕГДА, но пустой: slskd `WithoutResponses()`
+            // проецирует `Search` с инициализированным пустым списком, а
+            // клиентский TypedDict объявляет `responses` обязательным.
+            // Отсутствие ключа давало KeyError на обычном поллинге.
+            assert_eq!(
+                items[0]["responses"],
+                serde_json::json!([]),
+                "в списке responses должен быть пустым массивом: {listed}"
             );
 
             tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1692,10 +1695,11 @@ mod engine {
             loop {
                 let status = get("/api/v0/searches/resp-me").await;
                 if status["isComplete"].as_bool() == Some(true) {
-                    // Без флага — как раньше: счётчики, без массива.
-                    assert!(
-                        status.get("responses").is_none(),
-                        "по умолчанию responses не отдаём: {status}"
+                    // Без флага — счётчики и пустой массив (ключ обязателен).
+                    assert_eq!(
+                        status["responses"],
+                        serde_json::json!([]),
+                        "по умолчанию responses пустой массив: {status}"
                     );
                     break;
                 }
@@ -1742,13 +1746,18 @@ mod engine {
                 );
             }
 
-            // Пустое/ложное значение — прежний ответ.
+            // Ложное значение — ключ есть, массив пуст (как WithoutResponses
+            // у slskd: поле инициализировано пустым списком).
             for value in ["false", "False", "0", "no", ""] {
                 let url: &'static str = Box::leak(
                     format!("/api/v0/searches/resp-me?includeResponses={value}").into_boxed_str(),
                 );
                 let off = get(url).await;
-                assert!(off.get("responses").is_none(), "{value}: {off}");
+                assert_eq!(
+                    &off["responses"],
+                    &serde_json::json!([]),
+                    "{value}: responses обязан быть пустым массивом: {off}"
+                );
             }
 
             engine.shutdown().await.unwrap();

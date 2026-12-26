@@ -3489,6 +3489,7 @@ impl SearchEntry {
                 created_at: rfc3339(self.created),
                 started_at: rfc3339(self.started),
                 ended_at: None,
+                responses: Vec::new(),
             },
             SearchProgress::Done {
                 state,
@@ -3504,6 +3505,7 @@ impl SearchEntry {
                 created_at: rfc3339(self.created),
                 started_at: rfc3339(self.started),
                 ended_at: Some(rfc3339(*ended)),
+                responses: Vec::new(),
             },
         }
     }
@@ -3977,6 +3979,10 @@ pub(crate) struct EventsQuery {
     offset: i64,
     #[serde(default = "default_events_limit")]
     limit: u32,
+    /// Курсор вместо `offset`. ⛔ `offset` поверх вытесняющего кольца
+    /// пропускает записи на границе страниц; id прочитанной записи — стабилен.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 fn default_events_limit() -> u32 {
@@ -4022,9 +4028,20 @@ fn events_response(state: &ApiState, headers: &HeaderMap, query: &EventsQuery) -
     }
     let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
     // Один захват блокировки: иначе `X-Total-Count` разъезжается со страницей.
-    let (page, total) = state
-        .engine
-        .events_page_with_total(offset, query.limit as usize);
+    // Курсор (`after`) приоритетнее: он переживает вытеснение из кольца.
+    let (page, total) = match query
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(after) => state
+            .engine
+            .events_page_from(Some(after), query.limit as usize),
+        None => state
+            .engine
+            .events_page_with_total(offset, query.limit as usize),
+    };
     let mut response = Json(json!(page)).into_response();
     // ⛔ Заголовок — ОБЩЕЕ число записей, не размер страницы: по нему клиент
     // (и aurral, и агент) решает, есть ли ещё страницы.
@@ -4408,10 +4425,20 @@ fn v0_search_status_json(entry: &SearchEntry, include_responses: bool) -> serde_
     let Ok(mut status) = serde_json::to_value(entry.status()) else {
         return json!({});
     };
-    if include_responses {
-        if let Some(object) = status.as_object_mut() {
-            object.insert("responses".to_owned(), json!(entry.responses()));
-        }
+    // ⛔ Ключ `responses` присутствует ВСЕГДА: у slskd `WithoutResponses()`
+    // проецирует `Search` с пустым списком (`Search.Responses` инициализирован
+    // `new List<Response>()`), а клиентский TypedDict объявляет поле
+    // обязательным (`SearchState.responses`). Наш ответ без ключа давал
+    // `KeyError` на обычном поллинге.
+    if let Some(object) = status.as_object_mut() {
+        object.insert(
+            "responses".to_owned(),
+            if include_responses {
+                json!(entry.responses())
+            } else {
+                json!([])
+            },
+        );
     }
     status
 }

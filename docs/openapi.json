@@ -2256,6 +2256,15 @@
               "default": 100
             },
             "description": "Размер страницы"
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Курсор: id последней прочитанной записи. В отличие от offset, переживает вытеснение из кольца; вытесненный курсор отдаёт журнал с начала."
           }
         ],
         "responses": {
