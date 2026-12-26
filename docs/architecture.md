@@ -74,6 +74,15 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
   `Completed, Succeeded` with all **17,107,282 bytes**. State and `.part` survived intact,
   `degraded` stayed `false`, and the sidecars (`.soulseek-<hash>.resume`, `.lock`) were
   reused. Evidence: `/root/work/evidence/kill-mid-download.json` on the host that ran it.
+- A **write error** on the transfer path never escalates to a daemon failure: the transfer is
+  marked `Completed, Errored` with `phase: failed` and the OS error in plain words, the journal
+  records `download.failed` with `reason_code: "disk"`, and state keeps the rest of the history.
+  Verified live (0.12.8) by pointing `download_dir` at an 8 MiB tmpfs and downloading a 17 MB
+  file: the record stopped at **8,246,142 of 17,107,282 bytes** with
+  `File write error: No space left on device (os error 28)`, the daemon stayed `active`,
+  `degraded` stayed `false`, `state.json` still parsed with all 149 records, and there was not a
+  single panic in the journal. The partial file was not promoted to a finished one.
+  Evidence: `/root/work/evidence/enospc-live.json` on the host that ran it.
 - `web_auth.json` and `api_token` are separate 0600 files, written atomically by
   `webauth::persist_to` / `webauth::write_private_file`.
 - `/api/v0` staging: batches copy/land under `<v0_download_dir>/<destination>/<basename>` so
