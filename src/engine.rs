@@ -2476,6 +2476,94 @@ pub(crate) fn test_live_search_error(query: &str, error: &str) -> LiveSearch {
     live
 }
 
+/// Тестовый шов для HTTP-идемпотентности на ЖИВОЙ передаче.
+///
+/// ⛔ Зачем шов: офлайн `client.download` отвечает отказом сразу, и запись
+/// успевает стать `failed` между двумя POST — а проваленную запись
+/// переиспользовать нельзя (`tests/idempotency.rs`). Без шва окно
+/// «запись ещё активна» сокращается до гонки, и тест был бы флейковым.
+/// Парковка держит запись в `running`, пока тест не отпустит.
+///
+/// ⛔ Почему по МАРКЕРУ ПУТИ, а не глобальный флаг: cargo гоняет тесты одного
+/// таргета параллельными нитями, и «включить всем» парковало бы передачи ЧУЖИХ
+/// тестов — этим уже флейковал `session_recovery` (лечили потоколокальными
+/// подменами). Здесь `cfg(test)`-состояние одно на процесс, но паркуется
+/// ТОЛЬКО путь с префиксом `__hold__`; всё остальное идёт обычным путём.
+/// Парковка всегда с жёстким таймаутом: тест не может подвесить прогон.
+#[cfg(test)]
+pub(crate) mod transfer_test_seams {
+    #![allow(dead_code)]
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Префикс `remotePath`, который паркует передачу. Других путей шов не видит.
+    pub const HOLD_PREFIX: &str = "__hold__";
+    /// Жёсткий потолок парковки: дольше ждать нечего ни при какой ошибке теста.
+    const HOLD_LIMIT: Duration = Duration::from_secs(30);
+
+    #[derive(Default)]
+    struct Hold {
+        parked: usize,
+        released: bool,
+    }
+
+    fn shared() -> &'static (Mutex<Hold>, Condvar) {
+        static SHARED: OnceLock<(Mutex<Hold>, Condvar)> = OnceLock::new();
+        SHARED.get_or_init(|| (Mutex::new(Hold::default()), Condvar::new()))
+    }
+
+    /// Запарковать текущую нить, если путь помечен. `true` — парковка была.
+    ///
+    /// Зовётся в нити передачи ПОСЛЕ выдачи id: пока нить стоит, запись
+    /// остаётся `running`, и повторный POST видит её как активную, а не как
+    /// провал. Чужие пути проходят мимо без единой блокировки.
+    pub(crate) fn hold_if_requested(remote_path: &str) -> bool {
+        if !remote_path.starts_with(HOLD_PREFIX) {
+            return false;
+        }
+        let (lock, cvar) = shared();
+        let mut hold = lock.lock().unwrap_or_else(|p| p.into_inner());
+        hold.parked += 1;
+        let deadline = Instant::now() + HOLD_LIMIT;
+        while !hold.released {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let (next, _timeout) = cvar
+                .wait_timeout(hold, left)
+                .unwrap_or_else(|p| p.into_inner());
+            hold = next;
+        }
+        hold.parked -= 1;
+        true
+    }
+
+    /// Отпустить все запаркованные передачи (и те, что запаркуются позже,
+    /// пока шов не сброшен).
+    pub(crate) fn release_all() {
+        let (lock, cvar) = shared();
+        let mut hold = lock.lock().unwrap_or_else(|p| p.into_inner());
+        hold.released = true;
+        cvar.notify_all();
+    }
+
+    /// Вернуть шов в исходное состояние. Звать ТОЛЬКО после `release_all`:
+    /// обнуление счётчика под живой парковкой потеряло бы её.
+    pub(crate) fn reset() {
+        let (lock, _cvar) = shared();
+        let mut hold = lock.lock().unwrap_or_else(|p| p.into_inner());
+        hold.released = false;
+        hold.parked = 0;
+    }
+
+    /// Сколько нитей запарковано прямо сейчас — наблюдение для теста.
+    pub(crate) fn parked_now() -> usize {
+        let (lock, _cvar) = shared();
+        lock.lock().unwrap_or_else(|p| p.into_inner()).parked
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_download(
     client: &Client,
@@ -2828,6 +2916,13 @@ fn start_download_claimed(
                 record.status = "running".to_owned();
             });
             let _ = persist_state(&state_for_updates, &store_for_updates);
+            // ⛔ Шов (`cfg(test)`): путь с префиксом `__hold__` держит запись
+            // `running`, пока тест не отпустит — так проверяется HTTP-
+            // переиспользование на живой, а не на проваленной записи.
+            // Остальные пути проходят мимо: шов смотрит на маркер в пути, а не
+            // на глобальный флаг.
+            #[cfg(test)]
+            transfer_test_seams::hold_if_requested(&path_for_updates);
             let started_at = std::time::Instant::now();
             let mut top_speed = 0.0f64;
             let mut admitted_size = vendor_size;
