@@ -5,44 +5,57 @@
 
 **English** · [Русский](README.ru.md)
 
-Soulseek-демон на Rust с HTTP API. Протокол живёт в
-[`soulseek-rs-lib`](https://github.com/michel/soulseek-rs) (MIT, © Michel de Graaf);
-`slskrd` — операционный слой вокруг неё: очередь загрузок, состояние на диске, HTTP API,
-страница статуса и необязательный [MCP-адаптер](mcp/README.md).
+**A headless Soulseek daemon in Rust that speaks the slskd HTTP API** — the download engine
+behind your automation (Lidarr-style tooling, agents, cron jobs, your own scripts), not
+another desktop client. One static binary for arm64 and x86_64, MIT-licensed, no runtime
+dependencies; a restart — including a `SIGKILL` — does not lose the queue or re-download
+finished bytes.
 
-Замерено на рабочем демоне (v0.10.3, aarch64, 2.5 суток аптайма): **RSS 17.7 МБ,
-9 потоков**, статический бинарь 4.6 МБ, без .NET и Node. Unix only.
+The protocol itself lives in [`soulseek-rs-lib`](https://github.com/michel/soulseek-rs)
+(MIT, © Michel de Graaf). `slskrd` is the operational layer on top: download queue, state on
+disk, HTTP API, status page, and an optional [MCP adapter](mcp/README.md).
 
-## Что уже работает
+Measured on a production daemon (v0.12.8, aarch64, 4 cores / 3.6 GB): **4.9 MB RSS idle,
+15.5 MB peak under a wide search, 9–11 threads idle**. The static musl binary is **under
+6 MB** (enforced as a CI gate), built from **130 crates** in `Cargo.lock` — no .NET, no Node.
+Unix only.
 
-- **Поиск.** Обычный (`POST /api/searches`) и живой SSE (`GET /api/searches/stream`) с
-  фильтрами lossless / free slot / дедупликация; до 4 потоков одновременно.
-- **Один вызов вместо двух.** `POST /api/fetch` — найти и начать загрузку, вернуть путь
-  или id для опроса.
-- **Автоподбор пира.** Ранжирование по lossless, свободному слоту, скорости, качеству и
-  истории пира; при провале — следующий кандидат.
-- **Очередь.** Приоритеты `0..=9`, перестановка внутри приоритета, пауза с сохранением
-  `.part`, resume под тем же id, повтор с другого пира.
-- **Репутация и баны пиров.** Попытки, успехи, провалы, битые файлы и скорость хранятся
-  между рестартами; забаненные исключаются из автоподбора и поиска.
-- **Обзор папок пира.** Дерево, содержимое папки, заказ папки/альбома одним вызовом;
-  молчащий пир даёт retryable `503`, а не вечное ожидание.
-- **Переживание рестарта.** `state.json` пишется атомарно (tmp + fsync + rename + fsync
-  каталога); незавершённые загрузки возвращаются в очередь по манифесту peer/path/size,
-  а не «по имени файла».
-- **slskd-совместимый API `/api/v0`** — 13 маршрутов в объёме, который использует
-  Soulbeet: асинхронные поиски и responses, идемпотентные батчи, transfers, position,
-  presence. Проверено в работе — 148 загрузок через Soulbeet.
-- **Эксплуатация.** TOTP-вход с резервными кодами, API-ключи с ролями и CIDR,
-  TLS-листенер, вебхуки на исход загрузки, Prometheus-метрики, JSON-логи, диагностика.
+## What works today
 
-## Быстрый старт
+- **Search.** Plain (`POST /api/searches`) and live over SSE (`GET /api/searches/stream`)
+  with lossless / free-slot filters and deduplication; up to 4 searches at once.
+- **One call instead of two.** `POST /api/fetch` finds *and* starts a download, returning
+  either the local path or an id to poll.
+- **Peer autopick.** Ranking by lossless, free slot, speed, quality and peer history, with
+  automatic fallback to the next candidate when a peer fails.
+- **Queue.** Priorities `0..=9`, reordering within a priority, pause that keeps the `.part`
+  file, resume under the same id, retry from a different peer.
+- **Peer reputation and bans.** Attempts, successes, failures, corrupt files and speed
+  persist across restarts; banned peers drop out of autopick and search.
+- **Peer browsing.** Full directory tree, folder contents, and one-call album/folder
+  ordering; a silent peer yields a retryable `503` instead of hanging forever.
+- **Surviving a restart.** `state.json` is written atomically (tmp + fsync + rename + fsync
+  of the directory); unfinished downloads return to the queue via a peer/path/size manifest
+  rather than by file name, and downloads continue **from the byte offset** they reached.
+  Verified against a real `SIGKILL`.
+- **slskd-compatible `/api/v0` — 58 paths / 68 operations**, held in place by an
+  `OpenAPI drift` CI gate. Asynchronous searches and responses, idempotent batches,
+  transfers, queue position, presence, event log.
+- **Event log and live stream.** `GET /api/v0/events` serves a paged log (`offset`/`limit`,
+  `X-Total-Count`); `GET /api/events/stream` pushes the same events as SSE.
+- **MCP adapter** ([23 tools](mcp/README.md)) for agents: search, fetch, folder download,
+  queue control, peer reputation — including `slskrd_wait_for_download`, which blocks until
+  the transfer finishes instead of making the agent poll.
+- **Operations.** TOTP login with backup codes, API keys with roles and CIDR allow-lists,
+  TLS listener, webhooks on download outcome, Prometheus metrics, JSON logs, diagnostics.
+
+## Quick start
 
 ```bash
-# готовый образ (amd64/arm64, healthcheck)
+# prebuilt image (amd64/arm64, healthcheck)
 docker pull ghcr.io/cor6enda11as/slskrd:latest
 
-# или статический бинарь
+# or the static binary
 curl -fLO https://github.com/Cor6enDa11as/slskrd/releases/latest/download/slskrd-x86_64-unknown-linux-musl
 sudo install -m 0755 slskrd-x86_64-unknown-linux-musl /usr/local/bin/slskrd
 sudo ./deploy/install.sh --binary /usr/local/bin/slskrd
@@ -50,7 +63,11 @@ sudoedit /etc/slskrd/slskrd.toml /etc/slskrd/env
 sudo systemctl start slskrd
 ```
 
-Минимальный конфиг:
+On arm64 swap the asset name for `slskrd-aarch64-unknown-linux-musl`. A compose stack is in
+[`examples/compose.yaml`](examples/compose.yaml); the unit file is
+[`deploy/slskrd.service`](deploy/slskrd.service).
+
+Minimal config:
 
 ```toml
 http_bind = "127.0.0.1:5030"
@@ -61,15 +78,24 @@ state_dir = "/var/lib/slskrd"
 share_dirs = ["/srv/music"]
 ```
 
-Пароль и API-токен держать в `/etc/slskrd/env` (`SLSKRD_PASSWORD`, `SLSKRD_API_TOKEN`), а
-не в TOML. Страница статуса — на `/`; вход по умолчанию `admin`/`admin`, меняется в
-«Настройках». Полный список ключей — [docs/admin-guide.md](docs/admin-guide.md).
+Keep the password and API token in `/etc/slskrd/env` (`SLSKRD_PASSWORD`, `SLSKRD_API_TOKEN`)
+rather than in the TOML. The status page is at `/`; the default login is `admin`/`admin` —
+change it in Settings. Full key reference: [docs/admin-guide.md](docs/admin-guide.md).
 
-## Связка с Soulbeet
+## slskd compatibility, measured
 
-Soulbeet работает с slskrd без изменений: `SLSKD_URL=http://slskrd:5030`,
-`SLSKD_API_KEY=<api_token>`, а `v0_download_dir` указывает на тот же каталог, который
-Soulbeet монтирует как `DOWNLOAD_PATH`. Готовый стек — `examples/compose.soulbeet.yaml`.
+Compat with a `v0` API means little until a real client drives it end to end. Three do, and
+each run is recorded with status codes and counts in
+[docs/compat-matrix.md](docs/compat-matrix.md):
+
+
+| Client | What was run | Result |
+| --- | --- | --- |
+| **soularr** (unmodified upstream) + real Lidarr | Full cycle: search → pick → enqueue → download | **10 of 10 files, 468 MB**, all records `completed/succeeded` |
+| **aurral** (music server) | Connect, search, responses, enqueue, transfers, clear completed, event log | Every route it calls works — **except `PUT /api/v0/shares`** (managed-shares mode only) |
+| **Tubifarry** (Lidarr plugin) | Indexer search from Lidarr | **196 releases** returned and parsed by Lidarr |
+No promises beyond that: the Tubifarry *download-client* half is not verified, and the gaps
+that remain are listed in the matrix rather than hidden.
 
 ## Container smoke test (one command)
 
@@ -83,8 +109,7 @@ unprivileged `slskrd` user (uid 10001) and keeps its `/healthz` healthcheck;
 `slskrd reset-password` works inside the container against the mounted config
 and writes a `0600` `web_auth.json` into the state volume; and
 `docker compose -f examples/compose.yaml up` with `restart: no` reaches the
-documented failure mode without a Soulseek session — exit code 3, `движок не
-стартовал` in the log, `state.json` already persisted, no restart loop. The run
+documented failure mode without a Soulseek session — exit code 3, `"движок не стартовал"` in the log, `state.json` already persisted, no restart loop. The run
 gets its own project name, port and volumes, and a `trap` removes all of it.
 
 Not covered, honestly: `/api/status`, `/api/metrics`, `/` and the rest of the
@@ -92,29 +117,36 @@ HTTP API. The daemon binds HTTP only after a successful Soulseek login
 (`src/main.rs`), so those need real credentials and stay with the Rust test
 suite. The same script runs in CI as the `Compose smoke` job.
 
-## Документация
 
-- [Руководство администратора](docs/admin-guide.md) · [по-русски](docs/admin-guide.ru.md)
-- [Безопасность](docs/security.md) — три секрета, что проверяется, что осознанно нет
-- [HTTP API](docs/api.md) — маршруты, права, коды ошибок, примеры curl
-- [Архитектура](docs/architecture.md) — модули, очередь, персистентность, инварианты
-- [Агентские сценарии](docs/agent-guide.md) · [Вебхуки](docs/webhooks.md) · [CHANGELOG](CHANGELOG.md)
-- [План работ](ROADMAP.md)
+## Wiring it into Soulbeet
 
-## Ограничения (честно)
+Soulbeet talks to slskrd unchanged: `SLSKD_URL=http://slskrd:5030`,
+`SLSKD_API_KEY=<api_token>`, and `v0_download_dir` pointing at the same directory Soulbeet
+mounts as `DOWNLOAD_PATH`. Ready-made stack: `examples/compose.soulbeet.yaml`.
 
-- **Unix only** — приём передач опирается на `openat`/`flock`.
-- **`/api/v0` — подмножество slskd**, а не весь его API. Чата, комнат и полного набора
-  ручек там нет и не планируется.
-- **Протокол наследуется от `soulseek-rs-lib`**: locked-файлы, firewalled-child и
-  отсутствие обфускации — ограничения библиотеки; чинятся PR-ами в апстрим, не здесь.
-- **Один аккаунт Soulseek.** Второй вход тем же логином вытесняет демон.
-- **Гарантии — про kill процесса, не про отключение питания.** Содержимое `.part`
-  манифестом не хешируется: целостность дают TCP и финальная проверка файла.
-- При параллельных поисках библиотека кратковременно поднимает потоки пиров (4 SSE-поиска
-  → до ~14 потоков у демона), они гасятся после idle-окна.
+## Documentation
 
-## Разработка
+- [Administrator guide](docs/admin-guide.md) · [по-русски](docs/admin-guide.ru.md)
+- [Security](docs/security.md) — three secrets, what is checked, what deliberately is not
+- [HTTP API](docs/api.md) — routes, permissions, error codes, curl examples
+- [Architecture](docs/architecture.md) — modules, queue, persistence, invariants
+- [Agent workflows](docs/agent-guide.md) · [Webhooks](docs/webhooks.md) · [CHANGELOG](CHANGELOG.md)
+- [MCP adapter](mcp/README.md) · [Roadmap](ROADMAP.md)
+
+## Limitations (honestly)
+
+- **Unix only** — receiving transfers relies on `openat`/`flock`.
+- **`/api/v0` is a subset of slskd**, not the whole API. Chat, rooms and the full route set
+  are not there and are not planned.
+- **The protocol comes from `soulseek-rs-lib`**: locked files, firewalled-child and the
+  absence of obfuscation are library limitations; they get fixed upstream, not here.
+- **One Soulseek account.** A second login with the same credentials evicts the daemon.
+- **Guarantees cover a killed process, not a power cut.** `.part` contents are not hashed by
+  the manifest: integrity comes from TCP and the final file check.
+- Concurrent searches temporarily raise the peer-thread count well above the idle baseline;
+  those threads are reaped after an idle window.
+
+## Development
 
 ```bash
 cargo fmt --all --check
@@ -122,13 +154,14 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-CI: `Rust checks` (fmt, clippy `-D warnings`, тесты, release-сборка), `MSRV 1.91`,
-`MCP adapter checks`, `cargo audit`, `Compose smoke` (контейнерный путь одной командой).
+CI: `Rust checks` (fmt, clippy `-D warnings`, tests, release build, binary-size budget,
+crate budget), `MSRV 1.91`, `MCP adapter checks`, `OpenAPI drift`, `cargo audit`,
+`Compose smoke` (the container path, one command).
 
-## Лицензия
+## License
 
-MIT — см. [LICENSE](LICENSE) и [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
-Зависимость [`soulseek-rs-lib`](https://github.com/michel/soulseek-rs) — тоже MIT.
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). The
+[`soulseek-rs-lib`](https://github.com/michel/soulseek-rs) dependency is MIT as well.
 
-Автор — Дима ([@Cor6enDa11as](https://github.com/Cor6enDa11as)), соавтор разработки —
-Hermes Agent ([Nous Research](https://nousresearch.com)).
+Built by Dima ([@Cor6enDa11as](https://github.com/Cor6enDa11as)), with Hermes Agent
+([Nous Research](https://nousresearch.com)) as co-developer.
