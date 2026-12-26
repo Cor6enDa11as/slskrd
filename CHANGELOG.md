@@ -3,6 +3,29 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.9
+
+Findings from an external review of 0.12.6-0.12.8, verified against the code and against
+slskd's sources rather than taken on trust.
+
+- `GET /api/v0/events?after=<id>` — cursor paging. `offset` over an evicting ring is not a
+  cursor: every `pop_front` shifts all indices, so a client paging `0..100`, `100..200` lost
+  the records that got evicted in between. An evicted cursor replays from the start instead of
+  silently skipping. `offset` remains, documented as unstable.
+- Event publication happens under the ring lock. Previously `drop(records)` came before
+  `send`, so two concurrent publishers could produce ring order [A, B] and channel order
+  B, A — and `since(id)`, defined by ring position, then either lost A or delivered B twice.
+- Reuse key includes the destination directory. Two batches staging the same peer file into
+  different folders used to collapse into one record: the second client got `201` with an id
+  whose file lands elsewhere.
+- `user` and `remote_path` are trimmed where the reuse key is taken; validation trimmed but
+  admission did not, so a trailing space produced a second transfer of the same file.
+- Test seam fixes (`transfer_test_seams`): no `true` for a park that did not happen, no
+  counter underflow when `reset()` races a waking thread, `reset()` waits for `parked == 0`.
+- `responses` is always present in search status and list responses — `[]` unless
+  `includeResponses` is set. slskd's `WithoutResponses()` projects `Search` with its
+  initialised empty list, and the client TypedDict marks the field required.
+
 ## 0.12.8
 
 - `GET /api/events/stream` — the event log as Server-Sent Events (`data: <EventRecord>\n\n`).
