@@ -2809,15 +2809,16 @@ fn start_download_claimed(
                 // повторный запрос её туда не возвращал. Клиент опрашивал id и
                 // вечно видел `paused`.
                 BeginOutcome::Existing(id) => {
-                    if reuse_existing_download(state, &id) {
+                    let resumed = reuse_existing_download(state, &id);
+                    if resumed {
                         // ⛔ Возобновлённая запись стартует заново — значит её
                         // пустые `destination`/`batch_id`/`attribs` надо взять из
                         // ЭТОГО запроса. Иначе повтор с батчем кладёт файл в
                         // каталог по умолчанию, а клиент ищет его в стейджинге.
                         // Заполняем только пустое: у записи свои значения важнее.
                         adopt_reuse_metadata(state, &id, destination, batch_id, &attribs);
-                        // Состояние изменилось — сохраняем: иначе рестарт вернёт
-                        // запись в `paused` (или потеряет дозаполненные поля).
+                    }
+                    if resumed {
                         persist_state(state, store)?;
                     }
                     return Ok(BeginOutcome::Existing(id));
@@ -2895,9 +2896,23 @@ fn start_download_claimed(
         operation.check().inspect_err(|reason| {
             fail_start(state, store, &id, reason);
         })?;
+        // ⛔ Идентичность передачи, а не только (пир, файл). У отменённой
+        // записи `A` вендор может ещё держать Paused-элемент на той же паре
+        // (отмена асинхронна), и новая запись `B` на тот же файл «усыновляла»
+        // чужую передачу: возвращала Created(B) БЕЗ своего watcher'а, а прогресс
+        // шёл в `A`, где каждая запись отказана. B висела `running` на нулю
+        // байт навсегда и держала слот. Каталог передачи содержит наш id —
+        // сверяем его.
+        let expected_dir = transfer_directory(
+            &std::fs::canonicalize(&config.download_dir)
+                .unwrap_or_else(|_| std::path::PathBuf::from(&config.download_dir))
+                .to_string_lossy(),
+            &id,
+        );
         let live_paused = client.get_all_downloads().into_iter().any(|download| {
             download.username == user
                 && download.filename == remote_path
+                && std::path::Path::new(&download.download_directory) == expected_dir
                 && matches!(&download.status, DownloadStatus::Paused { .. })
         });
         if live_paused && client.resume_download(user, remote_path) {
@@ -2949,6 +2964,18 @@ fn start_download_claimed(
         fail_start(state, store, &id, &reason);
         return Err(reason);
     }
+    // ⛔ Запись могла стать терминальной ПОКА разрешался пир и готовился
+    // каталог (отмена/пауза идут другим путём). Стартовать передачу для
+    // терминальной записи нельзя: слот уже освобождён её статусом, реальная
+    // параллельность превысит `max_active_downloads`, а завершение такой
+    // передачи никто не примет.
+    match state.download(&id).map(|record| record.status) {
+        Some(status) if status == "running" || status == "queued" => {}
+        _ => {
+            debug!("запись {id} больше не активна — передачу не стартуем");
+            return Ok(BeginOutcome::Created(id));
+        }
+    }
     let (_download, updates) = match client.download(
         remote_path.to_owned(),
         user.to_owned(),
@@ -2957,10 +2984,13 @@ fn start_download_claimed(
     ) {
         Ok(pair) => pair,
         Err(error) => {
-            state.update_download(&id, |record| {
-                record.status = "failed".to_owned();
-                record.error = Some(format!("не удалось начать передачу: {error}"));
-            });
+            // ⛔ Через `fail_start`: он пишет `failed` ТОЛЬКО из
+            // queued/running. Сырой `update_download` затирал `cancelled`
+            // статусом `failed`, и отменённая пользователем загрузка уходила
+            // в вебхуки как «провал пира», а `begin_retry_or_reuse` считал
+            // такой родитель retryable — семейство начинало качать файл,
+            // который пользователь остановил.
+            let reason = format!("не удалось начать передачу: {error}");
             warn!(
                 event = "download.failed",
                 download_id = %id,
@@ -2969,7 +2999,7 @@ fn start_download_claimed(
                 error = %error,
                 "не удалось начать передачу"
             );
-            persist_state(state, store)?;
+            fail_start(state, store, &id, &reason);
             return Err(format!("download: {error}"));
         }
     };
@@ -2994,9 +3024,15 @@ fn start_download_claimed(
         .name("slskrd-dl".to_owned())
         .spawn(move || {
             state_for_updates.note_progress(&id_for_updates, 0);
-            state_for_updates.update_active(&id_for_updates, |record| {
+            // ⛔ Если запись уже терминальна или в финализации — НЕ ведём эту
+            // передачу: иначе прогресс писался бы в чужую (отменённую) запись,
+            // а по завершении уходил бы второй терминальный вебхук и второе
+            // событие на тот же id.
+            if !state_for_updates.update_active(&id_for_updates, |record| {
                 record.status = "running".to_owned();
-            });
+            }) {
+                return;
+            }
             let _ = persist_state(&state_for_updates, &store_for_updates);
             // ⛔ Шов (`cfg(test)`): путь с префиксом `__hold__` держит запись
             // `running`, пока тест не отпустит — так проверяется HTTP-
