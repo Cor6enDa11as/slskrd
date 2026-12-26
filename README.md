@@ -88,14 +88,35 @@ Compat with a `v0` API means little until a real client drives it end to end. Th
 each run is recorded with status codes and counts in
 [docs/compat-matrix.md](docs/compat-matrix.md):
 
+
 | Client | What was run | Result |
 | --- | --- | --- |
 | **soularr** (unmodified upstream) + real Lidarr | Full cycle: search → pick → enqueue → download | **10 of 10 files, 468 MB**, all records `completed/succeeded` |
 | **aurral** (music server) | Connect, search, responses, enqueue, transfers, clear completed, event log | Every route it calls works — **except `PUT /api/v0/shares`** (managed-shares mode only) |
 | **Tubifarry** (Lidarr plugin) | Indexer search from Lidarr | **196 releases** returned and parsed by Lidarr |
-
 No promises beyond that: the Tubifarry *download-client* half is not verified, and the gaps
 that remain are listed in the matrix rather than hidden.
+
+## Container smoke test (one command)
+
+```bash
+bash scripts/compose-smoke.sh    # needs docker + compose v2; ~5 min on a 4-core runner
+```
+
+It proves the container path this README promises, not just that `cargo build`
+works: the image builds from the repository `Dockerfile`, runs as the
+unprivileged `slskrd` user (uid 10001) and keeps its `/healthz` healthcheck;
+`slskrd reset-password` works inside the container against the mounted config
+and writes a `0600` `web_auth.json` into the state volume; and
+`docker compose -f examples/compose.yaml up` with `restart: no` reaches the
+documented failure mode without a Soulseek session — exit code 3, `"движок не стартовал"` in the log, `state.json` already persisted, no restart loop. The run
+gets its own project name, port and volumes, and a `trap` removes all of it.
+
+Not covered, honestly: `/api/status`, `/api/metrics`, `/` and the rest of the
+HTTP API. The daemon binds HTTP only after a successful Soulseek login
+(`src/main.rs`), so those need real credentials and stay with the Rust test
+suite. The same script runs in CI as the `Compose smoke` job.
+
 
 ## Wiring it into Soulbeet
 
@@ -134,7 +155,8 @@ cargo test --all-targets --locked
 ```
 
 CI: `Rust checks` (fmt, clippy `-D warnings`, tests, release build, binary-size budget,
-crate budget), `MSRV 1.91`, `MCP adapter checks`, `OpenAPI drift`, `cargo audit`.
+crate budget), `MSRV 1.91`, `MCP adapter checks`, `OpenAPI drift`, `cargo audit`,
+`Compose smoke` (the container path, one command).
 
 ## License
 

@@ -101,6 +101,24 @@ Soulbeet работает с slskrd без изменений: `SLSKD_URL=http:/
 `SLSKD_API_KEY=<api_token>`, а `v0_download_dir` указывает на тот же каталог, который
 Soulbeet монтирует как `DOWNLOAD_PATH`. Готовый стек — `examples/compose.soulbeet.yaml`.
 
+## Проверка контейнерного пути (одна команда)
+
+```bash
+bash scripts/compose-smoke.sh    # нужны docker + compose v2; ~5 мин на 4-ядерном раннере
+```
+
+Проверяется именно тот путь, который обещает README, а не только `cargo build`: образ
+собирается из репозиторного `Dockerfile`, внутри работают непривилегированный пользователь
+`slskrd` (uid 10001) и `/healthz`-healthcheck; `slskrd reset-password` в контейнере пишет
+`web_auth.json` с режимом `0600` в том состояния; а `docker compose -f examples/compose.yaml up`
+с `restart: no` доходит до задокументированного отказа без сессии Soulseek — код выхода 3,
+«движок не стартовал» в логе, `state.json` уже записан, цикла рестартов нет. Прогон получает
+своё имя проекта, порт и тома, `trap` убирает всё за собой.
+
+Честно о непроверенном: `/api/status`, `/api/metrics`, `/` и остальной HTTP API — демон
+поднимает HTTP только после успешного логина (`src/main.rs`), поэтому эти ручки остаются за
+Rust-тестами. Тот же скрипт гоняется в CI джобой `Compose smoke`.
+
 ## Документация
 
 - [Руководство администратора](docs/admin-guide.ru.md) · [English](docs/admin-guide.md)
