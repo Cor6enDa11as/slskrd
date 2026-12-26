@@ -2226,8 +2226,13 @@ impl State {
             .downloads
             .values()
             .find(|record| {
-                record.user == user
-                    && record.remote_path == remote_path
+                // ⛔ Сравнение по ОБРЕЗАННЫМ значениям, а хранение — по
+                // исходным. Хвостовой пробел не должен давать вторую запись
+                // того же файла (это защита от дублей), но и путь пира нельзя
+                // хранить обрезанным: он — ключ vendor-а, и реальное имя с
+                // пробелом на конце перестало бы находиться.
+                record.user.trim() == user.trim()
+                    && record.remote_path.trim() == remote_path.trim()
                     && record.destination.as_deref() == destination
                     && matches!(record.status.as_str(), "queued" | "running" | "paused")
             })

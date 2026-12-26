@@ -232,3 +232,29 @@ fn reuse_of_a_queued_download_does_nothing() {
     assert!(!reuse_existing_download(&state, "id"));
     assert_eq!(state.download("id").unwrap().status, "queued");
 }
+
+/// Возобновлённая запись получает пустые `destination`/`batch_id` из запроса,
+/// но НЕ затирает уже свои. Иначе повтор с батчем клал файл в каталог по
+/// умолчанию, а клиент искал его в стейджинге.
+#[test]
+fn adopted_reuse_metadata_fills_only_empty_fields() {
+    let state = State::default();
+    state.begin_or_reuse_in("id".into(), "peer", "song.flac", 8, None);
+    assert!(matches!(
+        state.pause_download("id"),
+        crate::state::PauseOutcome::Paused { .. }
+    ));
+    assert!(reuse_existing_download(&state, "id"));
+
+    let attribs = AudioAttribs::default();
+    adopt_reuse_metadata(&state, "id", Some("/staging/x"), Some("batch-1"), &attribs);
+    let record = state.download("id").expect("запись на месте");
+    assert_eq!(record.destination.as_deref(), Some("/staging/x"));
+    assert_eq!(record.batch_id.as_deref(), Some("batch-1"));
+
+    // Чужие значения не перезаписываем.
+    adopt_reuse_metadata(&state, "id", Some("/other"), Some("batch-2"), &attribs);
+    let record = state.download("id").expect("запись на месте");
+    assert_eq!(record.destination.as_deref(), Some("/staging/x"));
+    assert_eq!(record.batch_id.as_deref(), Some("batch-1"));
+}

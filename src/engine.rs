@@ -2664,6 +2664,30 @@ fn reuse_existing_download(state: &State, id: &str) -> bool {
     matches!(state.resume_download(id), ResumeOutcome::Resumed)
 }
 
+/// Дозаполнить пустые `destination`/`batch_id`/`attribs` возобновлённой записи.
+///
+/// Заполняем ТОЛЬКО пустое: у записи, которая уже качалась, свои значения
+/// главнее — перезапись сломала бы её стейджинг.
+fn adopt_reuse_metadata(
+    state: &State,
+    id: &str,
+    destination: Option<&str>,
+    batch_id: Option<&str>,
+    attribs: &AudioAttribs,
+) {
+    state.update_download(id, |record| {
+        if record.destination.is_none() {
+            record.destination = destination.map(str::to_owned);
+        }
+        if record.batch_id.is_none() {
+            record.batch_id = batch_id.map(str::to_owned);
+        }
+        if record.attribs.is_empty() {
+            record.attribs = *attribs;
+        }
+    });
+}
+
 /// То же, но с явно заданной записью.
 ///
 /// `existing = Some(id)` — запись УЖЕ создана и выдана из очереди
@@ -2689,13 +2713,11 @@ fn start_download_claimed(
     batch_id: Option<&str>,
     operation: &Operation<'_>,
 ) -> Result<BeginOutcome, String> {
-    // ⛔ Ключ переиспользования сравнивается байт-в-байт, а валидация в
-    // хендлере только проверяет `trim().is_empty()`. Без нормализации хвостовой
-    // пробел или другое написание того же пути давали ВТОРУЮ запись того же
-    // файла — то самое дублирование, от которого защищает одна блокировка в
-    // `begin_or_reuse_in`.
-    let user = user.trim();
-    let remote_path = remote_path.trim();
+    // ⛔ Нормализация ключа живёт в `State::begin_or_reuse_in`, а НЕ здесь.
+    // Обрезать путь в двигателе нельзя: путь пира — часть ключа vendor-а, и
+    // имя с настоящим хвостовым пробелом после trim перестало бы находиться
+    // (`get_all_downloads`/`resume_download`/`remove_download` вернули бы
+    // «нет такой передачи»), а живой watcher был бы снят.
     let _admission = operation.accept()?;
     // ⛔ Повтор v0-загрузки обязан унаследовать `destination`/`batch_id`, иначе
     // принятый файл остаётся в download_dir/<id>, а клиент ищет его в стейджинге.
@@ -2788,8 +2810,14 @@ fn start_download_claimed(
                 // вечно видел `paused`.
                 BeginOutcome::Existing(id) => {
                     if reuse_existing_download(state, &id) {
-                        // Возобновили — состояние изменилось, его надо сохранить:
-                        // иначе рестарт вернёт запись в `paused`.
+                        // ⛔ Возобновлённая запись стартует заново — значит её
+                        // пустые `destination`/`batch_id`/`attribs` надо взять из
+                        // ЭТОГО запроса. Иначе повтор с батчем кладёт файл в
+                        // каталог по умолчанию, а клиент ищет его в стейджинге.
+                        // Заполняем только пустое: у записи свои значения важнее.
+                        adopt_reuse_metadata(state, &id, destination, batch_id, &attribs);
+                        // Состояние изменилось — сохраняем: иначе рестарт вернёт
+                        // запись в `paused` (или потеряет дозаполненные поля).
                         persist_state(state, store)?;
                     }
                     return Ok(BeginOutcome::Existing(id));
