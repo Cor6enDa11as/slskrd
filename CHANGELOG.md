@@ -3,6 +3,16 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.6
+
+- `GET /api/v0/searches/{id}?includeResponses=True` no longer answers `400`: the flag is parsed
+  by us instead of serde's `bool`, which only accepts lowercase. ASP.NET binds it
+  case-insensitively and .NET clients send `True` — Lidarr's Tubifarry indexer got a `400`
+  instead of the responses it needs, so the fix from 0.12.5 never reached the client it was
+  written for. Accepted as true: `true`, `True`, `TRUE`, `1`, `yes`, `on`.
+- Tests: `tests/session_loss_live.rs` — a real socket break through a proxy (no test seam):
+  drop noticed in ~515 ms, reconnect in ~356 ms, `session_drops` stays at 1, no false loss.
+
 ## 0.12.5
 
 - `GET /api/v0/searches` — the list of searches (slskd's `Search[]`, without `responses`,
