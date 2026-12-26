@@ -65,6 +65,15 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
 - `.part` files carry a manifest (`partial_identity`) of peer, remote path and size; on
   restart the engine restores resumable downloads and marks orphans `failed` instead of
   silently overwriting them.
+
+  This is not theory: a real download was killed with `SIGKILL` mid-transfer on the
+  production daemon (0.12.6). At the moment of the kill the record stood at
+  **3,108,968 of 17,107,282 bytes**; after `systemd` brought the daemon back the same record
+  reported `InProgress / transferring` and **4,291,400 bytes** — i.e. it resumed from the
+  partial file rather than restarting from zero — and finished at
+  `Completed, Succeeded` with all **17,107,282 bytes**. State and `.part` survived intact,
+  `degraded` stayed `false`, and the sidecars (`.soulseek-<hash>.resume`, `.lock`) were
+  reused. Evidence: `/root/work/evidence/kill-mid-download.json` on the host that ran it.
 - `web_auth.json` and `api_token` are separate 0600 files, written atomically by
   `webauth::persist_to` / `webauth::write_private_file`.
 - `/api/v0` staging: batches copy/land under `<v0_download_dir>/<destination>/<basename>` so
