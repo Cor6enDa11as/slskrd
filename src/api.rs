@@ -552,6 +552,10 @@ pub fn router(
         .route("/api/v0/transfers/downloads", get(v0_list_downloads))
         .route("/api/v0/transfers/downloads/batches", post(v0_batch))
         .route(
+            "/api/v0/transfers/downloads/all/completed",
+            delete(v0_clear_completed_downloads),
+        )
+        .route(
             "/api/v0/transfers/downloads/:user",
             get(v0_user_downloads).post(v0_enqueue_user),
         )
@@ -4366,6 +4370,65 @@ async fn v0_cancel_download(
             .is_none_or(|fresh| fresh.status == "succeeded");
         let _ = state.engine.delete(&id, !keep_files).await;
     }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `?files=true` — наше расширение (в slskd такого параметра нет).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct V0ClearCompletedQuery {
+    /// По умолчанию `false`: очистка снимает ТОЛЬКО записи, файлы в
+    /// `download_dir`/стейджинге остаются на месте.
+    #[serde(default)]
+    files: bool,
+}
+
+/// `DELETE /api/v0/transfers/downloads/all/completed` — «очистить завершённые».
+///
+/// Как в slskd (`TransfersController.ClearCompletedDownloads`):
+/// `[HttpDelete("downloads/all/completed")]`, без query-параметров, тело не
+/// читается, ответ `204`. Внутри — `Transfers.Downloads.Remove(t => !t.Removed
+/// && TransferStateCategories.Completed.Contains(t.State))`, а `Remove`
+/// выполняет `ExecuteUpdate(r => r.SetProperty(t => t.Removed, true))`: это
+/// МЯГКОЕ удаление записи (soft delete, история сохраняется), файлы slskd не
+/// удаляет вообще.
+///
+/// ⛔ Поэтому по умолчанию файлы не трогаем и мы: снимаем только терминальные
+/// записи (`succeeded|failed|cancelled`), активные остаются — их сначала
+/// отменяют. Прецедент: клиент считал «remove» удалением записи, а получил
+/// стёртый стейджинг. `?files=true` — явный опт-ин, и он проходит через
+/// `Engine::delete` → `remove_download_dir`, который удаляет только каталог
+/// `download_dir/<id>` после canonicalize+префикс-проверки.
+async fn v0_clear_completed_downloads(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<V0ClearCompletedQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let ids: Vec<String> = state
+        .engine
+        .state
+        .downloads()
+        .into_iter()
+        .filter(|record| matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled"))
+        .map(|record| record.id)
+        .collect();
+    for id in ids {
+        match state.engine.delete(&id, query.files).await {
+            // Гонка: запись успела ожить/исчезнуть между снимком и удалением.
+            // `Active`/`Missing` — не ошибка очистки: активную не трогаем.
+            Ok(_) => {}
+            Err(error) => {
+                if let Some(response) = persistence_failure(&error) {
+                    return response;
+                }
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!(error))).into_response();
+            }
+        }
+    }
+    // slskd отвечает NoContent() независимо от того, сколько записей снято:
+    // повторная очистка на пустом списке — тоже 204.
     StatusCode::NO_CONTENT.into_response()
 }
 

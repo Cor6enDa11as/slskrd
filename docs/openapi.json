@@ -2512,6 +2512,42 @@
         }
       }
     },
+    "/api/v0/transfers/downloads/all/completed": {
+      "delete": {
+        "operationId": "delete_api_v0_transfers_downloads_all_completed",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: очистить завершённые загрузки",
+        "description": "Ручка slskd «очистить завершённые» (`ClearCompletedDownloads`): `204`, тело не читается. Снимаются только терминальные записи (`succeeded`, `failed`, `cancelled`); активные не трогаются — их сначала отменяют. Файлы по умолчанию НЕ удаляются: в slskd это soft delete записи (`Removed = true`), и здесь повторяется это поведение. `files=true` — наше расширение: удалить и каталог `download_dir/<id>` (только внутри `download_dir`).",
+        "parameters": [
+          {
+            "name": "files",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Удалить и файлы загрузки (расширение, в slskd параметра нет); по умолчанию `false`"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Завершённые записи сняты (в том числе когда снимать нечего)"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "description": "Не удалось сохранить состояние после удаления"
+          }
+        }
+      }
+    },
     "/api/v0/transfers/downloads/{user}": {
       "get": {
         "operationId": "get_api_v0_transfers_downloads_user",
