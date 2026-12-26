@@ -69,8 +69,14 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
+# A second file, not an edit of the copy: compose merges `-f` files, while a
+# duplicated top-level `services:` key would be a conflict. The override exists
+# because some hosts default their daemon to `log-driver: none` — there
+# `docker logs` answers "configured logging driver does not support reading",
+# and the smoke could not verify the documented failure message.
 compose() {
-  docker compose -p "$project" -f "$workdir/compose.yaml" \
+  docker compose -p "$project" \
+    -f "$workdir/compose.yaml" -f "$workdir/override.yaml" \
     --env-file "$workdir/.env" "$@"
 }
 
@@ -84,6 +90,14 @@ docker compose version >/dev/null 2>&1 || fail "the docker compose v2 plugin is 
 # A free-ish port per run: two smokes on one host must not fight over 5030.
 port=${SLSKRD_SMOKE_PORT:-$((20000 + RANDOM % 20000))}
 cp "$repo_root/examples/compose.yaml" "$workdir/compose.yaml"
+cat > "$workdir/override.yaml" <<'YAML'
+services:
+  slskrd:
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+YAML
 mkdir -p "$workdir/music"
 
 # The compose file is copied into the temp dir so its relative bind mounts
@@ -184,8 +198,8 @@ restarts=$(docker inspect --format '{{.RestartCount}}' "$cid")
 logs=$(docker logs "$cid" 2>&1 || true)
 grep -q 'движок не стартовал' <<<"$logs" \
   || fail "log does not report the engine start failure"
-grep -q 'connect:' <<<"$logs" \
-  || fail "log does not name the unreachable server (connect:)"
+grep -q '127\.0\.0\.1:1' <<<"$logs" \
+  || fail "log does not name the unreachable server (127.0.0.1:1)"
 printf 'container: exit 3, restarts 0, engine start failure logged\n'
 
 # state.json is written before connect/login, so the failed start still proves
