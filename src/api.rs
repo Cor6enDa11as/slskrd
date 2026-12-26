@@ -4182,6 +4182,12 @@ async fn v0_create_search(
 /// Параметры `GET /api/v0/searches/{id}`: slskd объявляет
 /// `[FromQuery] bool includeResponses = false`. ASP.NET биндит имена query без
 /// учёта регистра, поэтому принимаем и `IncludeResponses`.
+///
+/// ⛔ Значение разбираем **сами**, а не через `bool` у serde: `serde_urlencoded`
+/// понимает только `true`/`false` в нижнем регистре, а .NET-клиенты шлют
+/// `includeResponses=True` (`bool.Parse` в ASP.NET регистр не различает).
+/// Живой прогон Lidarr + Tubifarry на 0.12.5: `?includeResponses=True` → **400**,
+/// то есть фикс, сделанный ради этого клиента, ему же и не достался.
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct V0SearchStatusQuery {
     #[serde(
@@ -4190,7 +4196,22 @@ pub(crate) struct V0SearchStatusQuery {
         alias = "IncludeResponses",
         alias = "includeresponses"
     )]
-    include_responses: bool,
+    include_responses: Option<String>,
+}
+
+impl V0SearchStatusQuery {
+    /// `True`/`TRUE`/`1`/`yes`/`on` → да; всё остальное (включая мусор) → нет.
+    /// Мусор не превращаем в 400: ASP.NET на непонятном значении отдал бы 400,
+    /// но ронять листинг поиска из-за опечатки в необязательном флаге хуже, чем
+    /// ответить без `responses`.
+    fn include_responses(&self) -> bool {
+        self.include_responses.as_deref().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+    }
 }
 
 /// Статус поиска в форме slskd `Search`; `responses` кладём только по флагу.
@@ -4260,7 +4281,9 @@ async fn v0_search_status(
         return unauthorized();
     }
     match v0_search_entry(&state, &id) {
-        Some(entry) => Json(v0_search_status_json(&entry, query.include_responses)).into_response(),
+        Some(entry) => {
+            Json(v0_search_status_json(&entry, query.include_responses())).into_response()
+        }
         // ⛔ Клиент превращает 404 в «поиска больше нет»; JSON-ошибка тут
         // не нужна, но и 200 с пустым статусом недопустим.
         None => (StatusCode::NOT_FOUND, Json(json!("search not found"))).into_response(),

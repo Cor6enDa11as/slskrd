@@ -1567,9 +1567,29 @@ mod engine {
             let alias = get("/api/v0/searches/resp-me?IncludeResponses=true").await;
             assert_eq!(&alias["responses"], &standalone);
 
+            // ⛔ .NET-клиенты (Lidarr + Tubifarry) шлют `True` с заглавной:
+            // `serde_urlencoded` такой bool не разбирает и отдавал 400 — фикс
+            // `includeResponses` не доезжал до того, ради кого он сделан.
+            for value in ["True", "TRUE", "1", "yes"] {
+                // `get` берёт `&'static str` — в тесте утечка допустима.
+                let url: &'static str = Box::leak(
+                    format!("/api/v0/searches/resp-me?includeResponses={value}").into_boxed_str(),
+                );
+                let on = get(url).await;
+                assert_eq!(
+                    &on["responses"], &standalone,
+                    "includeResponses={value} обязан включить responses, ответ: {on}"
+                );
+            }
+
             // Пустое/ложное значение — прежний ответ.
-            let off = get("/api/v0/searches/resp-me?includeResponses=false").await;
-            assert!(off.get("responses").is_none(), "{off}");
+            for value in ["false", "False", "0", "no", ""] {
+                let url: &'static str = Box::leak(
+                    format!("/api/v0/searches/resp-me?includeResponses={value}").into_boxed_str(),
+                );
+                let off = get(url).await;
+                assert!(off.get("responses").is_none(), "{value}: {off}");
+            }
 
             engine.shutdown().await.unwrap();
         }
