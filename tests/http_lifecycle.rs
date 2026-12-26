@@ -51,18 +51,26 @@ mod engine {
         }
         impl Fixture {
             fn new() -> Self {
+                Self::with_slots(1, true)
+            }
+            /// `slots` — `max_active_downloads`, `occupies` — держит ли фикстура
+            /// слот «посторонней» передачей (`holder`). Свободный слот нужен
+            /// тестам, где POST обязан дойти до настоящего старта передачи.
+            fn with_slots(slots: u32, occupies: bool) -> Self {
                 let root = std::env::temp_dir();
                 let dir = root.join(format!("http-lifecycle-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&dir).unwrap();
-                let mut config: Config = toml::from_str(
-                    "username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads=1",
-                )
+                let mut config: Config = toml::from_str(&format!(
+                    "username='offline'\npassword='unused'\nlisten_port=0\nmax_active_downloads={slots}"
+                ))
                 .unwrap();
                 config.download_dir = dir.join("downloads").to_string_lossy().into_owned();
                 config.state_dir = dir.join("state").to_string_lossy().into_owned();
                 let state = Arc::new(initial_state(&config));
-                state.begin_or_reuse("holder".into(), "holder-peer", "other.flac", 8);
-                state.claim_slot("holder");
+                if occupies {
+                    state.begin_or_reuse("holder".into(), "holder-peer", "other.flac", 8);
+                    state.claim_slot("holder");
+                }
                 Self { dir, config, state }
             }
             fn start(
@@ -142,6 +150,156 @@ mod engine {
                 ))
                 .unwrap();
             assert!(rx.await.unwrap().is_err());
+        }
+
+        /// Общий для тестов идемпотентности ключ: ручка `/api/downloads` без
+        /// токена отвечает 401, и «два POST» проверяли бы не то.
+        const IDEM_KEY: &str = "http-idem-key-0123456789";
+
+        fn idem_router(engine: Arc<Engine>) -> axum::Router {
+            crate::api::router(
+                engine,
+                Some(IDEM_KEY.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            )
+        }
+
+        async fn send(
+            app: axum::Router,
+            method: &'static str,
+            uri: &'static str,
+            body: Option<String>,
+        ) -> axum::response::Response {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-api-key", IDEM_KEY);
+            if body.is_some() {
+                builder = builder.header("content-type", "application/json");
+            }
+            app.oneshot(
+                builder
+                    .body(body.map(Body::from).unwrap_or_else(Body::empty))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn json_body(response: axum::response::Response) -> serde_json::Value {
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        /// P1: два POST `/api/downloads` с ОДНИМ `{user, remotePath, size}`
+        /// возвращают ОДИН id, и в состоянии остаётся одна запись.
+        ///
+        /// ⛔ Офлайн передача падает сразу, и без шва второй POST застал бы
+        /// запись уже `failed` — а провал это retry, он по контракту заводит
+        /// НОВУЮ запись (`tests/idempotency.rs`). Шов по маркеру пути держит
+        /// первую передачу `running` до `release_all()`: ровно то окно, в
+        /// котором клиент повторяет запрос (агентский retry, два батча подряд).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn two_posts_of_the_same_file_return_one_id_and_one_record() {
+            let f = Fixture::with_slots(1, false);
+            crate::engine::transfer_test_seams::reset();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = idem_router(engine.clone());
+            // Префикс `__hold__` — маркер шва, а не часть контракта API.
+            let path = "__hold__Music/Artist/Album/01 - Track.flac";
+            let body = format!(r#"{{"user":"peer-a","remotePath":"{path}","size":8}}"#);
+
+            let first = send(app.clone(), "POST", "/api/downloads", Some(body.clone())).await;
+            assert_eq!(first.status(), 202, "первый POST принят");
+            let first = json_body(first).await;
+            let first_id = first["downloadId"].as_str().unwrap().to_owned();
+
+            // 📌 Пока шов держит передачу, запись `running` — это и есть окно
+            // повторного запроса.
+            assert_eq!(
+                f.state.download(first_id.as_str()).map(|r| r.status),
+                Some("running".to_owned()),
+                "шов обязан держать первую передачу активной"
+            );
+
+            let second = send(app.clone(), "POST", "/api/downloads", Some(body)).await;
+            assert_eq!(second.status(), 202, "повтор тоже принят");
+            let second_id = json_body(second).await["downloadId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                second_id, first_id,
+                "повтор того же файла обязан вернуть id уже идущей записи"
+            );
+
+            // Ровно одна запись — и в состоянии, и в выдаче ручки.
+            assert_eq!(f.state.downloads().len(), 1, "дубля в состоянии нет");
+            let listed = json_body(send(app.clone(), "GET", "/api/downloads", None).await).await;
+            assert_eq!(listed["total"], 1, "в /api/downloads одна запись: {listed}");
+            assert_eq!(listed["downloads"][0]["id"], first_id.as_str());
+
+            // ⛔ Отпускаем: падение идёт обычным путём, запись не висит.
+            crate::engine::transfer_test_seams::release_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let status = f
+                    .state
+                    .download(first_id.as_str())
+                    .map(|record| record.status);
+                if status.as_deref() != Some("running") && status.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let terminal = f.state.download(first_id.as_str()).unwrap();
+            assert_eq!(terminal.status, "failed", "офлайн передача падает штатно");
+            engine.shutdown().await.unwrap();
+        }
+
+        /// Повтор того же файла, когда слоты заняты: запись ждёт в очереди, и
+        /// очередь — тоже активное состояние. Второй POST обязан взять её же, а
+        /// не встать второй копией в pending (иначе файл качался бы дважды).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn queued_duplicate_post_reuses_the_pending_record() {
+            let f = Fixture::with_slots(1, true);
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = idem_router(engine.clone());
+            let body = r#"{"user":"peer-a","remotePath":"Music/Artist/02 - Queued.flac","size":8}"#;
+
+            let first = send(app.clone(), "POST", "/api/downloads", Some(body.into())).await;
+            assert_eq!(first.status(), 202);
+            let first_id = json_body(first).await["downloadId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                f.state.download(first_id.as_str()).map(|r| r.status),
+                Some("queued".to_owned()),
+                "слот держит holder — запись ждёт в очереди"
+            );
+
+            let second = send(app.clone(), "POST", "/api/downloads", Some(body.into())).await;
+            assert_eq!(second.status(), 202);
+            let second_id = json_body(second).await["downloadId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(second_id, first_id, "очередь — тоже «уже в работе»");
+            assert_eq!(
+                f.state.downloads().len(),
+                2,
+                "holder + одна запись очереди, второй копии нет"
+            );
+            assert_eq!(f.state.pending_len(), 1, "в очереди одна запись");
+            engine.shutdown().await.unwrap();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

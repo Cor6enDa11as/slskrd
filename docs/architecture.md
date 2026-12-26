@@ -162,3 +162,11 @@ The project policy is: **API → UI → MCP → guard test.**
   `web: crate::api::test_web()` and `settings: crate::api::test_settings()`.
 - Gate tests build their own `KeyStore` and drive `token_gate` directly; sessions come from
   `WebAuth::in_memory(...)`.
+- `transfer_test_seams` (in `src/engine.rs`, `cfg(test)`) parks a transfer when `remotePath`
+  starts with `__hold__`, until `release_all()` or a hard 30 s timeout. It is keyed on the
+  path marker, not a global switch: cargo runs one target's tests in parallel, and a global
+  "hold everything" flag would park other tests' transfers (the `session_recovery` flake
+  came from exactly that kind of global state). It keeps the record `running` so
+  `tests/http_lifecycle.rs` can prove that two `POST /api/downloads` calls for the same
+  `{user, remotePath, size}` return one id — offline the transfer otherwise fails between
+  the two requests, and a failed record is a retry, i.e. a new id.
