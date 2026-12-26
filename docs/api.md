@@ -57,6 +57,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | GET | `/api/metrics` | Prometheus text format |
 | GET | `/api/webhooks` | configured endpoints and outcomes, delivery attempts, receiver token flag, last deliveries (URL, outcome, HTTP code, attempts, time) and process counters |
 | GET | `/api/events` | event log page (`?offset=0&limit=100`), same shape as `/api/v0/events` |
+| GET | `/api/events/stream` | SSE: live events, `?since=<id>` / `Last-Event-ID` replays the ring tail |
 | GET | `/api/config` | effective non-secret configuration |
 
 ## Downloads and queue
@@ -153,6 +154,19 @@ from the body, keys inside `data` are camelCase. Types currently published:
 `SoulseekClientDisconnected` / `SoulseekClientConnected` (session lost / restored, with
 `message`). The journal is process-wide and bounded: a 1000-record ring, oldest evicted first,
 so `X-Total-Count` never exceeds 1000 and the daemon's memory does not grow with uptime.
+
+### Live events (`/api/events/stream`, our API only)
+
+`GET /api/events/stream` is the same journal as Server-Sent Events; slskd has no SSE, so
+`/api/v0/*` is untouched. Each frame is exactly `data: <json EventRecord>` followed by a blank
+line, so a client parses the payload with the same code as a page item. `?since=<id>` (or the
+`Last-Event-ID` header an `EventSource` sends on reconnect) first replays everything newer than
+that record from the ring and then continues with live events; an unknown or already-evicted id
+returns the whole ring, so a reconnect is at-least-once rather than lossy. A subscriber that
+falls more than 256 records behind gets `RecvError::Lagged`, skips the gap and keeps streaming.
+A `: ping` comment every 15 s keeps proxies from closing an idle connection; dropping the
+connection on the client side ends the stream (the stream task lives in the response body, no
+spawned tasks to leak).
 
 ## Error codes
 

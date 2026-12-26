@@ -2208,5 +2208,160 @@ mod engine {
 
             engine.shutdown().await.unwrap();
         }
+
+        /// `GET /api/events/stream` — SSE-поток журнала: кадр ровно
+        /// `data: <json EventRecord>\n\n`; `?since=` и `Last-Event-ID`
+        /// досылают из кольца всё новее указанной записи, живые события идут
+        /// следом. Чтение с таймаутом: если кадр не пришёл, тест падает, а не
+        /// висит.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn events_stream_replays_since_and_streams_live_frames() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use futures_util::StreamExt;
+            use tower::ServiceExt;
+
+            /// Следующий кадр данных (keep-alive-комментарии пропускаются).
+            /// `timeout` обязателен: без него «нет кадра» выглядело бы как
+            /// вечное зависание теста.
+            async fn next_frame(
+                stream: &mut axum::body::BodyDataStream,
+                buffer: &mut Vec<u8>,
+            ) -> String {
+                loop {
+                    if let Some(position) = buffer.windows(2).position(|pair| pair == b"\n\n") {
+                        let frame: Vec<u8> = buffer.drain(..position + 2).collect();
+                        let text = String::from_utf8(frame).unwrap();
+                        if text.starts_with(": ") {
+                            continue; // `: ping\n\n` — не кадр события
+                        }
+                        return text;
+                    }
+                    let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                        .await
+                        .expect("кадр SSE не пришёл за 5 секунд")
+                        .expect("SSE-поток кончился раньше кадра")
+                        .expect("ошибка тела SSE");
+                    buffer.extend_from_slice(&chunk);
+                }
+            }
+
+            fn parse_frame(frame: &str) -> serde_json::Value {
+                assert!(
+                    frame.starts_with("data: "),
+                    "кадр без data-префикса: {frame}"
+                );
+                assert!(frame.ends_with("\n\n"), "кадр без пустой строки: {frame}");
+                serde_json::from_str(frame.trim_start_matches("data: ").trim_end()).unwrap()
+            }
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("events-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+
+            // Без ключа живой поток закрыт, как и остальные защищённые ручки.
+            let unauthorized = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/events/stream")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unauthorized.status(), 401);
+
+            // Маркер — точка переподключения: `since` отсчитывается от его id.
+            let marker = crate::events::EventRecord::new("Noop", serde_json::json!({ "n": 0 }));
+            let marker_id = marker.id.clone();
+            engine.state.events.push(marker);
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/events/stream?since={marker_id}"))
+                        .header("x-api-key", "events-key-0123456789")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(
+                response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("text/event-stream")),
+                "нужен text/event-stream"
+            );
+            let mut body = response.into_body().into_data_stream();
+            let mut buffer = Vec::new();
+
+            // Два живых события после подписки.
+            let first = crate::events::EventRecord::new(
+                "DownloadFileComplete",
+                serde_json::json!({ "username": "peer", "filename": "Music/a.flac" }),
+            );
+            let second = crate::events::EventRecord::new(
+                "SoulseekClientDisconnected",
+                serde_json::json!({ "message": "сессия потеряна" }),
+            );
+            engine.state.events.push(first.clone());
+            engine.state.events.push(second.clone());
+
+            let record = parse_frame(&next_frame(&mut body, &mut buffer).await);
+            assert_eq!(record["type"], "DownloadFileComplete");
+            assert_eq!(record["id"], first.id);
+            assert!(record["timestamp"].as_str().unwrap().ends_with('Z'));
+            let record = parse_frame(&next_frame(&mut body, &mut buffer).await);
+            assert_eq!(record["type"], "SoulseekClientDisconnected");
+            assert_eq!(record["id"], second.id, "второй кадр — то самое событие");
+            let payload: serde_json::Value =
+                serde_json::from_str(record["data"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["message"], "сессия потеряна");
+
+            // Клиент закрывает соединение — поток обязан умереть тихо.
+            drop(body);
+
+            // Ещё одно событие: оно попадёт в кольцо и станет хвостом.
+            engine.state.events.push(crate::events::EventRecord::new(
+                "Noop",
+                serde_json::json!({ "n": 9 }),
+            ));
+
+            // Переподключение по `Last-Event-ID`: браузер шлёт заголовок сам.
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/events/stream")
+                        .header("x-api-key", "events-key-0123456789")
+                        .header("last-event-id", &second.id)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let mut body = response.into_body().into_data_stream();
+            let mut buffer = Vec::new();
+            let record = parse_frame(&next_frame(&mut body, &mut buffer).await);
+            assert_eq!(record["type"], "Noop");
+            let payload: serde_json::Value =
+                serde_json::from_str(record["data"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["n"], 9, "досылается только то, что новее id");
+            drop(body);
+
+            engine.shutdown().await.unwrap();
+        }
     }
 }

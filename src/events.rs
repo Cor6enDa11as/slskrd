@@ -25,11 +25,17 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use tokio::sync::broadcast;
 
 /// Потолок журнала. 1000 записей — это несколько суток обычной работы (запись
 /// на файл и на разрыв сессии) при памяти порядка сотен килобайт; при
 /// переполнении вытесняется самая старая запись.
 pub const EVENT_LOG_CAPACITY: usize = 1000;
+
+/// Ёмкость широковещательного канала живого потока (`GET /api/events/stream`).
+/// 256 записей покрывают всплеск при массовом завершении файлов; подписчик,
+/// отставший сильнее, получает `Lagged` и продолжает с хвоста, а не рвётся.
+pub const EVENT_STREAM_CAPACITY: usize = 256;
 
 /// Одна запись журнала. Поля и их порядок — как у `EventRecord` в slskd.
 #[derive(Debug, Clone, Serialize)]
@@ -71,22 +77,33 @@ impl EventRecord {
     }
 }
 
-/// Кольцевой журнал с жёстким потолком.
+/// Кольцевой журнал с жёстким потолком и широковещательным каналом для
+/// живого потока (`GET /api/events/stream`).
 pub struct EventLog {
     capacity: usize,
     records: Mutex<VecDeque<EventRecord>>,
+    /// Публикация в живой поток. Подписчиков может не быть — `send` тогда
+    /// возвращает ошибку, и это НЕ ошибка: журнал живёт и без слушателей.
+    sender: broadcast::Sender<EventRecord>,
 }
 
 impl EventLog {
     pub fn new(capacity: usize) -> Self {
+        let (sender, _) = broadcast::channel(EVENT_STREAM_CAPACITY);
         Self {
             capacity: capacity.max(1),
             records: Mutex::new(VecDeque::new()),
+            sender,
         }
     }
 
     /// Добавить запись. При переполнении вытесняется самая старая — журнал
     /// не растёт, даже если события идут непрерывно.
+    ///
+    /// Запись сначала попадает в кольцо, потом в канал: подписчик, пришедший
+    /// с `since`, видит её в журнале, а живой — в канале. Обратный порядок
+    /// оставлял бы окно, в котором событие уже ушло в поток, но ещё не легло
+    /// в кольцо.
     pub fn push(&self, record: EventRecord) {
         let Ok(mut records) = self.records.lock() else {
             // Отравленный lock не должен ронять загрузку: событие теряется,
@@ -96,7 +113,29 @@ impl EventLog {
         while records.len() >= self.capacity {
             records.pop_front();
         }
-        records.push_back(record);
+        records.push_back(record.clone());
+        drop(records);
+        // Нет подписчиков — штатная ситуация, ошибку игнорируем.
+        let _ = self.sender.send(record);
+    }
+
+    /// Подписка на живой поток. Буфер — [`EVENT_STREAM_CAPACITY`] записей.
+    pub fn subscribe(&self) -> broadcast::Receiver<EventRecord> {
+        self.sender.subscribe()
+    }
+
+    /// Всё, что новее записи с `id`, — для бесшовного переподключения
+    /// (`?since=` / `Last-Event-ID`). Если такой записи в кольце уже нет
+    /// (вытеснена) или id чужой, отдаём весь журнал: лучше повторить, чем
+    /// потерять события в разрыве.
+    pub fn since(&self, id: &str) -> Vec<EventRecord> {
+        let Ok(records) = self.records.lock() else {
+            return Vec::new();
+        };
+        match records.iter().position(|record| record.id == id) {
+            Some(index) => records.iter().skip(index + 1).cloned().collect(),
+            None => records.iter().cloned().collect(),
+        }
     }
 
     /// Страница записей: `offset` от начала журнала (самые старые первыми),
@@ -189,6 +228,53 @@ mod tests {
         assert_eq!(log.page(1, 1).len(), 1);
         assert_eq!(log.page(1, 1)[0].data, json!({ "n": 2 }).to_string());
         assert!(log.page(5, 10).is_empty());
+    }
+
+    #[test]
+    fn since_replays_only_newer_records_and_falls_back_to_whole_ring() {
+        let log = EventLog::new(10);
+        let mut ids = Vec::new();
+        for index in 0..3 {
+            let record = EventRecord::new("Noop", json!({ "n": index }));
+            ids.push(record.id.clone());
+            log.push(record);
+        }
+        // Всё, что новее второй записи, — только третья.
+        let tail = log.since(&ids[1]);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].data, json!({ "n": 2 }).to_string());
+        // Последняя запись → пусто: живые события пойдут из канала.
+        assert!(log.since(&ids[2]).is_empty());
+        // Неизвестный (вытесненный) id — отдаём весь журнал, а не тишину.
+        assert_eq!(log.since("unknown-id").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn stream_subscribers_receive_pushes_and_survive_lagging() {
+        let log = EventLog::new(EVENT_LOG_CAPACITY);
+        let mut receiver = log.subscribe();
+        log.push(EventRecord::new("Noop", json!({ "n": 0 })));
+        assert_eq!(
+            receiver.recv().await.unwrap().data,
+            json!({ "n": 0 }).to_string()
+        );
+
+        // Отставший подписчик: пишем больше ёмкости канала, не читая.
+        let overflow = EVENT_STREAM_CAPACITY + 10;
+        for index in 1..=overflow {
+            log.push(EventRecord::new("Noop", json!({ "n": index })));
+        }
+        // `Lagged` — сигнал «пропусти хвост», а не конец потока: следующее
+        // чтение отдаёт самую старую ещё буферизованную запись.
+        assert!(matches!(
+            receiver.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        let record = receiver.recv().await.unwrap();
+        assert_eq!(
+            record.data,
+            json!({ "n": overflow - EVENT_STREAM_CAPACITY + 1 }).to_string()
+        );
     }
 
     #[test]

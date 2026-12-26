@@ -501,6 +501,7 @@ pub fn router(
         .route("/api/mcp/calls", get(api_mcp_calls).post(api_mcp_call))
         .route("/api/webhooks", get(api_webhooks))
         .route("/api/events", get(events))
+        .route("/api/events/stream", get(events_stream))
         .route("/api/diagnostics", get(api_diagnostics))
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
@@ -4028,6 +4029,117 @@ fn events_response(state: &ApiState, headers: &HeaderMap, query: &EventsQuery) -
     if let Ok(value) = HeaderValue::from_str(&total.to_string()) {
         response.headers_mut().insert("x-total-count", value);
     }
+    response
+}
+
+/// Параметры живого потока: `?since=<id>` — id последней уже полученной
+/// записи (необязателен). Тот же смысл у заголовка `Last-Event-ID`, который
+/// браузер шлёт сам при переподключении `EventSource`.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct EventsStreamQuery {
+    #[serde(default)]
+    since: Option<String>,
+}
+
+/// Состояние одного SSE-потока журнала: сначала отдаётся всё, что накопилось
+/// в кольце новее `since`, потом — живая лента из широковещательного канала.
+struct EventsStreamState {
+    receiver: tokio::sync::broadcast::Receiver<slskrd::events::EventRecord>,
+    pending: std::collections::VecDeque<slskrd::events::EventRecord>,
+    /// id записей из `pending`: живая лента может повторить их (подписка
+    /// берётся ДО снимка кольца), и дубль надо снять.
+    seen: std::collections::HashSet<String>,
+}
+
+/// `GET /api/events/stream` — журнал событий в реальном времени (SSE).
+///
+/// Только наш API: у slskd SSE нет, `/api/v0/*` не трогаем. Каждый кадр —
+/// `data: <json EventRecord>\n\n`. `?since=<id>` или `Last-Event-ID` досылают
+/// из кольца всё, что новее указанной записи, — переподключение не теряет
+/// события. Раз в 15 с уходит комментарий `: ping\n\n`, чтобы прокси не
+/// закрывали простаивающее соединение. Закрытие клиентом просто роняет тело
+/// ответа: задача потока живёт в самом теле, отдельных спавнов нет.
+async fn events_stream(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<EventsStreamQuery>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let log = state.engine.state.events.clone();
+    // Подписка ДО снимка кольца: событие, пришедшее между снимком и
+    // подпиской, иначе потерялось бы. Возможный дубль снимает `seen`.
+    let receiver = log.subscribe();
+    let since = query
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    let backlog = since.as_deref().map(|id| log.since(id)).unwrap_or_default();
+    let initial = EventsStreamState {
+        receiver,
+        seen: backlog.iter().map(|record| record.id.clone()).collect(),
+        pending: backlog.into(),
+    };
+    let stream = stream::unfold(initial, |mut state| async move {
+        loop {
+            if let Some(record) = state.pending.pop_front() {
+                let payload = match serde_json::to_string(&record) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        tracing::error!(error = %error, "events stream record is not serializable");
+                        continue;
+                    }
+                };
+                return Some((
+                    Ok::<_, std::convert::Infallible>(Event::default().data(payload)),
+                    state,
+                ));
+            }
+            match state.receiver.recv().await {
+                // Отставание — не конец потока: ресивер сам перескочил хвост,
+                // следующее чтение отдаёт самую старую ещё буферизованную
+                // запись. Подписчик видит пропуск, но поток жив.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "events stream subscriber lagged; continuing");
+                    continue;
+                }
+                // Журнал (и его sender) живёт весь процесс, так что Closed
+                // означает только остановку демона.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                Ok(record) => {
+                    if state.seen.remove(&record.id) {
+                        continue;
+                    }
+                    state.pending.push_back(record);
+                }
+            }
+        }
+    });
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(std::time::Duration::from_secs(15))
+            .text("ping"),
+    );
+    let mut response = sse.into_response();
+    response.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    response.headers_mut().insert(
+        "x-accel-buffering",
+        axum::http::HeaderValue::from_static("no"),
+    );
     response
 }
 

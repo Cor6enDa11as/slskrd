@@ -79,6 +79,17 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
 - `/api/v0` staging: batches copy/land under `<v0_download_dir>/<destination>/<basename>` so
   a client can mount that directory as its `DOWNLOAD_PATH`.
 
+## Events
+
+`State::events` is a process-wide `EventLog`: a 1000-record ring plus a 256-slot
+`tokio::sync::broadcast` channel. `push` writes the ring first and then publishes, so a client
+that reconnects with `?since=<id>` finds the record in the ring and a live subscriber gets it
+from the channel; there is also no window where a record is in the channel but not yet in the
+ring. `GET /api/events/stream` (our API only — slskd has no SSE) drips the ring tail and then
+the channel as `data: <json EventRecord>` frames with a `: ping` keep-alive every 15 s. A
+lagging subscriber sees `Lagged`, drops the gap and continues instead of ending the stream; the
+stream itself is a body stream, so a client disconnect just drops it and leaves no task behind.
+
 ## Invariants
 
 1. **Truncate after sorting.** Limits are applied after ordering and keep the head (best
