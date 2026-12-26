@@ -2523,6 +2523,12 @@ pub(crate) mod transfer_test_seams {
         }
         let (lock, cvar) = shared();
         let mut hold = lock.lock().unwrap_or_else(|p| p.into_inner());
+        // ⛔ `released` «липкий» до `reset()`. Если он уже выставлен, парковки
+        // НЕ БЫЛО, и вернуть `true` значило бы соврать тесту: он думает, что
+        // передача стоит, а она уже уехала.
+        if hold.released {
+            return false;
+        }
         hold.parked += 1;
         let deadline = Instant::now() + HOLD_LIMIT;
         while !hold.released {
@@ -2535,7 +2541,10 @@ pub(crate) mod transfer_test_seams {
                 .unwrap_or_else(|p| p.into_inner());
             hold = next;
         }
-        hold.parked -= 1;
+        // saturating: `reset()` мог обнулить счётчик, пока нить просыпалась —
+        // вычитание из нуля паниковало в тестовом профиле.
+        hold.parked = hold.parked.saturating_sub(1);
+        cvar.notify_all();
         true
     }
 
@@ -2551,10 +2560,18 @@ pub(crate) mod transfer_test_seams {
     /// Вернуть шов в исходное состояние. Звать ТОЛЬКО после `release_all`:
     /// обнуление счётчика под живой парковкой потеряло бы её.
     pub(crate) fn reset() {
-        let (lock, _cvar) = shared();
+        let (lock, cvar) = shared();
         let mut hold = lock.lock().unwrap_or_else(|p| p.into_inner());
+        // ⛔ Ждём, пока проснувшиеся нити досчитаются: иначе `released` снова
+        // станет `false`, и нить, ещё не вышедшая из цикла, запаркуется опять
+        // (до 30 с), а счётчик обнулится под живой парковкой.
+        while hold.parked > 0 {
+            let (next, _) = cvar
+                .wait_timeout(hold, HOLD_LIMIT)
+                .unwrap_or_else(|p| p.into_inner());
+            hold = next;
+        }
         hold.released = false;
-        hold.parked = 0;
     }
 
     /// Сколько нитей запарковано прямо сейчас — наблюдение для теста.
@@ -2660,6 +2677,13 @@ fn start_download_claimed(
     batch_id: Option<&str>,
     operation: &Operation<'_>,
 ) -> Result<BeginOutcome, String> {
+    // ⛔ Ключ переиспользования сравнивается байт-в-байт, а валидация в
+    // хендлере только проверяет `trim().is_empty()`. Без нормализации хвостовой
+    // пробел или другое написание того же пути давали ВТОРУЮ запись того же
+    // файла — то самое дублирование, от которого защищает одна блокировка в
+    // `begin_or_reuse_in`.
+    let user = user.trim();
+    let remote_path = remote_path.trim();
     let _admission = operation.accept()?;
     // ⛔ Повтор v0-загрузки обязан унаследовать `destination`/`batch_id`, иначе
     // принятый файл остаётся в download_dir/<id>, а клиент ищет его в стейджинге.
@@ -2731,7 +2755,13 @@ fn start_download_claimed(
                 }
                 outcome
             } else {
-                state.begin_or_reuse(uuid::Uuid::new_v4().to_string(), user, remote_path, size)
+                state.begin_or_reuse_in(
+                    uuid::Uuid::new_v4().to_string(),
+                    user,
+                    remote_path,
+                    size,
+                    destination,
+                )
             };
             match outcome {
                 // Этот файл уже качается — второй раз не стартуем. Запись
@@ -3377,6 +3407,15 @@ impl Engine {
     /// хендлером: `offset < 0` и `limit <= 0` туда не доходят.
     pub fn events_page(&self, offset: usize, limit: usize) -> Vec<crate::events::EventRecord> {
         self.state.events.page(offset, limit)
+    }
+
+    /// Страница журнала от курсора (`?after=<id>`) и общее число.
+    pub fn events_page_from(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> (Vec<crate::events::EventRecord>, u64) {
+        self.state.events.page_from(after, limit)
     }
 
     /// Страница журнала и общее число одним захватом блокировки: `page` +

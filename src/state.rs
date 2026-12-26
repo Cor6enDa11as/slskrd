@@ -1390,6 +1390,11 @@ pub struct SlskdSearch {
     pub created_at: String,
     pub started_at: String,
     pub ended_at: Option<String>,
+    /// ⛔ Ключ присутствует всегда: у slskd `WithoutResponses()` проецирует
+    /// `Search` с инициализированным пустым списком (`new List<Response>()`),
+    /// а клиентский TypedDict объявляет `responses` обязательным. Отсутствие
+    /// ключа давало `KeyError` на обычном поллинге списка.
+    pub responses: Vec<SlskdSearchResponse>,
 }
 
 /// Файл передачи в формате slskd.
@@ -2198,6 +2203,24 @@ impl State {
         remote_path: &str,
         size: u64,
     ) -> BeginOutcome {
+        self.begin_or_reuse_in(id, user, remote_path, size, None)
+    }
+
+    /// То же, но с каталогом назначения в ключе переиспользования.
+    ///
+    /// ⛔ `destination` — часть ключа. Без него два разных заказа одного файла
+    /// (батч A в `/staging/album-X`, батч B в `/staging/album-Y`) сливались в
+    /// одну запись: клиент B получал `201` и id записи, которая положит файл в
+    /// чужой каталог. Даже `None` и `Some(..)` — разные ключи: «качать в
+    /// каталог по умолчанию» и «качать в конкретную папку» — не одно и то же.
+    pub fn begin_or_reuse_in(
+        &self,
+        id: String,
+        user: &str,
+        remote_path: &str,
+        size: u64,
+        destination: Option<&str>,
+    ) -> BeginOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = inner
             .downloads
@@ -2205,6 +2228,7 @@ impl State {
             .find(|record| {
                 record.user == user
                     && record.remote_path == remote_path
+                    && record.destination.as_deref() == destination
                     && matches!(record.status.as_str(), "queued" | "running" | "paused")
             })
             .map(|record| record.id.clone())
@@ -2226,7 +2250,7 @@ impl State {
             query: None,
             retry_of: None,
             retry_family: None,
-            destination: None,
+            destination: destination.map(str::to_owned),
             batch_id: None,
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

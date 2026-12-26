@@ -104,6 +104,13 @@ impl EventLog {
     /// с `since`, видит её в журнале, а живой — в канале. Обратный порядок
     /// оставлял бы окно, в котором событие уже ушло в поток, но ещё не легло
     /// в кольцо.
+    ///
+    /// ⛔ Публикация идёт ПОД блокировкой. Раньше `drop(records)` стоял перед
+    /// `send`, и два конкурентных `push` могли лечь в кольцо как [A, B], а
+    /// уйти в канал как B, A — `since(id)` считается по позиции в кольце, и
+    /// порядок переставал ему соответствовать: подписчик с `?since=B` не
+    /// получал A, а с `?since=A` получал B дважды.
+    /// `broadcast::Sender::send` синхронный и не блокирующий — дедлока нет.
     pub fn push(&self, record: EventRecord) {
         let Ok(mut records) = self.records.lock() else {
             // Отравленный lock не должен ронять загрузку: событие теряется,
@@ -114,9 +121,9 @@ impl EventLog {
             records.pop_front();
         }
         records.push_back(record.clone());
-        drop(records);
         // Нет подписчиков — штатная ситуация, ошибку игнорируем.
         let _ = self.sender.send(record);
+        drop(records);
     }
 
     /// Подписка на живой поток. Буфер — [`EVENT_STREAM_CAPACITY`] записей.
@@ -159,6 +166,32 @@ impl EventLog {
         };
         let total = records.len() as u64;
         let page = records.iter().skip(offset).take(limit).cloned().collect();
+        (page, total)
+    }
+
+    /// Страница от курсора (`?after=<id>`) и общее число под одной блокировкой.
+    ///
+    /// ⛔ `offset` поверх вытесняющего кольца — не курсор: каждый `pop_front`
+    /// сдвигает все индексы на единицу, поэтому клиент, листающий по `offset`,
+    /// пропускает записи на границе страниц (`offset=0..100`, затем три
+    /// вытеснения, затем `offset=100` — записи 100..102 не отдаются никогда).
+    /// Стабилен только id уже прочитанной записи.
+    pub fn page_from(&self, after: Option<&str>, limit: usize) -> (Vec<EventRecord>, u64) {
+        let Ok(records) = self.records.lock() else {
+            return (Vec::new(), 0);
+        };
+        let total = records.len() as u64;
+        let start = match after {
+            Some(id) => records
+                .iter()
+                .position(|record| record.id == id)
+                .map(|index| index + 1)
+                // Курсор вытеснен — отдаём всё: лучше повторить, чем молча
+                // потерять события в разрыве.
+                .unwrap_or(0),
+            None => 0,
+        };
+        let page = records.iter().skip(start).take(limit).cloned().collect();
         (page, total)
     }
 
@@ -223,6 +256,35 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn page_from_uses_a_stable_cursor_instead_of_offset() {
+        // Находка ревью: offset поверх вытесняющего кольца пропускает записи —
+        // после `pop_front` все индексы сдвигаются, и страница `offset=limit`
+        // начинается не там, где кончилась предыдущая.
+        let log = EventLog::new(4);
+        for index in 0..4 {
+            log.push(EventRecord::new("Noop", json!({ "n": index })));
+        }
+        let (first, total) = log.page_from(None, 2);
+        assert_eq!(total, 4);
+        assert_eq!(first.len(), 2);
+
+        // Курсор — id последней прочитанной записи; вытеснение ему не мешает.
+        let cursor = first[1].id.clone();
+        log.push(EventRecord::new("Noop", json!({ "n": 4 }))); // вытеснит n=0
+        let (second, _) = log.page_from(Some(&cursor), 2);
+        assert_eq!(second.len(), 2, "за курсором должны остаться две записи");
+        let next_data: serde_json::Value = serde_json::from_str(&second[0].data).unwrap();
+        assert_eq!(
+            next_data["n"], 2,
+            "курсор ведёт ровно за собой, без пропусков"
+        );
+
+        // Вытесненный курсор — отдаём всё: лучше повторить, чем потерять.
+        let (all, _) = log.page_from(Some("dead-cursor"), 10);
+        assert_eq!(all.len(), 4);
+    }
 
     #[test]
     fn page_and_total_come_from_one_snapshot() {

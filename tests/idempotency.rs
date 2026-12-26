@@ -123,3 +123,56 @@ fn identity_is_peer_and_path_not_the_declared_size() {
     );
     assert_eq!(state.downloads().len(), 1);
 }
+
+/// ⛔ Каталог назначения — часть ключа переиспользования.
+///
+/// Без него два заказа одного и того же файла в РАЗНЫЕ каталоги сливались в
+/// одну запись: второй клиент получал `201` с чужим id и ждал файл, который
+/// приедет не к нему.
+#[test]
+fn different_destination_is_a_different_transfer() {
+    let state = State::default();
+    let first = state.begin_or_reuse_in(
+        "stage_x".to_owned(),
+        "peer",
+        "Music\\Album\\01.flac",
+        1024,
+        Some("/staging/album-X"),
+    );
+    assert!(matches!(first, BeginOutcome::Created(_)));
+
+    let second = state.begin_or_reuse_in(
+        "stage_y".to_owned(),
+        "peer",
+        "Music\\Album\\01.flac",
+        1024,
+        Some("/staging/album-Y"),
+    );
+    assert!(
+        matches!(second, BeginOutcome::Created(_)),
+        "другой каталог — другой заказ, а не переиспользование: {second:?}"
+    );
+    assert_eq!(state.downloads().len(), 2);
+
+    // Тот же каталог — переиспользуем: дубля быть не должно.
+    let third = state.begin_or_reuse_in(
+        "stage_z".to_owned(),
+        "peer",
+        "Music\\Album\\01.flac",
+        1024,
+        Some("/staging/album-X"),
+    );
+    assert!(matches!(third, BeginOutcome::Existing(_)));
+    assert_eq!(state.downloads().len(), 2);
+
+    // «В каталог по умолчанию» и «в конкретную папку» — тоже разные ключи.
+    let default_dest = state.begin_or_reuse_in(
+        "plain".to_owned(),
+        "peer",
+        "Music\\Album\\01.flac",
+        1024,
+        None,
+    );
+    assert!(matches!(default_dest, BeginOutcome::Created(_)));
+    assert_eq!(state.downloads().len(), 3);
+}
