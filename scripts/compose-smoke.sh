@@ -203,9 +203,15 @@ grep -q '127\.0\.0\.1:1' <<<"$logs" \
 printf 'container: exit 3, restarts 0, engine start failure logged\n'
 
 # state.json is written before connect/login, so the failed start still proves
-# persistence works in the volume. Read it back out of the stopped container.
-compose cp "$cid:/var/lib/slskrd/state.json" "$workdir/state.json" >/dev/null 2>&1 \
-  || fail "state.json was not persisted before the login attempt"
+# persistence works in the volume. `docker cp` rather than `compose cp`: it
+# works on a stopped container without resolving the compose project.
+if ! docker cp "$cid:/var/lib/slskrd/state.json" "$workdir/state.json" >/dev/null 2>&1; then
+  printf '\n--- volume contents (diagnostic) ---\n' >&2
+  docker cp "$cid:/var/lib/slskrd" "$workdir/state-dir" >/dev/null 2>&1 || true
+  ls -la "$workdir/state-dir" >&2 2>/dev/null || printf 'docker cp of the state dir also failed\n' >&2
+  docker inspect --format 'mounts={{range .Mounts}}{{.Type}} {{.Name}}/{{.Source}} -> {{.Destination}}; {{end}}' "$cid" >&2 || true
+  fail "state.json was not persisted before the login attempt"
+fi
 if command -v python3 >/dev/null 2>&1; then
   python3 - "$workdir/state.json" <<'PY' || fail "state.json is not the expected snapshot"
 import json, sys
