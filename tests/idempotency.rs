@@ -176,3 +176,37 @@ fn different_destination_is_a_different_transfer() {
     assert!(matches!(default_dest, BeginOutcome::Created(_)));
     assert_eq!(state.downloads().len(), 3);
 }
+
+/// Хвостовой пробел не создаёт вторую передачу, но и НЕ обрезает сохранённый
+/// путь: путь пира — ключ vendor-а, и настоящее имя с пробелом на конце иначе
+/// перестало бы находиться.
+#[test]
+fn whitespace_is_normalized_for_matching_but_not_for_storage() {
+    let state = State::default();
+    let first = state.begin_or_reuse_in(
+        "raw".to_owned(),
+        "peer",
+        "Music\\Album\\01.flac ",
+        1024,
+        None,
+    );
+    assert!(matches!(first, BeginOutcome::Created(_)));
+
+    let second = state.begin_or_reuse_in(
+        "trimmed".to_owned(),
+        "peer",
+        "Music\\Album\\01.flac",
+        1024,
+        None,
+    );
+    assert!(
+        matches!(second, BeginOutcome::Existing(_)),
+        "тот же файл с пробелом на конце — не новая загрузка: {second:?}"
+    );
+    assert_eq!(state.downloads().len(), 1);
+    assert_eq!(
+        state.downloads()[0].remote_path,
+        "Music\\Album\\01.flac ",
+        "сохранённый путь остаётся ровно таким, каким его отдал пир"
+    );
+}
