@@ -147,6 +147,21 @@ impl EventLog {
         records.iter().skip(offset).take(limit).cloned().collect()
     }
 
+    /// Страница и общее число ОДНИМ захватом блокировки.
+    ///
+    /// ⛔ Два отдельных вызова (`page` + `count`) давали разъезд: между ними
+    /// `push` успевает добавить или вытеснить записи, и `X-Total-Count`
+    /// перестаёт соответствовать отданной странице. Клиент, который листает по
+    /// этому заголовку, в такой момент видит «страниц больше нет» или наоборот.
+    pub fn page_with_total(&self, offset: usize, limit: usize) -> (Vec<EventRecord>, u64) {
+        let Ok(records) = self.records.lock() else {
+            return (Vec::new(), 0);
+        };
+        let total = records.len() as u64;
+        let page = records.iter().skip(offset).take(limit).cloned().collect();
+        (page, total)
+    }
+
     /// Общее число записей (не размер страницы) — уходит в `X-Total-Count`.
     pub fn count(&self) -> u64 {
         self.records
@@ -208,6 +223,29 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn page_and_total_come_from_one_snapshot() {
+        // Находка ревью: два отдельных захвата (`page` + `count`) давали
+        // разъезд под нагрузкой — X-Total-Count переставал соответствовать
+        // отданной странице.
+        let log = EventLog::new(3);
+        for index in 0..5 {
+            log.push(EventRecord::new("Noop", json!({ "n": index })));
+        }
+        let (page, total) = log.page_with_total(0, 10);
+        assert_eq!(total, 3, "общее число — размер кольца, не страницы");
+        assert_eq!(page.len(), 3);
+        assert_eq!(
+            total as usize,
+            page.len(),
+            "страница и счётчик из одного снимка"
+        );
+
+        let (empty, total) = log.page_with_total(99, 10);
+        assert!(empty.is_empty());
+        assert_eq!(total, 3, "счётчик не зависит от offset");
+    }
 
     #[test]
     fn ring_evicts_the_oldest_record_and_pages_like_slskd() {

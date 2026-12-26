@@ -2405,12 +2405,28 @@ mod engine {
             }
 
             fn parse_frame(frame: &str) -> serde_json::Value {
-                assert!(
-                    frame.starts_with("data: "),
-                    "кадр без data-префикса: {frame}"
-                );
+                // Кадр обязан нести `id:` — иначе браузерный EventSource не
+                // запомнит id и при переподключении не пришлёт `Last-Event-ID`
+                // (находка ревью: откат по `since` был недостижим для
+                // стандартных SSE-клиентов).
+                let mut id_line = None;
+                let mut data = None;
+                for line in frame.lines() {
+                    if let Some(rest) = line.strip_prefix("id: ") {
+                        id_line = Some(rest.trim().to_owned());
+                    } else if let Some(rest) = line.strip_prefix("data: ") {
+                        data = Some(rest.to_owned());
+                    }
+                }
                 assert!(frame.ends_with("\n\n"), "кадр без пустой строки: {frame}");
-                serde_json::from_str(frame.trim_start_matches("data: ").trim_end()).unwrap()
+                let id = id_line.unwrap_or_else(|| panic!("кадр без id: {frame}"));
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&data.expect("кадр без data")).unwrap();
+                assert_eq!(
+                    parsed["id"], id,
+                    "id в заголовке кадра обязан совпадать с id записи"
+                );
+                parsed
             }
 
             let f = Fixture::new();

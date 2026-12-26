@@ -3379,6 +3379,17 @@ impl Engine {
         self.state.events.page(offset, limit)
     }
 
+    /// Страница журнала и общее число одним захватом блокировки: `page` +
+    /// `count` по отдельности разъезжаются под нагрузкой, и `X-Total-Count`
+    /// перестаёт соответствовать отданной странице.
+    pub fn events_page_with_total(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<crate::events::EventRecord>, u64) {
+        self.state.events.page_with_total(offset, limit)
+    }
+
     /// Общее число записей журнала — для заголовка `X-Total-Count`.
     pub fn events_count(&self) -> u64 {
         self.state.events.count()

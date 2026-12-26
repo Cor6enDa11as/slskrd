@@ -4021,8 +4021,10 @@ fn events_response(state: &ApiState, headers: &HeaderMap, query: &EventsQuery) -
         return (StatusCode::BAD_REQUEST, "Limit must be greater than zero").into_response();
     }
     let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
-    let page = state.engine.events_page(offset, query.limit as usize);
-    let total = state.engine.events_count();
+    // Один захват блокировки: иначе `X-Total-Count` разъезжается со страницей.
+    let (page, total) = state
+        .engine
+        .events_page_with_total(offset, query.limit as usize);
     let mut response = Json(json!(page)).into_response();
     // ⛔ Заголовок — ОБЩЕЕ число записей, не размер страницы: по нему клиент
     // (и aurral, и агент) решает, есть ли ещё страницы.
@@ -4102,7 +4104,13 @@ async fn events_stream(
                     }
                 };
                 return Some((
-                    Ok::<_, std::convert::Infallible>(Event::default().data(payload)),
+                    // ⛔ `id:` обязателен: без него браузерный EventSource не
+                    // запоминает id и при переподключении НЕ присылает
+                    // `Last-Event-ID`, то есть наш откат по `since` недостижим
+                    // для стандартных SSE-клиентов.
+                    Ok::<_, std::convert::Infallible>(
+                        Event::default().id(record.id.clone()).data(payload),
+                    ),
                     state,
                 ));
             }
@@ -4937,20 +4945,26 @@ fn slskd_user_file(_directory: &str, file: &FolderFile) -> serde_json::Value {
 
 fn slskd_file_attributes(file: &FolderFile) -> Vec<serde_json::Value> {
     let mut attributes = Vec::new();
+    // ⛔ `type` — СТРОКА с именем члена enum, а не число. slskd регистрирует
+    // `JsonStringEnumConverter` глобально (`Program.cs`), поэтому на проводе
+    // идут `"BitRate"`, `"Length"`, `"VariableBitRate"`, `"SampleRate"`,
+    // `"BitDepth"`. Клиентский TypedDict (`slskd_api` → `FileAttribute`)
+    // объявляет `type: str`: числа проходят только потому, что никто из
+    // проверенных потребителей эти поля не читает.
     if let Some(bitrate) = file.bitrate_kbps {
-        attributes.push(json!({ "type": 0, "value": bitrate }));
+        attributes.push(json!({ "type": "BitRate", "value": bitrate }));
     }
     if let Some(duration) = file.duration_seconds {
-        attributes.push(json!({ "type": 1, "value": duration }));
+        attributes.push(json!({ "type": "Length", "value": duration }));
     }
     if let Some(vbr) = file.vbr {
-        attributes.push(json!({ "type": 2, "value": u8::from(vbr) }));
+        attributes.push(json!({ "type": "VariableBitRate", "value": u8::from(vbr) }));
     }
     if let Some(sample_rate) = file.sample_rate_hz {
-        attributes.push(json!({ "type": 4, "value": sample_rate }));
+        attributes.push(json!({ "type": "SampleRate", "value": sample_rate }));
     }
     if let Some(bit_depth) = file.bit_depth {
-        attributes.push(json!({ "type": 5, "value": bit_depth }));
+        attributes.push(json!({ "type": "BitDepth", "value": bit_depth }));
     }
     attributes
 }
@@ -5980,8 +5994,10 @@ mod v0_slskd_api_contract_tests {
 
     #[derive(Debug, Deserialize)]
     struct FileAttribute {
+        /// ⛔ Имя члена enum строкой, не число: slskd включает
+        /// `JsonStringEnumConverter` глобально, клиент объявляет `type: str`.
         #[serde(rename = "type")]
-        kind: u32,
+        kind: String,
         value: u32,
     }
 
@@ -6009,8 +6025,18 @@ mod v0_slskd_api_contract_tests {
         assert_eq!(track.code, 0);
         assert_eq!(track.extension, "flac", "расширение в нижнем регистре");
         assert_eq!(track.attribute_count, 5);
-        let codes: Vec<u32> = track.attributes.iter().map(|a| a.kind).collect();
-        assert_eq!(codes, vec![0, 1, 2, 4, 5]);
+        let kinds: Vec<&str> = track.attributes.iter().map(|a| a.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "BitRate",
+                "Length",
+                "VariableBitRate",
+                "SampleRate",
+                "BitDepth"
+            ],
+            "тип атрибута — имя члена enum строкой, как у slskd"
+        );
         assert_eq!(track.attributes[0].value, 1028);
 
         let cover = &directory.files[1];
