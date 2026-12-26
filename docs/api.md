@@ -117,7 +117,8 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 | GET | `/api/v0/options` | options object |
 | GET | `/api/v0/files/downloads/directories` | staging directories under `v0_download_dir` |
 | POST | `/api/v0/searches` | `{id, searchText}` → create search |
-| GET/PUT/DELETE | `/api/v0/searches/{id}` | status / stop / delete |
+| GET | `/api/v0/searches` | all searches as slskd `Search[]` (`id, searchText, state, fileCount, responseCount, createdAt, startedAt, endedAt, isComplete`); no `responses` — as slskd's `ListAsync` (`WithoutResponses()`) |
+| GET/PUT/DELETE | `/api/v0/searches/{id}` | status / stop / delete; `?includeResponses=true` embeds the `responses` array (same objects as `/responses`), off by default so polling stays small |
 | GET | `/api/v0/searches/{id}/responses` | `{id, responses:[{username, files:[…], queueLength, lockedFileCount}]}` |
 | GET | `/api/v0/transfers/downloads` | all downloads grouped by user |
 | POST | `/api/v0/transfers/downloads/batches` | order a batch (`{id, files}`) — allowed for `read_only` |

@@ -1366,6 +1366,214 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// `GET /api/v0/searches` — список в форме slskd `Search[]`.
+        ///
+        /// ⛔ Раньше маршрута не было: клиент (aurral) получал 405 и показывал
+        /// пустой список, хотя поиски шли. Форма записи — как у
+        /// `GET /api/v0/searches/{id}`, без массива `responses`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_list_searches_answers_slskd_search_array() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(vec![hit()])
+            });
+            let app = crate::api::router(
+                engine.clone(),
+                Some("list-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let get = |uri: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header("x-api-key", "list-key-0123456789")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            // Пустой список — массив, а не 405 и не объект.
+            let response = get("/api/v0/searches").await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let empty: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(empty, serde_json::json!([]), "пустой парк — пустой массив");
+
+            for (id, text) in [("list-a", "first"), ("list-b", "second")] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v0/searches")
+                            .header("x-api-key", "list-key-0123456789")
+                            .header("content-type", "application/json")
+                            .body(Body::from(format!(
+                                r#"{{"id":"{id}","searchText":"{text}"}}"#
+                            )))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 201);
+            }
+
+            let response = get("/api/v0/searches").await;
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let listed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let items = listed.as_array().expect("slskd отдаёт массив Search[]");
+            assert_eq!(items.len(), 2, "{listed}");
+            // Порядок — по createdAt, затем id: список не должен «прыгать».
+            assert_eq!(items[0]["id"], "list-a", "{listed}");
+            assert_eq!(items[1]["id"], "list-b", "{listed}");
+            assert_eq!(items[0]["searchText"], "first");
+            for field in [
+                "state",
+                "isComplete",
+                "responseCount",
+                "fileCount",
+                "createdAt",
+                "startedAt",
+            ] {
+                assert!(
+                    items[0].get(field).is_some(),
+                    "поле {field} обязательно: {listed}"
+                );
+            }
+            assert!(items[0]["state"].is_string());
+            assert!(items[0]["isComplete"].is_boolean());
+            // Массив ответов в списке не нужен — slskd: ListAsync →
+            // WithoutResponses(). Он же раздувал бы ответ на каждый опрос.
+            assert!(
+                items[0].get("responses").is_none(),
+                "в списке не должно быть responses: {listed}"
+            );
+
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            engine.shutdown().await.unwrap();
+        }
+
+        /// `includeResponses=true` в `GET /api/v0/searches/{id}`: ответы внутри
+        /// статуса, без второго запроса; без флага — прежний ответ.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_search_status_embeds_responses_only_with_include_responses() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(vec![hit()])
+            });
+            let app = crate::api::router(
+                engine.clone(),
+                Some("resp-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let get = |uri: &'static str| {
+                let app = app.clone();
+                async move {
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .uri(uri)
+                                .header("x-api-key", "resp-key-0123456789")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), 200, "{uri}");
+                    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                        .await
+                        .unwrap();
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+                }
+            };
+
+            let created = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v0/searches")
+                        .header("x-api-key", "resp-key-0123456789")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"id":"resp-me","searchText":"song","searchTimeout":5000}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(created.status(), 201);
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = get("/api/v0/searches/resp-me").await;
+                if status["isComplete"].as_bool() == Some(true) {
+                    // Без флага — как раньше: счётчики, без массива.
+                    assert!(
+                        status.get("responses").is_none(),
+                        "по умолчанию responses не отдаём: {status}"
+                    );
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "поиск не завершился вовремя: {status}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let with_flag = get("/api/v0/searches/resp-me?includeResponses=true").await;
+            assert_eq!(with_flag["isComplete"], true);
+            let embedded = with_flag["responses"]
+                .as_array()
+                .expect("includeResponses=true обязан дать массив responses");
+            assert_eq!(
+                embedded.len(),
+                with_flag["responseCount"].as_u64().unwrap() as usize
+            );
+            assert_eq!(embedded[0]["username"], "candidate", "{with_flag}");
+            assert!(embedded[0]["files"].is_array());
+
+            // Те же объекты, что отдаёт отдельный эндпоинт.
+            let standalone = get("/api/v0/searches/resp-me/responses").await;
+            assert_eq!(&with_flag["responses"], &standalone);
+
+            // Имя параметра как в slskd, но биндинг без учёта регистра, как в
+            // ASP.NET Core.
+            let alias = get("/api/v0/searches/resp-me?IncludeResponses=true").await;
+            assert_eq!(&alias["responses"], &standalone);
+
+            // Пустое/ложное значение — прежний ответ.
+            let off = get("/api/v0/searches/resp-me?includeResponses=false").await;
+            assert!(off.get("responses").is_none(), "{off}");
+
+            engine.shutdown().await.unwrap();
+        }
+
         /// Volume-check: каталог загрузок отдаётся парой name/fullName, вложенные
         /// каталоги — только при recursive=true.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

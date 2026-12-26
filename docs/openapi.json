@@ -2160,6 +2160,35 @@
       }
     },
     "/api/v0/searches": {
+      "get": {
+        "operationId": "get_api_v0_searches",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: список поисков",
+        "description": "Все поиски, которые сейчас помнит процесс: активные и завершённые (завершённые живут 30 минут, пока клиент их не удалит). Форма записи — как у `GET /api/v0/searches/{id}`; массива `responses` в списке нет, как и у slskd (`ListAsync` → `WithoutResponses()`). Порядок — по `createdAt`, затем `id`.",
+        "responses": {
+          "200": {
+            "description": "Список поисков (slskd `Search[]`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SlskdSearch"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
       "post": {
         "operationId": "post_api_v0_searches",
         "tags": [
@@ -2239,6 +2268,7 @@
           "v0"
         ],
         "summary": "slskd: статус поиска",
+        "description": "`includeResponses=true` добавляет в объект массив `responses` (те же объекты, что отдаёт `/searches/{id}/responses`), чтобы клиенту не делать второй запрос. Без флага массива нет — поллинг не тянет файлы.",
         "parameters": [
           {
             "name": "id",
@@ -2248,6 +2278,16 @@
               "type": "string"
             },
             "description": "id поиска"
+          },
+          {
+            "name": "includeResponses",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Вложить массив `responses` в статус"
           }
         ],
         "responses": {
@@ -3343,6 +3383,13 @@
               "null"
             ],
             "format": "date-time"
+          },
+          "responses": {
+            "type": "array",
+            "description": "Только при `includeResponses=true`: те же объекты, что у `/searches/{id}/responses`",
+            "items": {
+              "$ref": "#/components/schemas/SlskdSearchResponse"
+            }
           }
         }
       },
