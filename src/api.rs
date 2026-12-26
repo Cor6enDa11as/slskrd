@@ -4622,13 +4622,19 @@ async fn v0_user_downloads(
 async fn v0_get_download(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path((_user, id)): Path<(String, String)>,
+    Path((user, id)): Path<(String, String)>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
+    // ⛔ Имя в пути — часть ключа. Раньше отдавали запись по одному `id`,
+    // игнорируя `{user}`: запрос на чужой id возвращал 200 с ЧУЖОЙ передачей,
+    // там где slskd ищет в пределах пользователя и отвечает 404.
     match state.engine.state.download(&id) {
-        Some(record) => Json(slskd_transfer(&record, unix_now())).into_response(),
+        Some(record) if record.user == user => {
+            Json(slskd_transfer(&record, unix_now())).into_response()
+        }
+        Some(_) => (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response(),
         None => (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response(),
     }
 }

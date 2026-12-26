@@ -1393,6 +1393,28 @@ mod engine {
             .await;
             assert_eq!(response.status(), 404);
 
+            // 6. Запись по id — только СВОЕМУ пиру. Раньше `{user}` в пути
+            //    игнорировался, и чужой id отдавался как 200 с чужой передачей;
+            //    slskd ищет в пределах пользователя и отвечает 404.
+            let response = call(
+                "GET",
+                "/api/v0/transfers/downloads/listing-peer/listing-dl".into(),
+                None,
+            )
+            .await;
+            assert_eq!(response.status(), 200, "свой пир — 200");
+            let response = call(
+                "GET",
+                "/api/v0/transfers/downloads/someone-else/listing-dl".into(),
+                None,
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                404,
+                "чужой пир не должен видеть передачу по одному id"
+            );
+
             engine.shutdown().await.unwrap();
         }
         /// Лимит параллельных поисков: 65-й запрос получает 429 с `Retry-After`,

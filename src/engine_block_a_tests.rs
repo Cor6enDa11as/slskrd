@@ -190,3 +190,45 @@ fn watcher_updates_active_record_but_not_finalizing() {
         r.error = Some("actual failure".into());
     }));
 }
+
+/// ⛔ Переиспользование приостановленной записи обязано её возобновить.
+///
+/// `paused` входит в набор статусов, которые «переиспользуются», но `pause`
+/// снимает запись с очереди и освобождает слот. Без возобновления повторный
+/// запрос возвращал 202/201 на загрузку, которая не двинется никогда.
+#[test]
+fn reuse_of_a_paused_download_resumes_it() {
+    let state = State::default();
+    queued(&state);
+    assert!(matches!(
+        state.pause_download("id"),
+        crate::state::PauseOutcome::Paused { .. }
+    ));
+    assert_eq!(state.download("id").unwrap().status, "paused");
+
+    assert!(
+        reuse_existing_download(&state, "id"),
+        "приостановленная запись должна вернуться в очередь"
+    );
+    assert_eq!(
+        state.download("id").unwrap().status,
+        "queued",
+        "после переиспользования запись снова в очереди"
+    );
+    assert!(
+        state.pending_snapshot().iter().any(|(id, ..)| id == "id"),
+        "и она стоит в pending, иначе слот её не подберёт"
+    );
+
+    // Второй повтор — уже нечего возобновлять: false, но запись не ломается.
+    assert!(!reuse_existing_download(&state, "id"));
+    assert_eq!(state.download("id").unwrap().status, "queued");
+}
+
+#[test]
+fn reuse_of_a_queued_download_does_nothing() {
+    let state = State::default();
+    queued(&state);
+    assert!(!reuse_existing_download(&state, "id"));
+    assert_eq!(state.download("id").unwrap().status, "queued");
+}
