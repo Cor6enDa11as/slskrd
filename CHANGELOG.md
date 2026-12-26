@@ -3,6 +3,16 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.8
+
+- `GET /api/events/stream` — the event log as Server-Sent Events (`data: <EventRecord>\n\n`).
+  `?since=<id>` or `Last-Event-ID` replays what the ring still holds, so a reconnect loses
+  nothing; a lagging subscriber skips the tail instead of dropping the stream; `: ping` every
+  15 s keeps proxies from closing an idle connection.
+- MCP: `slskrd_wait_for_download` blocks until the given downloads are terminal, with
+  `timeout_seconds` (default 300, max 900). A timeout answers `status: "timeout"` with the
+  current byte counts instead of an error, so an agent can decide to wait, cancel or retry.
+
 ## 0.12.7
 
 - `GET /api/v0/events?offset&limit` — the slskd event log: an `EventRecord` array
