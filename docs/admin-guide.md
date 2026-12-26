@@ -34,8 +34,8 @@ ceiling instead of taking the machine down.
 | --- | --- | --- |
 | `MemoryMax` | 256 MB | the daemon idles at ~5 MB and peaked at **15.5 MB** under a wide search, so this is a runaway stop, not a working limit |
 | `MemoryHigh` | 192 MB | soft limit: the kernel throttles before it kills |
-| `TasksMax` | 1024 | ⛔ **one thread per peer connection** (256 KiB stack each). A single wide search measured **361 threads**; the old value of 256 was below the real peak, and the kernel then refuses spawns — searches quietly lose peers |
-| `LimitNOFILE` | 8192 | one descriptor per peer connection |
+| `TasksMax` | 4096 | ⛔ **one thread per peer connection** (256 KiB stack each): a single wide search measured **361 threads**. This is a floor for systems with unusually low defaults, not a tuning knob — the value shipped before (256) was 16× below the distro default and made searches silently lose peers |
+| `LimitNOFILE` | 65536 | one descriptor per peer connection, with head room |
 
 Raise `TasksMax` and `LimitNOFILE` if you run many parallel transfers on a busy share. In
 Docker the same guard rails are `mem_limit`, `memswap_limit` and `pids_limit` (see

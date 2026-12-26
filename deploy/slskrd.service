@@ -12,20 +12,25 @@ ExecStart=/usr/local/bin/slskrd /etc/slskrd/slskrd.toml
 Restart=on-failure
 RestartSec=10
 
-# Guard rails, not tuning: a leak shows up as the service hitting a ceiling
-# instead of taking the whole machine down. Raise the numbers if you run heavy
-# traffic with many parallel transfers.
+# Guard rails, not tuning.
 #
-# ⛔ TasksMax was 256 and that was BELOW the real peak: soulseek-rs runs one
-# thread per peer connection (256 KiB stack each), and a single wide search
-# measured 361 threads — 38 responses, 9.5 threads per response, plus peers
-# browsing our shares. At 256 the kernel refuses spawns and searches silently
-# lose peers. 1024 leaves ~3x headroom over that measurement; memory stays low
-# (15.5 MB at peak), so the ceiling is about threads, not RAM.
+# ⛔ Memory is the only limit worth setting here: the daemon idles at ~5 MB and
+# peaked at 15.5 MB under a wide search, so 256M is a runaway stop-cran that
+# still leaves 16x headroom. A memory ceiling fails loudly and safely — the
+# process is OOM-killed and systemd restarts it with crash-safe state.
+#
+# ⛔ Thread and descriptor limits are the opposite: they fail SILENTLY. A search
+# runs one thread per peer connection (256 KiB stack) and measured 361 threads
+# for 38 responses, so a tight TasksMax makes the kernel refuse spawns and the
+# search quietly loses peers. This unit used to ship TasksMax=256 — 16x BELOW
+# the distro default of 4158 — i.e. it broke what would otherwise have worked.
+# These two are therefore a predictability floor for systems whose defaults are
+# unusually low, not a knob: they are set high enough to never be the reason a
+# search under-delivers.
 MemoryHigh=192M
 MemoryMax=256M
-TasksMax=1024
-LimitNOFILE=8192
+TasksMax=4096
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
