@@ -13,10 +13,18 @@ Restart=on-failure
 RestartSec=10
 
 # Guard rails, not tuning: a leak shows up as the service hitting a ceiling
-# instead of taking the whole machine down. Raise both if you run heavy traffic
-# with many parallel transfers.
+# instead of taking the whole machine down. Raise the numbers if you run heavy
+# traffic with many parallel transfers.
+#
+# ⛔ TasksMax was 256 and that was BELOW the real peak: soulseek-rs runs one
+# thread per peer connection (256 KiB stack each), and a single wide search
+# measured 361 threads — 38 responses, 9.5 threads per response, plus peers
+# browsing our shares. At 256 the kernel refuses spawns and searches silently
+# lose peers. 1024 leaves ~3x headroom over that measurement; memory stays low
+# (15.5 MB at peak), so the ceiling is about threads, not RAM.
+MemoryHigh=192M
 MemoryMax=256M
-TasksMax=256
+TasksMax=1024
 LimitNOFILE=8192
 
 [Install]

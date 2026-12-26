@@ -14,6 +14,11 @@ services:
       dockerfile: Dockerfile
     image: slskrd:local
     restart: unless-stopped
+    # Guard rails: one thread per peer connection, so the process needs head room
+    # in pids; memory stays small (measured: 15.5 MB at a 361-thread peak).
+    mem_limit: 256m
+    memswap_limit: 320m
+    pids_limit: 1024
     ports:
       - "127.0.0.1:5030:5030"
     environment:
