@@ -541,7 +541,10 @@ pub fn router(
         .route("/api/v0/application/version", get(v0_application_version))
         .route("/api/v0/options", get(v0_options))
         .route("/api/v0/files/downloads/directories", get(v0_directories))
-        .route("/api/v0/searches", post(v0_create_search))
+        .route(
+            "/api/v0/searches",
+            get(v0_list_searches).post(v0_create_search),
+        )
         .route(
             "/api/v0/searches/:id",
             get(v0_search_status)
@@ -4172,6 +4175,67 @@ async fn v0_create_search(
     (StatusCode::CREATED, Json(entry.status())).into_response()
 }
 
+/// Параметры `GET /api/v0/searches/{id}`: slskd объявляет
+/// `[FromQuery] bool includeResponses = false`. ASP.NET биндит имена query без
+/// учёта регистра, поэтому принимаем и `IncludeResponses`.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct V0SearchStatusQuery {
+    #[serde(
+        default,
+        rename = "includeResponses",
+        alias = "IncludeResponses",
+        alias = "includeresponses"
+    )]
+    include_responses: bool,
+}
+
+/// Статус поиска в форме slskd `Search`; `responses` кладём только по флагу.
+///
+/// ⛔ Поле живёт в JSON, а не в `SlskdSearch` (`src/state.rs`): по умолчанию
+/// ответ обязан остаться прежним — поллинг клиента не должен тянуть мегабайты
+/// файлов на каждый опрос.
+fn v0_search_status_json(entry: &SearchEntry, include_responses: bool) -> serde_json::Value {
+    let Ok(mut status) = serde_json::to_value(entry.status()) else {
+        return json!({});
+    };
+    if include_responses {
+        if let Some(object) = status.as_object_mut() {
+            object.insert("responses".to_owned(), json!(entry.responses()));
+        }
+    }
+    status
+}
+
+/// `GET /api/v0/searches` — список поисков в форме slskd (`Search[]`).
+///
+/// ⛔ Без этого маршрута клиент (aurral и др.) получал 405 и показывал пустой
+/// список, хотя поиски есть. Форма записи та же, что у
+/// `GET /api/v0/searches/{id}`; `responses` в списке нет — slskd тоже отдаёт
+/// его пустым (`SearchService.ListAsync` вызывает `WithoutResponses()`).
+async fn v0_list_searches(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let mut entries: Vec<Arc<SearchEntry>> = state
+        .v0
+        .searches
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    // HashMap не упорядочен: без сортировки список «прыгал» бы между опросами.
+    // slskd отдаёт записи в порядке вставки — берём created, затем id.
+    entries.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
+    Json(
+        entries
+            .iter()
+            .map(|entry| entry.status())
+            .collect::<Vec<SlskdSearch>>(),
+    )
+    .into_response()
+}
+
 fn v0_search_entry(state: &ApiState, id: &str) -> Option<Arc<SearchEntry>> {
     state
         .v0
@@ -4186,12 +4250,13 @@ async fn v0_search_status(
     State(state): State<ApiState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<V0SearchStatusQuery>,
 ) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
     }
     match v0_search_entry(&state, &id) {
-        Some(entry) => Json(entry.status()).into_response(),
+        Some(entry) => Json(v0_search_status_json(&entry, query.include_responses)).into_response(),
         // ⛔ Клиент превращает 404 в «поиска больше нет»; JSON-ошибка тут
         // не нужна, но и 200 с пустым статусом недопустим.
         None => (StatusCode::NOT_FOUND, Json(json!("search not found"))).into_response(),
