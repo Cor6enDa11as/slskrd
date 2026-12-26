@@ -26,6 +26,8 @@ mod api;
 mod audio;
 #[path = "../src/config.rs"]
 pub mod config;
+#[path = "../src/events.rs"]
+pub mod events;
 #[path = "../src/partial_identity.rs"]
 pub mod partial_identity;
 #[path = "../src/slskd_dest.rs"]

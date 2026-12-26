@@ -3081,6 +3081,7 @@ fn start_download_claimed(
                         &webhooks,
                         &record,
                     );
+                    publish_download_complete(&state_for_updates.events, &record);
                 }
             }
         })
@@ -3274,6 +3275,18 @@ impl Engine {
     /// Сколько секунд демон работает (для шапки морды и /api/status).
     pub fn uptime_seconds(&self) -> u64 {
         self.started_at.elapsed().as_secs()
+    }
+
+    /// Страница журнала событий — ровно то, что отдаёт `GET /api/v0/events`
+    /// (форма `EventRecord` из slskd). Смещение и лимит уже проверены
+    /// хендлером: `offset < 0` и `limit <= 0` туда не доходят.
+    pub fn events_page(&self, offset: usize, limit: usize) -> Vec<crate::events::EventRecord> {
+        self.state.events.page(offset, limit)
+    }
+
+    /// Общее число записей журнала — для заголовка `X-Total-Count`.
+    pub fn events_count(&self) -> u64 {
+        self.state.events.count()
     }
 
     pub fn active_live_searches(&self) -> usize {
@@ -3659,6 +3672,7 @@ fn pump_queue(
                 if let Some(record) = state.download(&id) {
                     if record.status == "failed" {
                         dispatch_webhooks(state.webhooks.clone(), &config.webhooks(), &record);
+                        publish_download_complete(&state.events, &record);
                     }
                 }
             }
@@ -3728,9 +3742,17 @@ fn supervise_session(client: &mut Client, state: &Arc<State>) {
     // Причина потери фиксируется отдельной ячейкой: она не должна затирать
     // чужие `last_error`, а восстановление снимет только её.
     state.set_session_error(format!("сессия потеряна: {}", loss_reason(loss)));
+    state.events.push(crate::events::EventRecord::new(
+        "SoulseekClientDisconnected",
+        serde_json::json!({ "message": format!("сессия потеряна: {}", loss_reason(loss)) }),
+    ));
     match reconnect_session(client) {
         Reconnect::Restored => {
             info!(event = "session.reconnected", "сессия восстановлена");
+            state.events.push(crate::events::EventRecord::new(
+                "SoulseekClientConnected",
+                serde_json::json!({ "message": "сессия восстановлена" }),
+            ));
             #[cfg(test)]
             session_test_seams::on_restored();
             state.clear_session_error();
@@ -3866,6 +3888,30 @@ pub const RECONNECT_PER_MINUTE: usize = 60;
 /// минуту — без потолка он рос бы неограниченно. Старые имена всё равно
 /// протухли: их акторы уже отпущены или уйдут сами.
 pub const BACKLOG_MAX: usize = 500;
+
+/// Опубликовать событие о терминальном исходе файла в журнал (`GET /api/v0/events`).
+///
+/// slskd шлёт `DownloadFileComplete` на завершение файла
+/// (`src/slskd/Events/Types/Events.cs`); в `data` — camelCase-тело без
+/// служебных полей. Отмену (`cancelled`) сюда не пишем: это не завершение
+/// файла, и клиент не должен считать её доставкой.
+fn publish_download_complete(
+    events: &std::sync::Arc<crate::events::EventLog>,
+    record: &DownloadRecord,
+) {
+    if !matches!(record.status.as_str(), "succeeded" | "failed") {
+        return;
+    }
+    events.push(crate::events::EventRecord::new(
+        "DownloadFileComplete",
+        serde_json::json!({
+            "username": record.user,
+            "filename": record.remote_path,
+            "size": record.size,
+            "state": record.status,
+        }),
+    ));
+}
 
 /// Отправить webhook-уведомление о терминальном исходе загрузки.
 ///

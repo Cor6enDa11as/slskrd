@@ -337,6 +337,75 @@
         }
       }
     },
+    "/api/events": {
+      "get": {
+        "operationId": "get_api_events",
+        "tags": [
+          "system"
+        ],
+        "summary": "Журнал событий",
+        "description": "Журнал событий процесса в нашей части API — та же форма, что у `/api/v0/events`, чтобы агентам не ходить в slskd-совместимый слой. `offset < 0` и `limit <= 0` → 400.",
+        "parameters": [
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "Смещение: сколько записей от начала журнала пропустить"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1,
+              "default": 100
+            },
+            "description": "Размер страницы"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Страница записей журнала (самые старые первыми)",
+            "headers": {
+              "X-Total-Count": {
+                "description": "ОБЩЕЕ число записей журнала, не размер страницы",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EventRecord"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`offset` меньше нуля или `limit` меньше/равен нулю"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/api/diagnostics": {
       "get": {
         "operationId": "get_api_diagnostics",
@@ -2107,6 +2176,75 @@
         }
       }
     },
+    "/api/v0/events": {
+      "get": {
+        "operationId": "get_api_v0_events",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: журнал событий",
+        "description": "slskd-совместимая ручка (`EventsController.GetEvents`): 200, JSON-массив `EventRecord`, заголовок `X-Total-Count` с ОБЩИМ числом записей; `offset < 0` и `limit <= 0` → 400. Это последняя ручка, которую aurral обходил молча.",
+        "parameters": [
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "default": 0
+            },
+            "description": "Смещение: сколько записей от начала журнала пропустить"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 1,
+              "default": 100
+            },
+            "description": "Размер страницы"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Страница записей журнала (самые старые первыми)",
+            "headers": {
+              "X-Total-Count": {
+                "description": "ОБЩЕЕ число записей журнала, не размер страницы",
+                "schema": {
+                  "type": "integer",
+                  "format": "int64"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/EventRecord"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`offset` меньше нуля или `limit` меньше/равен нулю"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/api/v0/files/downloads/directories": {
       "get": {
         "operationId": "get_api_v0_files_downloads_directories",
@@ -3763,6 +3901,43 @@
             "items": {
               "$ref": "#/components/schemas/SlskdUserFile"
             }
+          }
+        }
+      },
+      "EventRecord": {
+        "type": "object",
+        "description": "Запись журнала событий — форма `EventRecord` из slskd (`src/slskd/Events/Types/EventRecord.cs`). `data` — СТРОКА с JSON-телом события (как `JsonNode.ToJsonString()`), а не вложенный объект: клиенты разбирают её вторым `json.loads`.",
+        "required": [
+          "timestamp",
+          "type",
+          "data",
+          "id"
+        ],
+        "properties": {
+          "timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Время события, RFC3339 в UTC"
+          },
+          "type": {
+            "type": "string",
+            "description": "Имя типа события из `EventType`",
+            "enum": [
+              "DownloadFileComplete",
+              "DownloadDirectoryComplete",
+              "SoulseekClientConnected",
+              "SoulseekClientDisconnected",
+              "Noop"
+            ]
+          },
+          "data": {
+            "type": "string",
+            "description": "Тело события, сериализованное в JSON-строку; имена полей — camelCase, служебных `id`/`timestamp`/`type`/`data` внутри нет"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "UUID записи"
           }
         }
       }
