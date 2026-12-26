@@ -108,6 +108,39 @@ the channel as `data: <json EventRecord>` frames with a `: ping` keep-alive ever
 lagging subscriber sees `Lagged`, drops the gap and continues instead of ending the stream; the
 stream itself is a body stream, so a client disconnect just drops it and leaves no task behind.
 
+## Performance on weak hardware
+
+The P2 budget — four SSE subscribers plus a queue on a 4-core box — was measured on the
+production daemon (0.12.8, 4 cores / 3.6 GB, Navidrome and the DC client resident, load
+average ~0.9) with `/root/work/perf_profile.py`: 30 timed requests per endpoint per phase,
+each on a fresh connection and timed through the full body read, `/proc/<pid>` sampled
+5–17 times per phase for `VmRSS`, `Threads` and the fd table. Nothing was reconfigured,
+restarted or transferred.
+
+| Scenario | RSS | Threads | fds | `/api/status` p95 | `/api/downloads` p95 | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| idle | 6.1 MB | 9–14 | 14–19 | 6.5 ms | 21.4 ms | baseline |
+| 4 × `GET /api/events/stream` | 6.3 MB | 12–16 | 21–25 | 5.5 ms | 16.1 ms | +170 KB, +8 fds, no thread per subscriber |
+| 4 SSE + 8 queue admissions | 6.3 MB | 14–20 | 21–28 | 6.6 ms | 32.2 ms | +120 KB, fan-out stays flat |
+| search peak (earlier run) | 15.5 MB | 361 | 352 | — | — | threads come from fan-out, not from subscribers |
+
+Each of the four streams received the same 12 frames once the 8 admissions fired, so the
+broadcast fan-out is per-connection state: an attached client costs a socket and a task, not
+a thread. An idle subscriber receives only the `: ping` keep-alive every 15 s until an event
+exists, which is why the four-stream phase moves RSS and fds but almost nothing else.
+
+Two honest limits. The 8 queue admissions used a nonexistent peer (accepted `202`, failed on
+the missing peer), so `pending` never left `0` and `max_active_downloads = 3` was never
+saturated — that row prices admission and the failure path, not eight concurrent transfers.
+And at 5–20 ms per request, single-sample noise on four cores is larger than the phase-to-phase
+delta; only the admission cost separates cleanly.
+
+**Where the narrow point is:** not the SSE fan-out but the admission path — one
+`POST /api/downloads` costs ~0.2 s p50 (183 ms idle, 202 ms with four subscribers attached)
+because the engine resolves the peer before it answers `202`, while four streams together add
+under 200 KB and no measurable latency. Evidence: `/root/work/evidence/perf-profile.json` on
+the host that ran it.
+
 ## Invariants
 
 1. **Truncate after sorting.** Limits are applied after ordering and keep the head (best
