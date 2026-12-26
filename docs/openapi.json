@@ -406,6 +406,54 @@
         }
       }
     },
+    "/api/events/stream": {
+      "get": {
+        "operationId": "get_api_events_stream",
+        "tags": [
+          "system"
+        ],
+        "summary": "Журнал событий в реальном времени (SSE)",
+        "description": "Server-Sent Events поверх того же журнала, что у `/api/events` (только наш API: у slskd SSE нет). Каждый кадр — строка `data: <json EventRecord>` и пустая строка после неё. `?since=<id>` или заголовок `Last-Event-ID` досылают из кольца всё, что новее указанной записи, до живых событий — переподключение не теряет записи; неизвестный/вытесненный id даёт весь журнал. Отстающий подписчик пропускает хвост и продолжает поток. Каждые 15 с приходит комментарий `: ping`, чтобы прокси не рвали простаивающее соединение.",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "id последней уже полученной записи: перед живыми событиями отдаётся всё, что новее"
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "То же, что `since`; браузерный EventSource шлёт его сам при переподключении"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Поток кадров `data: <json EventRecord>` (пустая строка после каждого) и keep-alive-комментариев `: ping`",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/api/diagnostics": {
       "get": {
         "operationId": "get_api_diagnostics",
