@@ -5,6 +5,7 @@
     "slskrd_download",
     "slskrd_download_status",
     "slskrd_downloads",
+    "slskrd_wait_for_download",
     "slskrd_cancel",
     "slskrd_user_folders",
     "slskrd_stats"
@@ -23,6 +24,7 @@
     "slskrd_download",
     "slskrd_download_status",
     "slskrd_downloads",
+    "slskrd_wait_for_download",
     "slskrd_user_folders",
     "slskrd_folder_contents",
     "slskrd_download_folder",

@@ -1,6 +1,6 @@
 {
   "name": "slskrd-mcp",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "MCP server for slskrd — Soulseek search and downloads as agent tools",
   "license": "MIT",
   "type": "module",

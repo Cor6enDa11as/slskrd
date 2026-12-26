@@ -34,6 +34,13 @@ const MAX_SEARCH_LIMIT = 5000;
 const DEFAULT_DOWNLOADS_LIMIT = 20;
 /** Окно истории, когда фильтр `only_active` считает сам адаптер. */
 const ACTIVE_SCAN_LIMIT = 10_000;
+/** `slskrd_wait_for_download`: сколько ждать по умолчанию и потолок (секунды).
+ * Потолок ниже `api()`-таймаута в 60 с не опускаем: один опрос — это GET
+ * списка, он укладывается в него с запасом. */
+const DEFAULT_WAIT_TIMEOUT_S = 300;
+const MAX_WAIT_TIMEOUT_S = 900;
+/** Интервал опроса по умолчанию; минимум 500 мс, чтобы не долбить демон. */
+const DEFAULT_POLL_INTERVAL_MS = 1500;
 /** Таймаут folder-вызовов. Браузинг каталога держит запрос до
  * `browse_timeout_seconds` демона (по умолчанию 90 с — оффлайн-пир съедает
  * весь таймаут), а общий `api()` режет поток через 60 с: агент получал бы
@@ -632,6 +639,125 @@ server.registerTool(
         // шире не станет. Найдено на живом прогоне.
         truncated: only_active ? false : rows.length < total,
         downloads: rows,
+      });
+    } catch (error) {
+      return failure(error);
+    }
+  },
+);
+
+// ── wait for completion ────────────────────────────────────────────────────
+
+/** Терминальные состояния в терминах демона.
+ *
+ * `GET /api/downloads` отдаёт записи как `SlskdDownload` (`src/state.rs`),
+ * где `State` — slskd-строка из `slskd_state_name` (`src/state.rs:1335-1347`:
+ * `succeeded` → "Completed, Succeeded", `failed` → "Completed, Errored",
+ * `cancelled` → "Completed, Cancelled"), а родное `status` приходит рядом
+ * через `#[serde(flatten)]`. Всё, что начинается с "Completed", финально;
+ * сырые `succeeded|failed|cancelled` считаем так же — на случай записи без
+ * slskd-проекции.
+ */
+const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled"]);
+
+function stateOf(row: Json): string {
+  const state = row.state ?? row.State;
+  if (typeof state === "string" && state.length > 0) return state;
+  const status = row.status;
+  if (status === "cancelled") return "Completed, Cancelled";
+  return typeof status === "string" ? status : "";
+}
+
+function isTerminalState(state: string): boolean {
+  return state.startsWith("Completed") || TERMINAL_STATUSES.has(state);
+}
+
+server.registerTool(
+  "slskrd_wait_for_download",
+  {
+    title: "Wait for downloads to finish",
+    description:
+      "Block until every given download reaches a terminal state (Completed, Succeeded / " +
+      "Completed, Errored / Completed, Cancelled) or the timeout expires. Polls " +
+      "GET /api/downloads for you, so an agent does not have to loop slskrd_download_status. " +
+      "A timeout is NOT an error: it answers status:'timeout' with the current states, so you " +
+      "can decide to wait again, cancel, or retry. Pass `id` for one download or `ids` for a batch.",
+    inputSchema: {
+      id: z.string().optional().describe("One download id (from slskrd_fetch / slskrd_download)"),
+      ids: z
+        .array(z.string())
+        .min(1)
+        .optional()
+        .describe("Several download ids to wait for together — one `id` or `ids`, at least one"),
+      timeout_seconds: z
+        .number()
+        .int()
+        .min(1)
+        .max(900)
+        .optional()
+        .describe(`Max wait in seconds (default ${DEFAULT_WAIT_TIMEOUT_S}, max ${MAX_WAIT_TIMEOUT_S})`),
+      poll_interval_ms: z
+        .number()
+        .int()
+        .min(500)
+        .optional()
+        .describe(`Poll interval in milliseconds (default ${DEFAULT_POLL_INTERVAL_MS}, min 500)`),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  async ({ id, ids, timeout_seconds, poll_interval_ms }) => {
+    try {
+      // ⛔ Пустой список id раньше означал бы «ждать нечего» и мгновенный
+      // `completed` — агент решал бы, что файл готов. Требуем хотя бы один id.
+      const wanted = [...new Set([...(ids ?? []), ...(id ? [id] : [])])];
+      if (wanted.length === 0) {
+        return failure(new Error("give id or ids"));
+      }
+      const timeoutMs =
+        Math.min(timeout_seconds ?? DEFAULT_WAIT_TIMEOUT_S, MAX_WAIT_TIMEOUT_S) * 1000;
+      const intervalMs = Math.max(poll_interval_ms ?? DEFAULT_POLL_INTERVAL_MS, 500);
+      const startedAt = Date.now();
+
+      /** Один снимок: запрошенные записи в порядке `wanted`. */
+      const snapshot = async () => {
+        // Демон отдаёт историю страницей (limit ≤ 10_000): маленькая страница
+        // потеряла бы старый id, и ожидание молча висело бы до таймаута.
+        const body = (await api(`/api/downloads?limit=${ACTIVE_SCAN_LIMIT}`)) as {
+          downloads?: Json[];
+        };
+        const byId = new Map<string, Json>();
+        for (const row of body.downloads ?? []) {
+          const rowId = row.id ?? row.Id;
+          if (typeof rowId === "string") byId.set(rowId, row);
+        }
+        return wanted.map((id) => {
+          const row = byId.get(id);
+          const state = row ? stateOf(row) : "not_found";
+          return {
+            id,
+            state,
+            bytes_downloaded: Number(row?.bytes_downloaded ?? row?.BytesTransferred ?? 0),
+            expected_size: Number(row?.expected_size ?? row?.Size ?? row?.size ?? 0),
+            error: (row?.error ?? row?.ErrorMessage ?? null) as string | null,
+          };
+        });
+      };
+
+      let downloads = await snapshot();
+      // Терминальность проверяем и до первого сна: завершённая запись
+      // отвечает сразу, без искусственной паузы в один интервал.
+      while (!downloads.every((row) => isTerminalState(row.state))) {
+        const remaining = timeoutMs - (Date.now() - startedAt);
+        if (remaining <= 0) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
+        if (Date.now() - startedAt >= timeoutMs) break;
+        downloads = await snapshot();
+      }
+      const completed = downloads.every((row) => isTerminalState(row.state));
+      return success({
+        status: completed ? "completed" : "timeout",
+        elapsed_ms: Date.now() - startedAt,
+        downloads,
       });
     } catch (error) {
       return failure(error);
