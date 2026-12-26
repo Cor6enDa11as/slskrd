@@ -155,7 +155,7 @@ files it could not see while the daemon had already written them.
 - **Not exercised:** uploads endpoints (consumers do not call them), `POST /api/v0/searches`
   throttling under load, and multi-user concurrency.
 
-## aurral (2026-12-25, slskrd 0.12.1–0.12.2)
+## aurral (2026-12-25, slskrd 0.12.1–0.12.2; gaps revisited on 0.12.5)
 
 [aurral](https://github.com/lklynet/aurral) is a full music server (own library, Subsonic
 API, flows/playlists) that uses slskd as its downloader. Run: aurral image `:latest`
@@ -186,16 +186,19 @@ were exercised with the exact request bodies aurral builds (`buildSearchRequestB
 
 ### What aurral has to work around (all silent)
 
-| Missing route | Our answer | What aurral does |
-| --- | --- | --- |
-| `GET /api/v0/searches` (list searches) | **405** (route exists for `POST` only) | `listSearches()` returns `[]` |
-| `GET /api/v0/events` (server stream) | **404** | `getEvents()` returns empty |
-| `DELETE /api/v0/transfers/downloads/all/completed` | **404** | "clear completed" is a no-op |
-| `PUT /api/v0/shares` (managed shares) | **404** | only used in managed-slskd mode |
+Updated after 0.12.5 — three of the four gaps are closed:
 
-None of them stops aurral: it connects, searches, reads results and enqueues. They do mean
-"drop-in" is incomplete for anything that lists searches, subscribes to events or clears
-completed transfers through the API.
+| Missing route | Before 0.12.5 | Now | What aurral does |
+| --- | --- | --- | --- |
+| `GET /api/v0/searches` (list searches) | **405** | **200** — `Search[]` without `responses`, ordered by creation | receives the list instead of `[]` |
+| `GET /searches/{id}?includeResponses=true` | counts only | **200** with the `responses` array (also accepts `IncludeResponses`); default stays counts-only | no extra round-trip to `/responses` |
+| `DELETE /api/v0/transfers/downloads/all/completed` | **404** | **204** — clears terminal records only, files untouched unless `?files=true` (our extension) | "clear completed" works |
+| `GET /api/v0/events` (server stream) | **404** | **404** | `getEvents()` returns empty |
+| `PUT /api/v0/shares` (managed shares) | **404** | **404** | only used in managed-slskd mode |
+
+What is left does not stop aurral: it connects, searches, reads results, enqueues and clears
+completed transfers. A real event stream is the one thing it cannot get from us — that is the
+P3 "single broadcast channel + `/api/events`" item in `ROADMAP.md`, not a compatibility bug.
 
 ### Notes
 
