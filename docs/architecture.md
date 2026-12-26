@@ -74,6 +74,15 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
   `Completed, Succeeded` with all **17,107,282 bytes**. State and `.part` survived intact,
   `degraded` stayed `false`, and the sidecars (`.soulseek-<hash>.resume`, `.lock`) were
   reused. Evidence: `/root/work/evidence/kill-mid-download.json` on the host that ran it.
+
+  A second live run covered the **paused** case with `max_active_downloads = 1`: one transfer was
+  paused at **4,276,000 bytes**, another was mid-flight at **18,771,256**, then `SIGKILL`. After the
+  restart the paused record was still `Paused` with exactly the same byte count, and the running
+  one continued to **23,040,032 bytes** — past its pre-kill offset, not from zero — before ending
+  `Completed, Errored` on the peer side. No panics, `state.json` intact (151 records). The
+  queued/paused/running trio *after a kill* is also pinned by `tests/resume_after_kill.rs`, so the
+  live run is about real offsets, not about record shapes.
+  Evidence: `/root/work/evidence/restart-trio.json`.
 - A **write error** on the transfer path never escalates to a daemon failure: the transfer is
   marked `Completed, Errored` with `phase: failed` and the OS error in plain words, the journal
   records `download.failed` with `reason_code: "disk"`, and state keeps the rest of the history.
