@@ -3,6 +3,22 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.10
+
+Third review round (full admission path: `start_download_claimed`, `pump_queue`, state primitives).
+
+- Re-enqueuing a paused download resumes it. `paused` is in the reuse set, but `pause` had already
+  taken the record off the queue and released its slot, so the repeat request answered 202/201 with
+  an id that could never progress — the client polled `paused` forever.
+- A resumed record adopts `destination`/`batch_id`/`attribs` from the request that resumed it,
+  filling only the empty fields. Without this, a repeat with a batch downloaded into the default
+  directory while the client waited for its staging folder.
+- Whitespace normalisation moved from the engine into the reuse-key comparison. Trimming the peer
+  path in the engine broke the vendor key (`get_all_downloads`/`resume_download`/`remove_download`)
+  for a real filename with a trailing space, which would silently drop a live paused watcher.
+- `GET /api/v0/transfers/downloads/{user}/{id}` is scoped to the user in the path. Previously one
+  id was enough to get another peer's transfer with 200, where slskd answers 404.
+
 ## 0.12.9
 
 Findings from an external review of 0.12.6-0.12.8, verified against the code and against
