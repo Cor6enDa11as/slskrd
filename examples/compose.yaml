@@ -7,13 +7,18 @@
 #
 # The API is published on host loopback only; put a reverse proxy in front
 # if it must be reachable from other machines.
+#
+# Every value the smoke test needs to move is overridable from the environment
+# (or .env), with the documented defaults unchanged:
+#   SLSKRD_BUILD_CONTEXT, SLSKRD_IMAGE, SLSKRD_RESTART, SLSKRD_HTTP_PORT,
+#   SLSKRD_CONFIG_FILE, SLSKRD_MUSIC_DIR.
 services:
   slskrd:
     build:
-      context: ..
+      context: ${SLSKRD_BUILD_CONTEXT:-..}
       dockerfile: Dockerfile
-    image: slskrd:local
-    restart: unless-stopped
+    image: ${SLSKRD_IMAGE:-slskrd:local}
+    restart: ${SLSKRD_RESTART:-unless-stopped}
     # Guard rails: memory is the real ceiling (measured: 15.5 MB at a 361-thread
     # peak, so 256m is a stop-cran with 16x head room). pids_limit is a floor,
     # not tuning — one thread per peer connection means a tight value makes
@@ -22,12 +27,12 @@ services:
     memswap_limit: 320m
     pids_limit: 4096
     ports:
-      - "127.0.0.1:5030:5030"
+      - "127.0.0.1:${SLSKRD_HTTP_PORT:-5030}:5030"
     environment:
       SLSKRD_PASSWORD: ${SLSKRD_PASSWORD:?set SLSKRD_PASSWORD in .env}
       SLSKRD_API_TOKEN: ${SLSKRD_API_TOKEN:-}
     volumes:
-      - ./slskrd.toml:/etc/slskrd/slskrd.toml:ro
+      - ${SLSKRD_CONFIG_FILE:-./slskrd.toml}:/etc/slskrd/slskrd.toml:ro
       - slskrd-state:/var/lib/slskrd
       - slskrd-downloads:/srv/slskrd/downloads
       # Share a host music folder read-only (adjust or drop):
