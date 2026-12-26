@@ -123,6 +123,7 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 | POST | `/api/v0/transfers/downloads/batches` | order a batch (`{id, files}`) — allowed for `read_only` |
 | POST | `/api/v0/transfers/downloads/{user}` | order files from one peer — slskd body is a bare `[{filename,size}]`; answers `201 {enqueued, failed}`; allowed for `read_only` |
 | GET | `/api/v0/transfers/downloads/{user}` | one peer's downloads as `{username, directories:[{directory, fileCount, files}]}` (`404` if none) |
+| DELETE | `/api/v0/transfers/downloads/all/completed` | slskd "clear completed": `204`, removes only terminal records (`succeeded`/`failed`/`cancelled`); active ones and files stay — `?files=true` is our extension that also deletes `download_dir/<id>` |
 | GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |

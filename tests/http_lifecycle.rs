@@ -1753,5 +1753,117 @@ mod engine {
 
             engine.shutdown().await.unwrap();
         }
+
+        /// `DELETE /api/v0/transfers/downloads/all/completed` — ручка slskd
+        /// «очистить завершённые» (`ClearCompletedDownloads`: без параметров,
+        /// `204`, внутри `Remove(...)` = soft delete записи). Наша очистка
+        /// снимает ТОЛЬКО терминальные записи, активную не трогает, а файлы на
+        /// диске остаются: без явного `?files=true` ничего не удаляется.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn v0_clear_completed_removes_only_terminal_records_and_keeps_files() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let key = "clear-completed-key-0123456789";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(key.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |method: &'static str, uri: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("x-api-key", key)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            // Три терминальных записи и одна активная. Сеть не участвует:
+            // записи кладём прямо в состояние.
+            for (id, status) in [
+                ("done-dl", "succeeded"),
+                ("dead-dl", "failed"),
+                ("stopped-dl", "cancelled"),
+                ("live-dl", "running"),
+            ] {
+                f.state
+                    .begin_or_reuse(id.into(), "clear-peer", &format!("Music/{id}.flac"), 8);
+                f.state
+                    .update_download(id, |record| record.status = status.into());
+            }
+            // «Скачанное» в download_dir: очистка записей не имеет права его снести.
+            let mut staged = Vec::new();
+            for id in ["done-dl", "dead-dl", "stopped-dl"] {
+                let dir = std::path::Path::new(&f.config.download_dir).join(id);
+                std::fs::create_dir_all(&dir).unwrap();
+                let file = dir.join("track.flac");
+                std::fs::write(&file, b"flac").unwrap();
+                staged.push(file);
+            }
+
+            let response = call("DELETE", "/api/v0/transfers/downloads/all/completed").await;
+            assert_eq!(response.status(), 204, "slskd отвечает NoContent");
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(bytes.is_empty(), "204 — без тела");
+
+            let ids: Vec<String> = f
+                .state
+                .downloads()
+                .into_iter()
+                .map(|record| record.id)
+                .collect();
+            for gone in ["done-dl", "dead-dl", "stopped-dl"] {
+                assert!(
+                    !ids.iter().any(|id| id == gone),
+                    "терминальная запись {gone} должна быть снята: {ids:?}"
+                );
+            }
+            assert!(
+                ids.iter().any(|id| id == "live-dl"),
+                "активная запись обязана остаться: {ids:?}"
+            );
+            for file in &staged {
+                assert!(
+                    file.exists(),
+                    "без явного files=true файл {} удалять нельзя",
+                    file.display()
+                );
+            }
+
+            // Повтор на пустом наборе — снова 204, как NoContent у slskd.
+            let response = call("DELETE", "/api/v0/transfers/downloads/all/completed").await;
+            assert_eq!(response.status(), 204);
+
+            // Без ключа — 401: ручка живёт за теми же воротами.
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("DELETE")
+                        .uri("/api/v0/transfers/downloads/all/completed")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+
+            engine.shutdown().await.unwrap();
+        }
     }
 }
