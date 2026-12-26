@@ -258,3 +258,27 @@ fn adopted_reuse_metadata_fills_only_empty_fields() {
     assert_eq!(record.destination.as_deref(), Some("/staging/x"));
     assert_eq!(record.batch_id.as_deref(), Some("batch-1"));
 }
+
+/// ⛔ Отказ старта передачи через `fail_start` не затирает `cancelled`:
+/// отмена — терминальный статус пользователя, а не «провал пира», и она не
+/// должна ни уходить в вебхуки как failure, ни становиться retryable.
+#[test]
+fn fail_start_does_not_overwrite_a_cancelled_record() {
+    let state = State::default();
+    let store = Store::new(&std::env::temp_dir().join("slskrd-fail-start-cancelled"));
+    queued(&state);
+    assert!(
+        state
+            .cancel_and_dequeue("id", "пользователь отменил".into())
+            .0
+            == crate::state::CancelOutcome::Cancelled
+    );
+    fail_start(
+        &state,
+        &store,
+        "id",
+        "не удалось начать передачу: peer offline",
+    );
+    let record = state.download("id").expect("запись на месте");
+    assert_eq!(record.status, "cancelled", "отмена остаётся отменой");
+}
