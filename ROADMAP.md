@@ -72,11 +72,12 @@
   `POST /transfers/downloads/{user}` → 201, трекинг по id → 200, ошибок сверки нет.
   Живой прогон вскрыл и закрыл три дефекта: таймаут `directory` (#114), 405 на per-user
   enqueue (#109), удвоение пути в `files[].filename` (#118). Детали — `docs/compat-matrix.md`.
-  **Прогон aurral (25.12, 0.12.1–0.12.2):** 12 из 12 нужных маршрутов отвечают 200/201/204;
-  не хватает четырёх, которые aurral молча обходит — `GET /api/v0/searches` (405),
-  `GET /api/v0/events` (404), `DELETE /transfers/downloads/all/completed` (404),
-  `PUT /api/v0/shares` (404); `GET /searches/{id}?includeResponses=true` не вкладывает
-  `responses`. Подробности — `docs/compat-matrix.md`.
+  **Прогон aurral (25.12, 0.12.1–0.12.2):** 12 из 12 нужных маршрутов отвечали 200/201/204.
+  **Закрыто в 0.12.5:** `GET /api/v0/searches` (было 405), `includeResponses=true`
+  (camelCase и PascalCase), `DELETE /transfers/downloads/all/completed` (204, файлы только по
+  `?files=true`). Остались два, которые aurral обходит молча и без вреда: `GET /api/v0/events`
+  (это P3 — общий поток событий) и `PUT /api/v0/shares` (managed-режим, вне скоупа).
+  Подробности — `docs/compat-matrix.md`.
 - ✅ **Снять O(n²)**: `put_download` пересчитывает семейство ретраев по обратному индексу рёбер
   (`RetryIndex`), а не проходом по всей истории: 10 000 записей = 95 мс (9.5 µs/запись, от длины истории
   не зависит), было 4000 = 20.8 с. Гейт в CI — `tests/queue_budget.rs` (стоимость записи не растёт;
