@@ -175,6 +175,24 @@ jobs:
       - name: Check spec against axum routes
         run: python3 scripts/openapi-drift.py
 
+  compose:
+    name: Compose smoke
+    runs-on: ubuntu-24.04
+    # Доминирует сборка образа (release, 134 крейта). Смоук проверяет
+    # обещанный контейнерный путь, а не только `cargo build`.
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      # Одна команда: build образа из репозиторного Dockerfile, контракт
+      # образа, offline-путь `reset-password` и документированный отказ без
+      # сессии Soulseek (exit 3, state.json на месте, без restart-петли).
+      # Полный список инвариантов — в шапке scripts/compose-smoke.sh.
+      - name: Run compose smoke
+        run: bash scripts/compose-smoke.sh
+
   audit:
     name: cargo audit
     runs-on: ubuntu-24.04

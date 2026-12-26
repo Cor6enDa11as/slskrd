@@ -71,6 +71,27 @@ Soulbeet работает с slskrd без изменений: `SLSKD_URL=http:/
 `SLSKD_API_KEY=<api_token>`, а `v0_download_dir` указывает на тот же каталог, который
 Soulbeet монтирует как `DOWNLOAD_PATH`. Готовый стек — `examples/compose.soulbeet.yaml`.
 
+## Container smoke test (one command)
+
+```bash
+bash scripts/compose-smoke.sh    # needs docker + compose v2; ~5 min on a 4-core runner
+```
+
+It proves the container path this README promises, not just that `cargo build`
+works: the image builds from the repository `Dockerfile`, runs as the
+unprivileged `slskrd` user (uid 10001) and keeps its `/healthz` healthcheck;
+`slskrd reset-password` works inside the container against the mounted config
+and writes a `0600` `web_auth.json` into the state volume; and
+`docker compose -f examples/compose.yaml up` with `restart: no` reaches the
+documented failure mode without a Soulseek session — exit code 3, `движок не
+стартовал` in the log, `state.json` already persisted, no restart loop. The run
+gets its own project name, port and volumes, and a `trap` removes all of it.
+
+Not covered, honestly: `/api/status`, `/api/metrics`, `/` and the rest of the
+HTTP API. The daemon binds HTTP only after a successful Soulseek login
+(`src/main.rs`), so those need real credentials and stay with the Rust test
+suite. The same script runs in CI as the `Compose smoke` job.
+
 ## Документация
 
 - [Руководство администратора](docs/admin-guide.md) · [по-русски](docs/admin-guide.ru.md)
@@ -102,7 +123,7 @@ cargo test --all-targets --locked
 ```
 
 CI: `Rust checks` (fmt, clippy `-D warnings`, тесты, release-сборка), `MSRV 1.91`,
-`MCP adapter checks`, `cargo audit`.
+`MCP adapter checks`, `cargo audit`, `Compose smoke` (контейнерный путь одной командой).
 
 ## Лицензия
 
