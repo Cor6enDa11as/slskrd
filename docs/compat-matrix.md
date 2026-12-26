@@ -147,7 +147,8 @@ files it could not see while the daemon had already written them.
 
 ## Limitations of this run
 
-- **One consumer.** soularr only. Tubifarry (Lidarr plugin) and `aurral` are not covered yet.
+- **Three consumers, all exercised.** soularr end-to-end (10/10 files, 0.12.4), aurral (12 routes,
+  gaps closed in 0.12.5), Tubifarry indexer in Lidarr (196 releases, 0.12.6).
 - **Rewrite shim for enqueue.** Ten of ten downloads completed through the batch route; the
   native per-user route failed with 405, so soularr as-is would not have finished them.
 - **File types.** The test album is MP3 — the run proves transport and staging, not the
@@ -207,40 +208,49 @@ P3 "single broadcast channel + `/api/events`" item in `ROADMAP.md`, not a compat
 - aurral sends `X-API-KEY`; `slskrd` accepts it (header names are case-insensitive and the
   gate reads `X-Api-Key`).
 
-## Tubifarry (2026-12-25, slskrd 0.12.2)
+## Tubifarry (2026-12-26, slskrd 0.12.6 — indexer path works)
 
 [Tubifarry](https://github.com/TypNull/Tubifarry) is a Lidarr plugin (C#, `2.4.0.1 develop`)
 that turns slskd into a Lidarr **indexer + download client** (`SlskdIndexer`,
 `SlskdDownloadManager`).
 
-What the run established:
+Run 1 (2026-12-25, 0.12.2) established that the plugin loads and that the indexer connection
+test passes; the album search itself was blocked by Lidarr's metadata backend
+(`api.lidarr.audio` → **403 Cloudflare**), so nothing behind the indexer was exercised.
 
-| Step | Result |
-| --- | --- |
-| Plugin package | releases ship `tubi-net8.zip` / `tubi-net10.zip`; unpacked into `/config/plugins/TypNull/Tubifarry/` |
-| Plugin loaded by Lidarr | **yes** — `GET /api/v1/plugin` lists `Tubifarry 2.4.0.1 (develop)` with its settings schema |
-| Indexer created via `POST /api/v1/indexer` | **201** — fields `baseUrl`, `apiKey`, `fileLimit`, `maximumPeerQueueLength`, `minimumPeerUploadSpeed`, `includeFileExtensions`, … |
-| Indexer connection test (`POST /api/v1/indexer/test`) | **200 `{}`** — Tubifarry reached `slskrd` |
-| Album search through Lidarr | **blocked by the environment**: Lidarr's own metadata backend `api.lidarr.audio` answers **403 (Cloudflare)**, so `POST /api/v1/release` fails with `503 SkyHookException` before Tubifarry's part |
+Runs 2 and 3 used a SQL fixture instead of the metadata backend (`/root/work/harness3/lidarr-fixture.sql`,
+one wanted album, tracks named like the real files, `Label`/`Country` as JSON arrays) and got
+all the way to a real interactive search:
 
-### JSON key case: slskd accepts PascalCase, `slskrd` does not
+| Step | 0.12.5 (before) | 0.12.6 (now) |
+| --- | --- | --- |
+| Plugin loaded, `GET /api/v1/plugin` | yes, `Tubifarry 2.4.0.1` | yes |
+| Indexer created, `POST /api/v1/indexer` | **201** | **201** |
+| Indexer test, `POST /api/v1/indexer/test` | **200** | **200** |
+| Search through `slskrd` | works: `searchCompleted`, `responseCount=81`, `fileCount=780` | works |
+| `GET /api/v0/searches/{id}?includeResponses=True` (what the parser calls) | **400** — `serde`'s `bool` only accepts lowercase, Tubifarry sends `True` | **200** with the `responses` array |
+| **`GET /api/v1/release?artistId=1&albumId=1`** | **200, 0 releases** — `SlskdIndexerParser` throws `NullReferenceException` on the missing array | **200, 196 releases in 4m18s** |
 
-Verified by hand against the daemon (0.12.2):
+Sample releases returned on 0.12.6 (title carries the peer, size matches the album):
 
-| Body | `slskrd` answer |
-| --- | --- |
-| `{"searchText":"…"}` | **201** |
-| `{"SearchText":"…"}` | **400** `searchText обязателен` |
-| `{"Filename":"…","Size":42}` (bare array) | **400** deserialization error |
+```
+Radiohead - OK Computer d (1997) [FLAC 16bit/44.1kHz] [👤 no4vick_2 ]   guid=1_Slskd-no4vick_2-…   size=373369421
+Radiohead - OK Computer 01 (1997) [FLAC 16bit/44.1kHz] [👤 helper3797 ]                             size=212969867
+```
 
-slskd runs on ASP.NET Core, whose JSON binder is **case-insensitive** by default, so a .NET
-consumer (Tubifarry is one) may send `PascalCase` and still be served. For `slskrd` every such
-POST fails. Fix direction: normalise request keys case-insensitively (lowercase the first
-letter, recursively) for `/api/v0` bodies, and keep the camelCase form working.
+So the **indexer half of Tubifarry is proven**: Lidarr searches through `slskrd` and parses the
+results into releases. Two defects were found and fixed along the way — PascalCase JSON bodies
+(0.12.4) and the case-sensitive `includeResponses` query flag (0.12.6); without the second one
+the parser never saw a single response.
+
+**Environment note:** `slskrd` listens on `127.0.0.1:5030` only, so Lidarr had to run with
+`network_mode: host` to reach it — a deployment detail, not an API one.
 
 ### Not verified
 
-- A full search→download cycle through Tubifarry: needs Lidarr metadata (403) or a
-  fixture-seeded library, plus a real Lidarr release-selection run.
-- Its download-client path (`SlskdDownloadManager`) — it is only reached after an indexer
-  search returns a release.
+- The download-client half (`SlskdDownloadManager`): Lidarr refuses to create the client
+  (`POST /api/v1/downloadclient` → **400** `requires element of type Object, but target element
+  has type String`) and a grab answers `500 SoulseekDownloadProtocol Download client isn't
+  configured yet`. That is Lidarr/Tubifarry's own configuration surface, not a `slskd` route —
+  the transfers path itself is already proven by the soularr runs.
+
