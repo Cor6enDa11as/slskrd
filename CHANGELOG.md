@@ -3,6 +3,16 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.7
+
+- `GET /api/v0/events?offset&limit` — the slskd event log: an `EventRecord` array
+  (`{timestamp, type, data, id}`, `data` is a JSON *string*) plus `X-Total-Count` with the total
+  number of records; `offset < 0` and `limit <= 0` answer `400`. `GET /api/events` exposes the
+  same log in our own API for agents. This was the last route aurral silently skipped.
+- The log is a 1000-record ring inside `State` (not a process global) so several engines can
+  live in one test binary without sharing counters. Published events: `DownloadFileComplete`
+  (`succeeded`/`failed`) and `SoulseekClientConnected`/`Disconnected`.
+
 ## 0.12.6
 
 - `GET /api/v0/searches/{id}?includeResponses=True` no longer answers `400`: the flag is parsed
