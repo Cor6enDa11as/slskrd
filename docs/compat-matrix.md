@@ -194,12 +194,13 @@ Updated after 0.12.5 — three of the four gaps are closed:
 | `GET /api/v0/searches` (list searches) | **405** | **200** — `Search[]` without `responses`, ordered by creation | receives the list instead of `[]` |
 | `GET /searches/{id}?includeResponses=true` | counts only | **200** with the `responses` array (also accepts `IncludeResponses`); default stays counts-only | no extra round-trip to `/responses` |
 | `DELETE /api/v0/transfers/downloads/all/completed` | **404** | **204** — clears terminal records only, files untouched unless `?files=true` (our extension) | "clear completed" works |
-| `GET /api/v0/events` (server stream) | **404** | **404** | `getEvents()` returns empty |
+| `GET /api/v0/events` (event log) | **404** | **200** — `EventRecord[]` (0.12.7), `X-Total-Count`, `offset`/`limit`; `data` is a JSON string | `getEvents()` gets real records |
 | `PUT /api/v0/shares` (managed shares) | **404** | **404** | only used in managed-slskd mode |
 
-What is left does not stop aurral: it connects, searches, reads results, enqueues and clears
-completed transfers. A real event stream is the one thing it cannot get from us — that is the
-P3 "single broadcast channel + `/api/events`" item in `ROADMAP.md`, not a compatibility bug.
+That was the last functional gap: since 0.12.7 aurral connects, searches, reads results and
+their responses, enqueues, clears completed transfers **and reads the event log**. The only
+route still absent is `PUT /api/v0/shares`, which aurral uses only in managed-slskd mode
+(out of scope: we do not manage other people's shares).
 
 ### Notes
 
