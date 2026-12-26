@@ -14,6 +14,8 @@ mod api;
 mod audio;
 #[path = "../src/config.rs"]
 pub mod config;
+#[path = "../src/events.rs"]
+pub mod events;
 #[path = "../src/partial_identity.rs"]
 pub mod partial_identity;
 #[path = "../src/slskd_dest.rs"]
@@ -2090,6 +2092,119 @@ mod engine {
                 .await
                 .unwrap();
             assert_eq!(response.status(), 401);
+
+            engine.shutdown().await.unwrap();
+        }
+        /// `GET /api/v0/events` — форма slskd: массив `EventRecord`, общее число
+        /// записей в `X-Total-Count`, `offset < 0` и `limit <= 0` → 400; и та же
+        /// форма в нашем `/api/events`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_events_returns_slskd_records_with_total_count() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("events-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |uri: &'static str| {
+                let app = app.clone();
+                async move {
+                    let response = app
+                        .oneshot(
+                            Request::builder()
+                                .uri(uri)
+                                .header("x-api-key", "events-key-0123456789")
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    let total = response
+                        .headers()
+                        .get("x-total-count")
+                        .map(|value| value.to_str().unwrap().to_owned());
+                    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                        .await
+                        .unwrap();
+                    (status, total, bytes)
+                }
+            };
+
+            // Журнал у каждого движка свой (`State::events`), поэтому порядок
+            // тестов в бинаре на него не влияет — чистить нечего.
+            // Пустой журнал — `[]` и ноль в заголовке, а не ошибка.
+            let (status, total, bytes) = call("/api/v0/events").await;
+            assert_eq!(status, 200);
+            assert_eq!(total.as_deref(), Some("0"), "X-Total-Count — общее число");
+            assert_eq!(
+                serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap(),
+                Vec::<serde_json::Value>::new()
+            );
+
+            // Событие кладём ровно так, как это делает движок.
+            engine.state.events.push(crate::events::EventRecord::new(
+                "DownloadFileComplete",
+                serde_json::json!({
+                    "username": "peer",
+                    "filename": "Music/a.flac",
+                    "size": 8,
+                    "state": "succeeded",
+                }),
+            ));
+            engine.state.events.push(crate::events::EventRecord::new(
+                "SoulseekClientDisconnected",
+                serde_json::json!({ "message": "сессия потеряна" }),
+            ));
+
+            let (status, total, bytes) = call("/api/v0/events?offset=0&limit=1").await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                total.as_deref(),
+                Some("2"),
+                "заголовок — не размер страницы"
+            );
+            let page: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page.len(), 1, "limit режет страницу");
+            assert_eq!(page[0]["type"], "DownloadFileComplete");
+            assert!(page[0]["timestamp"].as_str().unwrap().ends_with('Z'));
+            assert!(page[0]["id"].is_string());
+            // `data` — строка с JSON, как `JsonNode.ToJsonString()` в slskd.
+            let data = page[0]["data"].as_str().expect("data — строка, не объект");
+            let data: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(data["username"], "peer");
+            assert_eq!(data["filename"], "Music/a.flac");
+            assert_eq!(data["state"], "succeeded");
+
+            // offset сдвигает начало журнала: вторая запись — разрыв сессии.
+            let (status, total, bytes) = call("/api/v0/events?offset=1&limit=10").await;
+            assert_eq!(status, 200);
+            assert_eq!(total.as_deref(), Some("2"));
+            let page: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page.len(), 1);
+            assert_eq!(page[0]["type"], "SoulseekClientDisconnected");
+
+            // Границы как у slskd: offset < 0 и limit <= 0 — 400.
+            let (status, total, _) = call("/api/v0/events?offset=-1").await;
+            assert_eq!(status, 400, "offset < 0");
+            assert_eq!(total, None);
+            let (status, _, _) = call("/api/v0/events?limit=0").await;
+            assert_eq!(status, 400, "limit <= 0");
+
+            // Наш собственный `/api/events` — та же форма и тот же журнал.
+            let (status, total, bytes) = call("/api/events?offset=0&limit=100").await;
+            assert_eq!(status, 200);
+            assert_eq!(total.as_deref(), Some("2"));
+            let page: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(page.len(), 2);
+            assert_eq!(page[1]["type"], "SoulseekClientDisconnected");
 
             engine.shutdown().await.unwrap();
         }

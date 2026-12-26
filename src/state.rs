@@ -615,6 +615,11 @@ pub struct State {
     /// Журнал доставок webhook'ов и счётчики: отдельный Arc, чтобы поток
     /// доставки не брал мьютекс всего состояния.
     pub webhooks: std::sync::Arc<WebhookJournal>,
+    /// Журнал событий процесса (`GET /api/v0/events`). Лежит в `State`, а не в
+    /// глобальной статике: тесты гоняют несколько движков в одном процессе, и
+    /// общий журнал делал бы проверки «сколько событий» зависимыми от порядка
+    /// тестов — ровно тот флейк, который мы уже лечили в `session_recovery`.
+    pub events: std::sync::Arc<crate::events::EventLog>,
 }
 
 // Only the retained records are indexed. Missing ancestors contribute IDs, not
@@ -1465,6 +1470,7 @@ impl Default for State {
             max_active: std::sync::atomic::AtomicUsize::new(3),
             session_drops: std::sync::atomic::AtomicU64::new(0),
             webhooks: std::sync::Arc::new(WebhookJournal::default()),
+            events: std::sync::Arc::new(crate::events::EventLog::default()),
         }
     }
 }

@@ -56,6 +56,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | GET | `/api/diagnostics` | failures by code, recent failures, top failing peers, search/session/persistence detail |
 | GET | `/api/metrics` | Prometheus text format |
 | GET | `/api/webhooks` | configured endpoints and outcomes, delivery attempts, receiver token flag, last deliveries (URL, outcome, HTTP code, attempts, time) and process counters |
+| GET | `/api/events` | event log page (`?offset=0&limit=100`), same shape as `/api/v0/events` |
 | GET | `/api/config` | effective non-secret configuration |
 
 ## Downloads and queue
@@ -115,6 +116,7 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 | GET | `/api/v0/application` | version and server info |
 | GET | `/api/v0/application/version` | bare JSON string, as slskd: the `/api/v0` shape version (≥ `0.22.3`, so `slskd_api`/soularr picks the list branch); own slskrd version stays in `/api/v0/application` |
 | GET | `/api/v0/options` | options object |
+| GET | `/api/v0/events` | event log as slskd `EventRecord[]`: `?offset=0&limit=100`, total records in the `X-Total-Count` header, `400` when `offset < 0` or `limit <= 0` |
 | GET | `/api/v0/files/downloads/directories` | staging directories under `v0_download_dir` |
 | POST | `/api/v0/searches` | `{id, searchText}` → create search |
 | GET | `/api/v0/searches` | all searches as slskd `Search[]` (`id, searchText, state, fileCount, responseCount, createdAt, startedAt, endedAt, isComplete`); no `responses` — as slskd's `ListAsync` (`WithoutResponses()`) |
@@ -132,6 +134,25 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 
 Batched files land in `<v0_download_dir>/<destination>/<basename>`, so the client mounts
 `v0_download_dir` as its `DOWNLOAD_PATH` (see `examples/compose.soulbeet.yaml`).
+
+### Events (`/api/v0/events`)
+
+One `EventRecord` per line of the log, exactly as slskd serializes it
+(`src/slskd/Events/Types/EventRecord.cs`):
+
+```json
+{"timestamp":"2026-12-26T10:11:12.345Z","type":"DownloadFileComplete",
+ "data":"{\"username\":\"peer\",\"filename\":\"Music/a.flac\",\"size\":8388608,\"state\":\"succeeded\"}",
+ "id":"0d0f4c1e-6f5e-4b0f-9d7e-5c3b2a1f0e9d"}
+```
+
+`data` is a **JSON string**, not a nested object: slskd stores `JsonNode.ToJsonString()` and
+clients parse it a second time. Service fields (`id`, `timestamp`, `type`, `data`) are stripped
+from the body, keys inside `data` are camelCase. Types currently published:
+`DownloadFileComplete` (file reached `succeeded` or `failed`; `state` carries which) and
+`SoulseekClientDisconnected` / `SoulseekClientConnected` (session lost / restored, with
+`message`). The journal is process-wide and bounded: a 1000-record ring, oldest evicted first,
+so `X-Total-Count` never exceeds 1000 and the daemon's memory does not grow with uptime.
 
 ## Error codes
 

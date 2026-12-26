@@ -20,6 +20,7 @@ compile_error!(
 pub mod audio;
 pub mod config;
 pub mod engine;
+pub mod events;
 pub mod partial_identity;
 pub mod slskd_dest;
 pub mod state;

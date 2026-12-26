@@ -500,6 +500,7 @@ pub fn router(
         .route("/api/stats", get(stats))
         .route("/api/mcp/calls", get(api_mcp_calls).post(api_mcp_call))
         .route("/api/webhooks", get(api_webhooks))
+        .route("/api/events", get(events))
         .route("/api/diagnostics", get(api_diagnostics))
         .route("/api/config", get(config))
         .route("/api/downloads", get(list_downloads).post(add_download))
@@ -540,6 +541,7 @@ pub fn router(
         .route("/api/v0/application", get(v0_application))
         .route("/api/v0/application/version", get(v0_application_version))
         .route("/api/v0/options", get(v0_options))
+        .route("/api/v0/events", get(v0_events))
         .route("/api/v0/files/downloads/directories", get(v0_directories))
         .route(
             "/api/v0/searches",
@@ -3964,6 +3966,69 @@ async fn v0_options(State(state): State<ApiState>, headers: HeaderMap) -> Respon
         },
     }))
     .into_response()
+}
+
+/// Общие параметры страницы журнала событий: `?offset=0&limit=100` как у slskd.
+/// `offset` — число записей от начала; `limit` — размер страницы.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct EventsQuery {
+    #[serde(default)]
+    offset: i64,
+    #[serde(default = "default_events_limit")]
+    limit: u32,
+}
+
+fn default_events_limit() -> u32 {
+    100
+}
+
+/// `GET /api/events` — журнал событий процесса в нашей части API (агенты
+/// ходят сюда, а не в slskd-совместимый слой). Форма ответа и проверки ровно
+/// те же, что у `/api/v0/events`.
+async fn events(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    events_response(&state, &headers, &query)
+}
+
+/// `GET /api/v0/events` — slskd-совместимая ручка
+/// (`src/slskd/Events/API/EventsController.cs`, `GetEvents`): 200 + массив
+/// `EventRecord`, общее число записей в заголовке `X-Total-Count`;
+/// `offset < 0` и `limit <= 0` — 400.
+async fn v0_events(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    events_response(&state, &headers, &query)
+}
+
+fn events_response(state: &ApiState, headers: &HeaderMap, query: &EventsQuery) -> Response {
+    if !authorized(state, headers) {
+        return unauthorized();
+    }
+    if query.offset < 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Offset must be greater than or equal to zero",
+        )
+            .into_response();
+    }
+    if query.limit == 0 {
+        return (StatusCode::BAD_REQUEST, "Limit must be greater than zero").into_response();
+    }
+    let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
+    let page = state.engine.events_page(offset, query.limit as usize);
+    let total = state.engine.events_count();
+    let mut response = Json(json!(page)).into_response();
+    // ⛔ Заголовок — ОБЩЕЕ число записей, не размер страницы: по нему клиент
+    // (и aurral, и агент) решает, есть ли ещё страницы.
+    if let Ok(value) = HeaderValue::from_str(&total.to_string()) {
+        response.headers_mut().insert("x-total-count", value);
+    }
+    response
 }
 
 #[derive(Debug, serde::Deserialize)]
