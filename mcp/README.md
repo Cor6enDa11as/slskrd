@@ -9,9 +9,10 @@ download files without implementing the protocol or polling logic.
 
 ## Tools
 
-`slskrd_search`, `slskrd_fetch`, `slskrd_download_status`, `slskrd_downloads`,
-`slskrd_cancel`, `slskrd_user_folders`, `slskrd_folder_contents`, `slskrd_peers` and
-`slskrd_stats` cover the normal agent loop. The remaining tools are for finer control.
+`slskrd_search`, `slskrd_fetch`, `slskrd_download_status`, `slskrd_wait_for_download`,
+`slskrd_downloads`, `slskrd_cancel`, `slskrd_user_folders`, `slskrd_folder_contents`,
+`slskrd_peers` and `slskrd_stats` cover the normal agent loop. The remaining tools are for
+finer control.
 
 ### Search and download
 
@@ -22,6 +23,7 @@ download files without implementing the protocol or polling logic.
 | `slskrd_fetch` | Find **and** download in one call; waits, or returns an id to poll |
 | `slskrd_download` | Download a specific peer/path you picked yourself (pass `size` too when you have it) |
 | `slskrd_download_status` | State, bytes, percentage, error for one download |
+| `slskrd_wait_for_download` | Block until `id`/`ids` finish (or `timeout_seconds`): `status: completed` or `timeout` with current states |
 | `slskrd_downloads` | Recent downloads, optionally only the active ones |
 | `slskrd_cancel` | Cancel a queued or running download |
 | `slskrd_retry` | Re-run a failed download by searching again and picking a different peer |
