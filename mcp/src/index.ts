@@ -23,9 +23,34 @@ import { z } from "zod";
 const env = process.env;
 const BASE = (env.SLSKRD_URL ?? "http://127.0.0.1:5030").replace(/\/+$/, "");
 const TOKEN = env.SLSKRD_API_TOKEN ?? "";
-/** Худший случай подбора в `/api/fetch` (секунды): 3 кандидата, по 15 с +
- *  один поиск 15 с. Выходит 60; запас держим на стороне вызова. */
-const WORST_CASE_PICK_SECONDS = 60;
+/** Таймаут одного быстрого `api()`-вызова к демону. */
+const DEFAULT_CALL_TIMEOUT_MS = 60_000;
+/** Верхняя граница окна поиска, которое адаптер готов ждать.
+ *
+ * `search_timeout_seconds` демона не ограничен сверху (`src/config.rs`), а в
+ * `/api/stats` его нет, читать конфиг адаптер не может — поэтому берём его из
+ * окружения (`SLSKRD_SEARCH_TIMEOUT_SECONDS`, дефолт — заводские 15 с демона) и
+ * ЖЁСТКО режем до `MAX_SEARCH_WINDOW_S`. При окне 120 с 60-секундный `api()`
+ * рвал соединение: поиск доигрывался в пустоту, живой SSE-поиск отменялся, а
+ * `/api/fetch` успевал создать загрузку — id терялся и передача шла «в никуда».
+ */
+const MAX_SEARCH_WINDOW_S = 60;
+const SEARCH_WINDOW_S = (() => {
+  const raw = Number(env.SLSKRD_SEARCH_TIMEOUT_SECONDS ?? 15);
+  if (!Number.isFinite(raw) || raw < 1) return 15;
+  return Math.min(Math.round(raw), MAX_SEARCH_WINDOW_S);
+})();
+/** Бюджет запроса, который ждёт поиск: окно + запас на очередь движка
+ * (поиск ставится в общую очередь, поэтому дефолтные 15 с могут стать
+ * «15 с + ожидание»). Ниже прежних 60 с не опускаем. */
+const SEARCH_CALL_TIMEOUT_MS = Math.max(
+  DEFAULT_CALL_TIMEOUT_MS,
+  SEARCH_WINDOW_S * 1000 + 30_000,
+);
+/** Худший случай подбора в `/api/fetch` (секунды): один поиск
+ * (`SEARCH_WINDOW_S`) + до трёх кандидатов по 15 с ожидания старта передачи.
+ * При заводских 15 с выходит 60 — прежняя константа. */
+const WORST_CASE_PICK_SECONDS = SEARCH_WINDOW_S + 45;
 /** Сколько кандидатов отдавать, если агент не просил иначе. */
 const DEFAULT_SEARCH_LIMIT = 10;
 /** Потолок демона: `MAX_SEARCH_LIMIT` в его коде. */
@@ -82,7 +107,7 @@ function requireDownloadId(body: unknown): string {
 async function api<T = Json>(
   path: string,
   init: RequestInit = {},
-  timeoutMs = 60_000,
+  timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -100,24 +125,31 @@ async function api<T = Json>(
     });
     const text = await response.text();
     let body: unknown;
+    let parsed = false;
     try {
       body = JSON.parse(text);
+      parsed = true;
     } catch {
-      // ⛔ Не-JSON при 2xx раньше уезжал агенту как {ok: true, error: "<html>"}
-      // — типичный случай «SLSKRD_URL указывает на чужой сервис». Молчаливый
-      // успех здесь дороже ошибки. Найдено ревью Claude.
-      throw Object.assign(new Error(`не JSON в ответе ${path}: ${text.slice(0, 200)}`), {
-        code: "bad_response",
-        retryable: false,
-        status: response.status,
-      });
+      // Сырой текст не выбрасываем: ниже он станет причиной ошибки, если
+      // статус неуспешный, или поводом для `bad_response`, если успешный.
     }
     if (!response.ok) {
-      const detail = body as Json;
+      // ⛔ Раньше тело разбиралось ДО проверки статуса: text/plain-отказ axum
+      // (`422 Failed to deserialize the JSON body into the target type`, пустой
+      // 404 старого демона) объявлялся `bad_response` — «сервер сломан» вместо
+      // «неверный аргумент» / «демон устарел», и `status` с телом пропадали.
+      // Порядок теперь правильный: статус решает, тело только уточняет.
+      const detail: Json =
+        parsed && body !== null && typeof body === "object" && !Array.isArray(body)
+          ? (body as Json)
+          : { error: text.trim().slice(0, 300) || `HTTP ${response.status}` };
       // ⛔ `>= 500` не покрывает 429: демон (и любой посредник) отвечает так
       // при «одна операция за раз» — это временно, повтор после паузы
       // правильнее, чем смена стратегии. Найдено ревью Gemini.
       const { error: _error, code: _code, retryable: _retryable, ...rest } = detail;
+      // Не-JSON тело сохраняем целиком (в пределах разумного): в нём и лежит
+      // объяснение отказа.
+      if (!parsed) rest.raw = text.slice(0, 300);
       throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
         // ⛔ Общий `http_error` склеивал «неверный токен» (чинить конфиг),
         // «id не найден» (прекратить опрос) и «демон занят» (подождать) в один
@@ -130,6 +162,16 @@ async function api<T = Json>(
         detail: rest,
       });
     }
+    if (!parsed) {
+      // ⛔ Не-JSON при 2xx раньше уезжал агенту как {ok: true, error: "<html>"}
+      // — типичный случай «SLSKRD_URL указывает на чужой сервис». Молчаливый
+      // успех здесь дороже ошибки. Найдено ревью Claude.
+      throw Object.assign(new Error(`не JSON в ответе ${path}: ${text.slice(0, 200)}`), {
+        code: "bad_response",
+        retryable: false,
+        status: response.status,
+      });
+    }
     return body as T;
   } finally {
     clearTimeout(timer);
@@ -137,7 +179,7 @@ async function api<T = Json>(
 }
 
 /** Consume a live SSE search and return the final `done` payload plus update count. */
-async function streamSearch(path: string, timeoutMs = 60_000): Promise<Json> {
+async function streamSearch(path: string, timeoutMs = SEARCH_CALL_TIMEOUT_MS): Promise<Json> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -204,6 +246,19 @@ async function streamSearch(path: string, timeoutMs = 60_000): Promise<Json> {
   }
 }
 
+/** Сетевые причины отказа соединения, которые `undici` кладёт в `error.cause.code`. */
+const UNREACHABLE_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
 /** Uniform failure shape: what happened, whether to try again, what to do. */
 function failure(error: unknown) {
   const e = error as {
@@ -212,34 +267,55 @@ function failure(error: unknown) {
     retryable?: boolean;
     hint?: string;
     detail?: Record<string, unknown>;
+    name?: string;
+    status?: number;
+    cause?: { code?: string; message?: string };
   };
-  // ⛔ `AbortError` приходит с ЧИСЛОВЫМ code (20) от DOMException, а отказ
-  // соединения — с code `ECONNREFUSED` или вовсе без него: агент видел
-  // "code": 20 без подсказки и бросал задачу. Плюс для POST после таймаута
-  // неизвестно, создана ли загрузка. Найдено ревью Claude.
-  const raw = String(e.code ?? "");
+  // ⛔ `fetch` не кладёт сетевую причину в `e.code`: отказ соединения — это
+  // `TypeError("fetch failed")` с `code: undefined`, а `ECONNREFUSED` /
+  // `ENOTFOUND` / `ECONNRESET` лежат в `e.cause.code` (`e.cause.message` —
+  // `connect ECONNREFUSED 127.0.0.1:5030`). Прежний разбор читал только
+  // `e.code`, поэтому ветка «демон недоступен» была недостижима: на живой
+  // перезапуск демона агент видел `code:"error", retryable:false` и бросал
+  // задачу вместо короткого ожидания. Числовой `AbortError` (code 20 от
+  // DOMException) остаётся `timeout`.
+  const cause = e.cause;
+  const raw = String(e.code ?? cause?.code ?? "");
+  const causeText = `${cause?.code ?? ""} ${cause?.message ?? ""}`;
   const timedOut = e.message === "This operation was aborted" || raw === "20";
   const unreachable =
-    raw === "ECONNREFUSED" || raw === "ENOTFOUND" || raw === "ECONNRESET" || raw === "fetch failed";
-  const code = timedOut ? "timeout" : unreachable ? "daemon_unreachable" : e.code ?? "error";
+    UNREACHABLE_CODES.has(raw) ||
+    raw === "fetch failed" ||
+    (e.name === "TypeError" && e.message === "fetch failed") ||
+    [...UNREACHABLE_CODES].some((code) => causeText.includes(code));
+  const code = timedOut ? "timeout" : unreachable ? "daemon_unreachable" : (e.code ?? "error");
   const retryable = e.retryable ?? (timedOut || unreachable);
+  const message = e.message ?? String(error);
+  // «fetch failed» без причины ничего не говорит — добавляем строку из cause.
+  const fullMessage =
+    unreachable && cause?.message && !message.includes(cause.message)
+      ? `${message} (${cause.message})`
+      : message;
+  const hint =
+    e.hint ??
+    (unreachable
+      ? "Демон недоступен или перезапускается — это временно: подожди пару секунд, " +
+        "проверь slskrd_stats и повтори. Для POST сначала загляни в slskrd_downloads: " +
+        "запрос мог дойти до демона."
+      : timedOut
+        ? "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
+          " (или slskrd_stats) прежде чем повторять."
+        : undefined);
   // Тело ответа демона может нести id/state (fetch: failed) — их НЕЛЬЗЯ
   // терять: иначе агент не может ни проверить, ни повторить именно её.
   const text = JSON.stringify({
     ok: false,
-    error: e.message ?? String(error),
+    error: fullMessage,
     code,
     retryable,
+    ...(typeof e.status === "number" ? { status: e.status } : {}),
     ...(e.detail ?? {}),
-    ...(e.hint
-      ? { hint: e.hint }
-      : timedOut || unreachable
-        ? {
-            hint:
-              "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
-              " (или slskrd_stats) прежде чем повторять.",
-          }
-        : {}),
+    ...(hint ? { hint } : {}),
   });
   return { content: [{ type: "text" as const, text }], isError: true };
 }
@@ -343,21 +419,28 @@ server.registerTool(
   },
   async ({ query, limit, lossless_only, free_slot_only, dedupe }) => {
     try {
-      const body = await api("/api/searches", {
-        method: "POST",
-        body: JSON.stringify({
-          query,
-          limit: limit ?? DEFAULT_SEARCH_LIMIT,
-          // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
-          // `#[serde(default)]` = false), а адаптер молча включал dedupe.
-          // Описание подаёт dedupe как опцию — контракт должен совпадать с
-          // демоном, иначе агент теряет других пиров и не знает об этом.
-          // Найдено ревью Gemini и повторно Qwen.
-          dedupe: dedupe ?? false,
-          lossless_only: lossless_only ?? false,
-          free_slot_only: free_slot_only ?? false,
-        }),
-      });
+      const body = await api(
+        "/api/searches",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            query,
+            limit: limit ?? DEFAULT_SEARCH_LIMIT,
+            // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
+            // `#[serde(default)]` = false), а адаптер молча включал dedupe.
+            // Описание подаёт dedupe как опцию — контракт должен совпадать с
+            // демоном, иначе агент теряет других пиров и не знает об этом.
+            // Найдено ревью Gemini и повторно Qwen.
+            dedupe: dedupe ?? false,
+            lossless_only: lossless_only ?? false,
+            free_slot_only: free_slot_only ?? false,
+          }),
+        },
+        // ⛔ 60 с были выведены из заводских 15 с окна поиска: при
+        // `search_timeout_seconds = 120` адаптер рвал соединение, а демон
+        // доигрывал поиск в пустоту. Бюджет теперь из окна + запас на очередь.
+        SEARCH_CALL_TIMEOUT_MS,
+      );
       return success({
         ok: true,
         ...body,
@@ -393,8 +476,13 @@ server.registerTool(
         .number()
         .int()
         .min(1)
+        .max(MAX_SEARCH_WINDOW_S)
         .optional()
-        .describe("Search window in seconds (capped by the daemon's search_timeout_seconds)"),
+        .describe(
+          `Search window in seconds (default and max ${SEARCH_WINDOW_S}: the adapter requires ` +
+            "the daemon's `search_timeout_seconds` to be ≤ " +
+            `${MAX_SEARCH_WINDOW_S}, otherwise large windows outlive the adapter's call budget)`,
+        ),
     },
     annotations: { readOnlyHint: true },
   },
@@ -408,7 +496,13 @@ server.registerTool(
         free_slot_only: String(free_slot_only ?? false),
       });
       if (timeout_seconds !== undefined) params.set("timeout_seconds", String(timeout_seconds));
-      const body = await streamSearch(`/api/searches/stream?${params.toString()}`);
+      // Окно поиска больше бюджета вызова означало бы обрыв SSE на середине —
+      // а вместе с ним отмену поиска на стороне демона (`LiveSearch::drop`).
+      const windowS = Math.min(timeout_seconds ?? SEARCH_WINDOW_S, MAX_SEARCH_WINDOW_S);
+      const body = await streamSearch(
+        `/api/searches/stream?${params.toString()}`,
+        Math.max(SEARCH_CALL_TIMEOUT_MS, windowS * 1000 + 15_000),
+      );
       return success({
         ok: true,
         ...body,
@@ -467,10 +561,10 @@ server.registerTool(
           }),
         },
         // ⛔ Подбор у демона — не «до минуты», как писал комментарий в api.rs:
-        // `search_timeout` (15 с) × до трёх кандидатов × 15 с ожидания старта =
-        // до ~60 с ДО первого байта. При `wait_seconds = 0` прежние 30 с рвали
-        // соединение ровно на 30-й секунде, и агент терял уже выданный id.
-        // Теперь бюджет покрывает худший подбор + ожидание пользователя.
+        // окно поиска (`SEARCH_WINDOW_S`) × до трёх кандидатов × 15 с ожидания
+        // старта. При `wait_seconds = 0` прежние 30 с рвали соединение ровно на
+        // 30-й секунде, и агент терял уже выданный id. Теперь бюджет покрывает
+        // худший подбор + ожидание пользователя.
         (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 30)) * 1000 + 15_000,
       );
       return success({ ok: true, ...(body as Json) });
@@ -499,8 +593,19 @@ server.registerTool(
       "Returns an id immediately; poll with slskrd_download_status. The daemon enforces " +
       "its own concurrency limit and will queue the request if all slots are busy.",
     inputSchema: {
-      user: z.string().describe("Peer username, as returned by slskrd_search"),
-      path: z.string().describe("Remote file path, as returned by slskrd_search"),
+      user: z
+        .string()
+        .trim()
+        .min(1, "peer username is required — use slskrd_fetch to let the daemon pick a peer")
+        .describe(
+          "Peer username, as returned by slskrd_search. Required: an empty user makes the " +
+            "daemon run a fresh autopick search on the path string and ignore `size`",
+        ),
+      path: z
+        .string()
+        .trim()
+        .min(1, "remote path is required")
+        .describe("Remote file path, as returned by slskrd_search"),
       size: z
         .number()
         .int()
@@ -527,11 +632,25 @@ server.registerTool(
   },
   async ({ user, path, size, attribs }) => {
     try {
+      // ⛔ Пустой `user` демон трактует как «найди лучшего пира по строке
+      // пути» (`download_best_async`): `size` и `attribs` при этом молча
+      // игнорируются, а качается другой файл у другого пира. Схема такое уже
+      // не пропускает, но проверяем и здесь — вызов в обход схемы не должен
+      // превращаться в автопоиск.
+      if (!user.trim() || !path.trim()) {
+        throw Object.assign(
+          new Error(
+            "user and path are required — use slskrd_fetch to let the daemon pick a peer, " +
+              "or pass the peer name from slskrd_search (empty user turns the order into an autopick)",
+          ),
+          { code: "bad_request", retryable: false },
+        );
+      }
       const body = await api("/api/downloads", {
         method: "POST",
         body: JSON.stringify({
-          user,
-          remotePath: path,
+          user: user.trim(),
+          remotePath: path.trim(),
           size: size ?? 0,
           ...(attribs ? { attribs } : {}),
         }),
@@ -680,6 +799,8 @@ server.registerTool(
       "Block until every given download reaches a terminal state (Completed, Succeeded / " +
       "Completed, Errored / Completed, Cancelled) or the timeout expires. Polls " +
       "GET /api/downloads for you, so an agent does not have to loop slskrd_download_status. " +
+      "An unknown id fails IMMEDIATELY with code:'not_found' instead of waiting for the timeout, " +
+      "and only unknown ids in a batch answer status:'not_found' once the known ones finish. " +
       "A timeout is NOT an error: it answers status:'timeout' with the current states, so you " +
       "can decide to wait again, cancel, or retry. Pass `id` for one download or `ids` for a batch.",
     inputSchema: {
@@ -744,19 +865,36 @@ server.registerTool(
       };
 
       let downloads = await snapshot();
+      // ⛔ `not_found` не терминален по своей природе, и раньше опечатка в id
+      // висела до самого таймаута (300 с, максимум 900). Ошибка, видимая в
+      // первом же снимке, должна закрывать вызов сразу.
+      if (downloads.every((row) => row.state === "not_found")) {
+        throw Object.assign(new Error("download ids not found — check the id (or the record was deleted)"), {
+          code: "not_found",
+          retryable: false,
+          detail: { downloads },
+        });
+      }
+      // Неизвестный id в батче не должен блокировать ожидание остальных:
+      // окончание — терминальное состояние ИЛИ `not_found`.
+      const settled = (row: { state: string }) =>
+        isTerminalState(row.state) || row.state === "not_found";
       // Терминальность проверяем и до первого сна: завершённая запись
       // отвечает сразу, без искусственной паузы в один интервал.
-      while (!downloads.every((row) => isTerminalState(row.state))) {
+      while (!downloads.every(settled)) {
         const remaining = timeoutMs - (Date.now() - startedAt);
         if (remaining <= 0) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
         if (Date.now() - startedAt >= timeoutMs) break;
         downloads = await snapshot();
       }
+      const missing = downloads.filter((row) => row.state === "not_found").map((row) => row.id);
       const completed = downloads.every((row) => isTerminalState(row.state));
       return success({
-        status: completed ? "completed" : "timeout",
+        // `not_found` в ответе — не «файл готов»: этих id демон не знает.
+        status: completed ? "completed" : missing.length ? "not_found" : "timeout",
         elapsed_ms: Date.now() - startedAt,
+        ...(missing.length ? { missing } : {}),
         downloads,
       });
     } catch (error) {
@@ -1197,14 +1335,33 @@ server.registerTool(
     description:
       "Uptime, thread count, memory, active/pending/total downloads and the last error. " +
       "Call it first when something looks wrong, or before starting a batch. " +
-      "`version` is the DAEMON's version — compare it, not this adapter's.",
+      "`version` is the DAEMON's version (taken from /api/status, because /api/stats has no " +
+      "such field) — compare it, not this adapter's.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
   },
   async () => {
     try {
       const body = await api("/api/stats");
-      return success({ ok: true, ...(body as Json) });
+      // ⛔ Описание обещало `version`, которого `/api/stats` не отдаёт
+      // (`engine.stats()` его не содержит) — агент читал `undefined`. Версия
+      // и признаки деградации живут в `/api/status`; берём оттуда, но
+      // отсутствие этого маршрута не должно валить весь stats-вызов
+      // (/api/status отвечает 503 при ошибке хранилища).
+      let status: Json = {};
+      try {
+        status = (await api("/api/status")) as Json;
+      } catch {
+        // stats остаётся полезным и без статуса.
+      }
+      return success({
+        ok: true,
+        ...(body as Json),
+        ...(typeof status.version === "string" ? { version: status.version } : {}),
+        ...(typeof status.degraded === "boolean"
+          ? { degraded: status.degraded, session_loss: status.session_loss }
+          : {}),
+      });
     } catch (error) {
       return failure(error);
     }
