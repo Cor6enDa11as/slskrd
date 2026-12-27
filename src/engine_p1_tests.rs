@@ -1544,6 +1544,66 @@ fn merge_locked_peer_takes_the_maximum_of_duplicate_replies() {
     assert_eq!(peers[0].locked_file_count, 4);
 }
 
+/// ⛔ Заказ папки растянут по виткам: один старт файла за шаг. Раньше весь альбом
+/// запускался внутри одного витка и держал очередь загрузок, проверку зависаний и
+/// отмены на всё время заказа.
+#[test]
+fn folder_order_starts_one_file_per_step() {
+    fn file(name: &str) -> FolderFile {
+        FolderFile {
+            name: name.to_owned(),
+            size: 8,
+            bitrate_kbps: None,
+            duration_seconds: None,
+            vbr: None,
+            bit_depth: None,
+            sample_rate_hz: None,
+        }
+    }
+
+    let f = Fixture::new();
+    let client = f.client();
+    let control = Arc::new(WorkerControl::default());
+    let listing = FolderEntry {
+        name: "Album".to_owned(),
+        files: vec![file("a.flac"), file("b.flac"), file("c.flac")],
+    };
+    let (reply, mut answers) = tokio::sync::oneshot::channel();
+    let mut job = FolderJob::new("peer".to_owned(), "Album".to_owned(), listing, reply);
+
+    // Три файла — три шага, и только четвёртый закрывает заказ.
+    for expected in 1..=3 {
+        assert!(
+            !job.step(&client, &f.state, &f.store, &f.config, &control),
+            "шаг {expected} не должен закрывать заказ"
+        );
+        assert_eq!(job.order.audio_files, expected, "за шаг — ровно один файл");
+    }
+    // До последнего шага ответа нет: клиент не должен получить итог раньше
+    // времени (иначе он считает заказ завершённым, пока файлы ещё стартуют).
+    assert!(
+        answers.try_recv().is_err(),
+        "ответ не должен уходить до последнего файла"
+    );
+    assert!(
+        job.step(&client, &f.state, &f.store, &f.config, &control),
+        "после последнего файла заказ закрывается"
+    );
+    let result = answers.try_recv().expect("ответ обязан уйти");
+    // Исход зависит от вендора (офлайн он может и принять в очередь), важно, что
+    // все три файла учтены РОВНО по разу.
+    let order = match result {
+        Ok(order) => order,
+        Err(_) => job.order.clone(),
+    };
+    assert_eq!(order.audio_files, 3);
+    assert_eq!(
+        order.ordered + order.already_active + order.failed,
+        3,
+        "каждый файл учтён один раз"
+    );
+}
+
 /// ⛔ Поиск больше не исполняется в петле движка: раньше он держал `read`-замок
 /// клиента и останавливал очередь загрузок, проверку зависаний и отмены на всё
 /// время поиска (до 300 с при большом окне). Тест доказывает, что следующая

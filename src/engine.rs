@@ -1452,6 +1452,8 @@ fn run_engine(
     // Поиски, ждущие свободного разрешения (не больше MAX_SEARCH_THREADS разом).
     let mut pending_searches: std::collections::VecDeque<Queued> =
         std::collections::VecDeque::new();
+    // Заказы папок, растянутые по виткам (см. `FolderJob`).
+    let mut folder_jobs: std::collections::VecDeque<FolderJob> = std::collections::VecDeque::new();
     let search_gate = std::sync::Arc::new(SearchGate::new(MAX_SEARCH_THREADS));
     loop {
         if control.check().is_err() {
@@ -1492,14 +1494,14 @@ fn run_engine(
             if control.check().is_err() {
                 break;
             }
-            poll_peer_waits(
-                client_ref,
-                &mut pending_peer_waits,
-                &state,
-                &store,
-                &config,
-                &background,
-            );
+            poll_peer_waits(client_ref, &mut pending_peer_waits, &mut folder_jobs);
+            // ⛔ Заказ папки — по одному старту за виток: иначе большой альбом
+            // держал очередь загрузок, проверку зависаний и отмены всё время.
+            if let Some(job) = folder_jobs.front_mut() {
+                if job.step(client_ref, &state, &store, &config, &control) {
+                    folder_jobs.pop_front();
+                }
+            }
             poll_presence_waits(client_ref, &mut pending_presence);
             // ⛔ Таймаут передач проверяется КАЖДЫЙ виток, а не только когда пришла
             // команда. Раньше `stalled_running` стоял в ветке исполнения команды:
@@ -1619,6 +1621,11 @@ fn run_engine(
             // ответа до своего таймаута.
             for pending in pending_searches.drain(..) {
                 reject_command(pending.command, "движок остановлен".to_owned());
+            }
+            // Заказы папок, не успевшие дошагать: их вызывающие иначе ждали бы
+            // ответа до собственного таймаута.
+            for mut job in folder_jobs.drain(..) {
+                let _ = job.finish(Err("движок остановлен".to_owned()));
             }
             {
                 let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
@@ -2183,10 +2190,7 @@ mod presence_label_tests {
 fn poll_peer_waits(
     client: &Client,
     pending: &mut Vec<PendingPeerWait>,
-    state: &Arc<State>,
-    store: &Store,
-    config: &Config,
-    operation: &Operation<'_>,
+    folder_jobs: &mut std::collections::VecDeque<FolderJob>,
 ) {
     enum Taken {
         Browse(Vec<soulseek_rs::SharedDirectory>),
@@ -2215,12 +2219,12 @@ fn poll_peer_waits(
                     let entry = folder_entry_from_dirs(&folder, dirs);
                     let _ = tx.send(Ok(entry));
                 }
-                (PeerWaitReply::FolderOrder(tx), Taken::Folder(folder, dirs)) => {
-                    let listing = folder_entry_from_dirs(&folder, dirs);
-                    let result = order_folder_with_listing(
-                        client, state, store, config, &wait.user, &folder, &listing, operation,
-                    );
-                    let _ = tx.send(result);
+                (PeerWaitReply::FolderOrder(tx), Taken::Folder(dir, dirs)) => {
+                    // ⛔ Заказ папки не исполняется здесь: листинг может быть на
+                    // сотни файлов, и каждый — сетевой старт. Кладём задание в
+                    // очередь, петля делает по одному шагу за виток.
+                    let listing = folder_entry_from_dirs(&dir, dirs);
+                    folder_jobs.push_back(FolderJob::new(wait.user.clone(), dir, listing, tx));
                 }
                 _ => {}
             }
@@ -2249,76 +2253,132 @@ fn poll_peer_waits(
     }
 }
 
-/// Заказ целой папки: листинг пира + по загрузке на каждый аудиофайл.
-/// Один несостоявшийся файл не валим весь заказ — считаем и показываем.
-fn order_folder_with_listing(
-    client: &Client,
-    state: &Arc<State>,
-    store: &Store,
-    config: &Config,
-    user: &str,
-    folder: &str,
-    listing: &FolderEntry,
-    operation: &Operation<'_>,
-) -> Result<FolderOrder, String> {
-    let mut order = FolderOrder {
-        folder: folder.to_owned(),
-        total_files: listing.files.len(),
-        audio_files: 0,
-        ordered: 0,
-        already_active: 0,
-        failed: 0,
-        download_ids: Vec::new(),
-        last_error: None,
-    };
-    for file in &listing.files {
-        if !crate::audio::is_audio(&file.name) {
-            continue;
-        }
-        // Отмена/остановка проверяется КАЖДУЮ итерацию: без этого shutdown
-        // дожидался бы конца заказа большого альбома (ревью Qwen №8).
-        operation.check()?;
-        order.audio_files += 1;
-        let full_path = join_peer_path(folder, &file.name);
-        // Источник счётчика — АВТОРИТЕТНЫЙ исход begin_or_reuse под одной
-        // блокировкой (ревью Qwen/Gemini №4): созданное — ordered и id в
-        // download_ids; переиспользованное — только already_active. Read-only
-        // find_active перед вызовом убран: тот же предикат, что и дедуп.
-        let outcome = start_download_outcome(
-            client,
-            state,
-            store,
-            config,
+/// Заказ целой папки, растянутый по виткам петли движка: один старт передачи за
+/// виток.
+///
+/// ⛔ Раньше весь альбом запускался внутри одного витка: десятки сетевых стартов
+/// подряд держали очередь загрузок, проверку зависаний и обработку отмен на всё
+/// время заказа (у медленного пира — минуты). Один несостоявшийся файл не валит
+/// заказ: считаем и показываем.
+struct FolderJob {
+    user: String,
+    folder: String,
+    listing: FolderEntry,
+    index: usize,
+    order: FolderOrder,
+    reply: Option<tokio::sync::oneshot::Sender<Result<FolderOrder, String>>>,
+}
+
+impl FolderJob {
+    fn new(
+        user: String,
+        folder: String,
+        listing: FolderEntry,
+        reply: tokio::sync::oneshot::Sender<Result<FolderOrder, String>>,
+    ) -> Self {
+        let order = FolderOrder {
+            folder: folder.clone(),
+            total_files: listing.files.len(),
+            audio_files: 0,
+            ordered: 0,
+            already_active: 0,
+            failed: 0,
+            download_ids: Vec::new(),
+            last_error: None,
+        };
+        Self {
             user,
-            &full_path,
-            file.size,
-            file.audio_attribs(),
-            None,
-            None,
-            false,
-            operation,
-        );
-        match outcome {
-            Ok(BeginOutcome::Created(id)) => {
-                order.ordered += 1;
-                order.download_ids.push(id);
-            }
-            Ok(BeginOutcome::Existing(_id)) => {
-                order.already_active += 1;
-            }
-            Err(error) => {
-                order.failed += 1;
-                order.last_error = Some(error);
-            }
+            folder,
+            listing,
+            index: 0,
+            order,
+            reply: Some(reply),
         }
     }
-    if order.ordered == 0 && order.already_active == 0 && order.failed > 0 {
-        return Err(format!(
-            "ни один файл из «{folder}» не стартовал: {}",
-            order.last_error.as_deref().unwrap_or("причина не названа")
-        ));
+
+    /// Один шаг: старт одного аудиофайла. `true` — заказ закрыт (ответ отправлен).
+    fn step(
+        &mut self,
+        client: &Client,
+        state: &Arc<State>,
+        store: &Store,
+        config: &Config,
+        control: &Arc<WorkerControl>,
+    ) -> bool {
+        // Бюджет запроса здесь не задаётся: заказ папки живёт дольше одной
+        // команды (он растянут по виткам), а отмена и остановка проверяются через
+        // `control` перед каждым стартом.
+        let operation = Operation {
+            control,
+            request: None,
+        };
+        // Пропускаем не-аудио внутри одного шага: они не делают сетевых вызовов
+        // и не должны растягивать заказ на лишние витки.
+        while self.index < self.listing.files.len() {
+            let file = self.listing.files[self.index].clone();
+            self.index += 1;
+            if !crate::audio::is_audio(&file.name) {
+                continue;
+            }
+            // Отмена/остановка проверяется перед КАЖДЫМ стартом: без этого
+            // shutdown ждал бы конца заказа большого альбома.
+            if let Err(reason) = operation.check() {
+                return self.finish(Err(reason));
+            }
+            self.order.audio_files += 1;
+            let full_path = join_peer_path(&self.folder, &file.name);
+            match start_download_outcome(
+                client,
+                state,
+                store,
+                config,
+                &self.user,
+                &full_path,
+                file.size,
+                file.audio_attribs(),
+                None,
+                None,
+                false,
+                &operation,
+            ) {
+                Ok(BeginOutcome::Created(id)) => {
+                    self.order.ordered += 1;
+                    self.order.download_ids.push(id);
+                }
+                Ok(BeginOutcome::Existing(_id)) => {
+                    self.order.already_active += 1;
+                }
+                Err(error) => {
+                    self.order.failed += 1;
+                    self.order.last_error = Some(error);
+                }
+            }
+            return false;
+        }
+        // Файлы кончились: отдаём итог. Пустой заказ (ни один файл не стартовал
+        // и были ошибки) — ошибка, как и раньше.
+        let result =
+            if self.order.ordered == 0 && self.order.already_active == 0 && self.order.failed > 0 {
+                Err(format!(
+                    "ни один файл из «{}» не стартовал: {}",
+                    self.folder,
+                    self.order
+                        .last_error
+                        .as_deref()
+                        .unwrap_or("причина не названа")
+                ))
+            } else {
+                Ok(self.order.clone())
+            };
+        self.finish(result)
     }
-    Ok(order)
+
+    fn finish(&mut self, result: Result<FolderOrder, String>) -> bool {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result);
+        }
+        true
+    }
 }
 
 fn search(
