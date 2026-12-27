@@ -3,6 +3,56 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.13
+
+Security hardening after the v3-B (auth) and v3-C (v0 staging) review rounds.
+
+**Web authentication**
+
+- `argon2` and the credential-file `fsync` no longer run under the state lock that every cookie
+  request takes: `init_totp`, `confirm_totp`, `disable_totp` and the TOTP login path now capture a
+  snapshot, hash outside, then publish. Previously a single password attempt stalled the whole API.
+- Code use is applied to a copy of the stored record: a failed durable write can no longer burn a
+  backup code or advance `totp_last_step` in memory while the file still holds the old value.
+- `disable_totp` now consumes the code the same way login does (step advance / backup-code removal):
+  a code observed during login can no longer turn the second factor off inside the ±1 window.
+- `confirm_totp` goes through the same `check_code` path as login (so "123 456" works, the secret
+  length is validated) and records the accepted step, so the confirming code cannot be replayed for
+  a session.
+- A request without a code (the first step of the two-step login form) refunds its pre-registered
+  failure: the pre-registration that stops parallel argon2 bursts stays, but an unverified request
+  no longer consumes the owner's five attempts.
+- Concurrent expensive checks are capped (`MAX_CONCURRENT_HASHES`); one login with a 10-character
+  "code" used to cost up to 11 argon2 hashes with no ceiling.
+- Credential writers (daemon and `slskrd reset-password`) serialise through an interprocess `flock`
+  on `<state_dir>/web_auth.lock`, so an emergency reset can no longer be silently overwritten by a
+  password change verified against the old secret. A failed directory `fsync` is now an error
+  instead of a warning — the alternative was a password change reported as saved and lost on power
+  loss, which would make a missing `web_auth.json` look like a first run (`admin`/`admin`).
+- Sign-in throttling keys on the canonical address: IPv4 clients on a dual-stack listener used to
+  collapse into `::`, sharing one bucket and blocking the owner. Expired pauses are pruned on every
+  registration and eviction picks the pause closest to expiry.
+- All `Cookie` headers and duplicate names are checked (HTTP/2 may split them); a planted
+  same-named cookie can no longer shadow the real session, and logout ends every valid one.
+- The session cookie is marked `Secure` when the request arrived over the HTTPS listener — the flag
+  follows the transport, so the plain-HTTP listener keeps working.
+- TOTP core: HMAC from `ring`, canonical `base32` only (padding at the tail, zero spare bits),
+  `digits` guarded in `hotp` (10^10 does not fit `u32`).
+
+**v0 staging**
+
+- The landing walks `destination` with `openat`/`mkdirat` + `O_NOFOLLOW` from a root descriptor and
+  publishes with `renameat2(RENAME_NOREPLACE)` (`linkat` as fallback): a symlink planted inside the
+  client-writable tree can no longer become the write or `chmod` target, directories are never
+  created outside the root, and no empty or half-written file ever appears under the final name.
+- Directories are `0755` and the file `0644`, owned by the owner of the v0 root (the client) instead
+  of world-writable `0777` with `root:root` files; legacy `0777` directories are repaired on the next
+  landing.
+- `destination` normalisation is idempotent (each component is trimmed), `ticks_copy` fits
+  `NAME_MAX`, and the parent directory is `fsync`ed before the record is declared `succeeded`.
+- A v0 enqueue without `destination` now means "root of v0" (like slskd), not "leave the file in the
+  daemon's internal directory".
+
 ## 0.12.12
 
 Durability review of `store.rs` + `partial_identity.rs` (four confirmed findings).
