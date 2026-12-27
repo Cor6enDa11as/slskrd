@@ -1292,14 +1292,33 @@ server.registerTool(
     description:
       "Uptime, thread count, memory, active/pending/total downloads and the last error. " +
       "Call it first when something looks wrong, or before starting a batch. " +
-      "`version` is the DAEMON's version — compare it, not this adapter's.",
+      "`version` is the DAEMON's version (taken from /api/status, because /api/stats has no " +
+      "such field) — compare it, not this adapter's.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
   },
   async () => {
     try {
       const body = await api("/api/stats");
-      return success({ ok: true, ...(body as Json) });
+      // ⛔ Описание обещало `version`, которого `/api/stats` не отдаёт
+      // (`engine.stats()` его не содержит) — агент читал `undefined`. Версия
+      // и признаки деградации живут в `/api/status`; берём оттуда, но
+      // отсутствие этого маршрута не должно валить весь stats-вызов
+      // (/api/status отвечает 503 при ошибке хранилища).
+      let status: Json = {};
+      try {
+        status = (await api("/api/status")) as Json;
+      } catch {
+        // stats остаётся полезным и без статуса.
+      }
+      return success({
+        ok: true,
+        ...(body as Json),
+        ...(typeof status.version === "string" ? { version: status.version } : {}),
+        ...(typeof status.degraded === "boolean"
+          ? { degraded: status.degraded, session_loss: status.session_loss }
+          : {}),
+      });
     } catch (error) {
       return failure(error);
     }
