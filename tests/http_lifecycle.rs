@@ -1764,6 +1764,74 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// Два контракта батча: слишком большой заказ отклоняется, а конфликт id
+        /// приходит с `code` — иначе клиент не отличает «id занят» от «реестр
+        /// полон».
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn batch_limit_and_conflict_codes() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("batch-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |body: String| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v0/transfers/downloads/batches")
+                            .header("x-api-key", "batch-key-0123456789")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            let files: Vec<String> = (0..1001)
+                .map(|index| format!(r#"{{"filename":"f{index}.flac","size":8}}"#))
+                .collect();
+            let huge = format!(
+                r#"{{"username":"peer","files":[{}],"options":{{"destination":"Album"}}}}"#,
+                files.join(",")
+            );
+            let response = call(huge).await;
+            assert_eq!(
+                response.status(),
+                400,
+                "заказ на 1001 файл не должен приниматься"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("batch_too_large"));
+
+            let single = r#"{"username":"peer","files":[{"filename":"a.flac","size":8}],"options":{"destination":"Album"},"id":"dup-batch"}"#;
+            assert!(call(single.to_owned()).await.status().is_success());
+            let again = call(single.to_owned()).await;
+            assert_eq!(again.status(), 409);
+            let bytes = axum::body::to_bytes(again.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&bytes).contains("batch_exists"),
+                "конфликт id обязан нести code"
+            );
+
+            engine.shutdown().await.unwrap();
+        }
+
         /// `GET /api/v0/searches` — список в форме slskd `Search[]`.
         ///
         /// ⛔ Раньше маршрута не было: клиент (aurral) получал 405 и показывал

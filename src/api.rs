@@ -3508,6 +3508,29 @@ const SEARCH_RETENTION: Duration = Duration::from_secs(30 * 60);
 const MAX_SEARCHES: usize = 64;
 /// Предел записей батчей, помним последние.
 const MAX_BATCHES: usize = 256;
+
+/// Потолок файлов в одном заказе. Тело в 2 МиБ без потолка превращалось в сотни
+/// тысяч записей: они раздувают `state.json`, ответ и очередь, а клиенту это не
+/// нужно — альбом это десятки файлов, крупная игра — сотни. Найдено аудитом API.
+const MAX_BATCH_FILES: usize = 1000;
+
+/// `Some(ответ)` — заказ больше потолка; `None` — можно принимать.
+fn batch_size_rejection(count: usize) -> Option<Response> {
+    if count <= MAX_BATCH_FILES {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("в заказе {count} файлов, потолок — {MAX_BATCH_FILES}: разбейте на части"),
+                "code": "batch_too_large",
+                "limit": MAX_BATCH_FILES,
+            })),
+        )
+            .into_response(),
+    )
+}
 /// Предел числа файлов в ответе поиска: 20k уже мегабайты JSON.
 const MAX_SEARCH_FILES: usize = 20_000;
 
@@ -3870,10 +3893,10 @@ const BATCH_RETENTION: u64 = 24 * 60 * 60;
 /// ⛔ Лимит действует ЖЁСТКО: если вытеснить нечего (все слоты `Running`),
 /// резервирование отказывает, а не вставляет сверх `MAX_BATCHES` (найдено
 /// ревью Qwen и ChatGPT независимо).
-fn reserve_batch(state: &V0State, id: &str) -> bool {
+fn reserve_batch(state: &V0State, id: &str) -> Result<(), &'static str> {
     let mut batches = state.batches.lock().unwrap_or_else(|p| p.into_inner());
     if batches.contains_key(id) {
-        return false;
+        return Err("batch_exists");
     }
     let now = unix_now();
     // TTL: брошенный клиентом батч не держит id вечно.
@@ -3889,7 +3912,7 @@ fn reserve_batch(state: &V0State, id: &str) -> bool {
                 batches.remove(&oldest);
             }
             // Вытеснять нечего (все ещё выполняются) — отказ вместо обхода лимита.
-            None => return false,
+            None => return Err("batch_registry_full"),
         }
     }
     batches.insert(
@@ -3899,7 +3922,7 @@ fn reserve_batch(state: &V0State, id: &str) -> bool {
             done: None,
         },
     );
-    true
+    Ok(())
 }
 
 fn finish_batch(state: &V0State, id: &str, transfers: Vec<(String, String)>) {
@@ -5198,6 +5221,9 @@ async fn v0_enqueue_user(
         )
             .into_response();
     }
+    if let Some(response) = batch_size_rejection(files.len()) {
+        return response;
+    }
     let destination = match options.and_then(|options| options.destination) {
         // ⛔ Нет destination — это НЕ «не стейджим». Настоящий slskd такого поля
         // в этом маршруте не принимает вообще: файл падает в его папку загрузок.
@@ -5215,8 +5241,23 @@ async fn v0_enqueue_user(
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if !reserve_batch(&state.v0, &batch_id) {
-        return (StatusCode::CONFLICT, Json(json!("batch already exists"))).into_response();
+    // ⛔ Раньше оба отказа были одной голой строкой без `code`: клиент не мог
+    // отличить «этот id уже занят» (меняй id) от «реестр полон» (повтори позже).
+    if let Err(code) = reserve_batch(&state.v0, &batch_id) {
+        let error = if code == "batch_exists" {
+            "batch already exists"
+        } else {
+            "too many batches in flight"
+        };
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": error,
+                "code": code,
+                "retryable": code == "batch_registry_full",
+            })),
+        )
+            .into_response();
     }
     let mut guard = BatchGuard {
         state: state.v0.clone(),
@@ -5307,13 +5348,31 @@ async fn v0_batch(
         )
             .into_response();
     }
+    if let Some(response) = batch_size_rejection(request.files.len()) {
+        return response;
+    }
     let batch_id = request
         .id
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    if !reserve_batch(&state.v0, &batch_id) {
-        return (StatusCode::CONFLICT, Json(json!("batch already exists"))).into_response();
+    // ⛔ Раньше оба отказа были одной голой строкой без `code`: клиент не мог
+    // отличить «этот id уже занят» (меняй id) от «реестр полон» (повтори позже).
+    if let Err(code) = reserve_batch(&state.v0, &batch_id) {
+        let error = if code == "batch_exists" {
+            "batch already exists"
+        } else {
+            "too many batches in flight"
+        };
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": error,
+                "code": code,
+                "retryable": code == "batch_registry_full",
+            })),
+        )
+            .into_response();
     }
     // ⛔ Обработчик может быть снят (обрыв соединения, паника, отмена): без
     // стража слот остаётся `Running`, и повтор с этим id вечно получает 409.
@@ -5687,11 +5746,19 @@ mod v0_tests {
     #[test]
     fn batch_reservation_is_exclusive() {
         let state = new_v0_state();
-        assert!(reserve_batch(&state, "batch-1"));
-        assert!(!reserve_batch(&state, "batch-1"), "повтор = 409");
+        assert_eq!(reserve_batch(&state, "batch-1"), Ok(()));
+        assert_eq!(
+            reserve_batch(&state, "batch-1"),
+            Err("batch_exists"),
+            "повтор = 409"
+        );
         finish_batch(&state, "batch-1", vec![("f.flac".into(), "dl".into())]);
-        assert!(!reserve_batch(&state, "batch-1"), "завершённый тоже занят");
-        assert!(reserve_batch(&state, "batch-2"));
+        assert_eq!(
+            reserve_batch(&state, "batch-1"),
+            Err("batch_exists"),
+            "завершённый тоже занят"
+        );
+        assert_eq!(reserve_batch(&state, "batch-2"), Ok(()));
     }
 }
 
@@ -5718,15 +5785,19 @@ mod v0_hardening_tests {
     fn batch_cap_is_hard_when_every_slot_is_running() {
         let state = new_v0_state();
         for n in 0..MAX_BATCHES {
-            assert!(reserve_batch(&state, &format!("b{n}")));
+            assert_eq!(reserve_batch(&state, &format!("b{n}")), Ok(()));
         }
-        assert!(
-            !reserve_batch(&state, "overflow"),
-            "сверх лимита резервировать нельзя"
+        assert_eq!(
+            reserve_batch(&state, "overflow"),
+            Err("batch_registry_full"),
+            "сверх лимита резервировать нельзя, и причина должна быть различима"
         );
+        // Тот же id — другой отказ: клиент меняет id, а не ждёт.
+        assert_eq!(reserve_batch(&state, "b0"), Err("batch_exists"));
         finish_batch(&state, "b0", Vec::new());
-        assert!(
+        assert_eq!(
             reserve_batch(&state, "after-done"),
+            Ok(()),
             "завершённый слот вытесняется"
         );
     }
@@ -5734,10 +5805,11 @@ mod v0_hardening_tests {
     #[test]
     fn abandoned_batch_releases_its_id() {
         let state = new_v0_state();
-        assert!(reserve_batch(&state, "b"));
+        assert_eq!(reserve_batch(&state, "b"), Ok(()));
         abandon_batch(&state, "b");
-        assert!(
+        assert_eq!(
             reserve_batch(&state, "b"),
+            Ok(()),
             "обрыв обработчика не должен запирать id до TTL"
         );
     }
@@ -5777,8 +5849,9 @@ mod v0_hardening_tests {
             attribs: slskrd::state::AudioAttribs::default(),
         };
         restore_batches(&state, &[record]);
-        assert!(
-            !reserve_batch(&state, "client-batch"),
+        assert_eq!(
+            reserve_batch(&state, "client-batch"),
+            Err("batch_exists"),
             "после рестарта повтор батча обязан давать 409"
         );
     }
