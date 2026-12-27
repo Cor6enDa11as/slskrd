@@ -1396,7 +1396,8 @@ fn run_engine(
                                 id: id.clone(),
                                 was_queued: false,
                             };
-                            let _ = cancel_stuck(client_ref, &state, &store, &ask);
+                            let _ =
+                                cancel_stuck(client_ref, &state, &store, &ask, &config.webhooks());
                         }
                     }
                 }
@@ -3289,12 +3290,17 @@ fn start_download_claimed(
                     _ => false,
                 };
                 if terminal {
-                    dispatch_webhooks(
-                        state_for_updates.webhooks.clone(),
-                        &webhooks,
-                        &record,
-                    );
-                    publish_download_complete(&state_for_updates.events, &record);
+                    // ⛔ Право на уведомление одно на запись: пока watcher стоял в
+                    // `recv()`, сторож зависаний мог уже отправить `failed`
+                    // (`cancel_stuck`). Второе одинаковое событие подписчику не нужно.
+                    if state_for_updates.claim_terminal_notice(&id_for_updates) {
+                        dispatch_webhooks(
+                            state_for_updates.webhooks.clone(),
+                            &webhooks,
+                            &record,
+                        );
+                        publish_download_complete(&state_for_updates.events, &record);
+                    }
                 }
             }
         })
@@ -4792,6 +4798,7 @@ fn cancel_stuck(
     state: &Arc<State>,
     store: &Store,
     ask: &DeferredCancel,
+    webhooks: &crate::config::WebhookConfig,
 ) -> Result<(), String> {
     // ⛔ Порядок важен: сначала АТОМАРНО забираем запись из `running`, и только
     // потом трогаем библиотеку.
@@ -4825,5 +4832,16 @@ fn cancel_stuck(
         });
     }
     persist_state(state, store)?;
+    // ⛔ Сторож зависаний — терминальный путь БЕЗ своего watcher'а: запись уже
+    // `failed`, а watcher молчит именно потому, что передача зависла (иначе
+    // сторож не сработал бы). Без этого вызова подписчик на webhook не узнавал
+    // об исходе вообще — единственный терминальный путь без оповещения.
+    // Право одноразовое: если watcher всё-таки проснётся, второй раз не отправит.
+    if let Some(record) = state.download(&ask.id) {
+        if record.status == "failed" && state.claim_terminal_notice(&ask.id) {
+            dispatch_webhooks(state.webhooks.clone(), webhooks, &record);
+            publish_download_complete(&state.events, &record);
+        }
+    }
     Ok(())
 }

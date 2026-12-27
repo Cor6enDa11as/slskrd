@@ -42,6 +42,25 @@ fn put_and_get_a_download() {
     assert!(state.download("missing").is_none());
 }
 
+/// Терминальное уведомление (webhook + событие) должно уходить РОВНО раз:
+/// исход ставят два пути — watcher и сторож зависаний (`cancel_stuck`).
+#[test]
+fn a_terminal_notice_is_claimed_once() {
+    let state = State::default();
+    state.put_download(record("a", "failed", 1));
+
+    assert!(
+        state.claim_terminal_notice("a"),
+        "первый претендент отправляет"
+    );
+    assert!(
+        !state.claim_terminal_notice("a"),
+        "второй путь не должен слать дубль"
+    );
+    // Разные записи независимы.
+    assert!(state.claim_terminal_notice("b"));
+}
+
 #[test]
 fn update_returns_value_from_the_same_lock() {
     let state = State::default();
