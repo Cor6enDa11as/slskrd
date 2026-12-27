@@ -30,6 +30,31 @@ fn record(id: &str, status: &str) -> DownloadRecord {
     }
 }
 
+/// Harness-only "replace history" helper.
+///
+/// `Store::save(&[DownloadRecord])` был убран: он смешивал мгновение вызывающего
+/// с очередью, прочитанной с диска, и в `src/` не имел ни одного вызова. Тесты
+/// держат ту же семантику (история заменяется, очередь и книга репутации —
+/// сохраняются) уже поверх публичного API.
+trait SaveHistory {
+    fn save(&self, records: &[DownloadRecord]) -> std::io::Result<()>;
+}
+
+impl SaveHistory for Store {
+    fn save(&self, records: &[DownloadRecord]) -> std::io::Result<()> {
+        let snapshot = self.load_snapshot()?;
+        let state = State::default();
+        state.restore_peers(snapshot.peers);
+        for (id, user, remote_path, size) in snapshot.pending {
+            state.push_pending(id, user, remote_path, size);
+        }
+        for record in records {
+            state.put_download(record.clone());
+        }
+        self.save_state(&state)
+    }
+}
+
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "slskrd-store-{}-{name}-{:?}",
@@ -345,7 +370,9 @@ fn canonical_errors_never_fall_back_or_get_overwritten_by_save() {
             std::fs::read_to_string(dir.join("state.json")).unwrap(),
             contents
         );
-        assert!(store.health_error().is_some());
+        // Ошибка ЧТЕНИЯ больше не выдаётся за ошибку записи: сброс через
+        // save_state — отдельное, явное действие, а не побочный эффект save.
+        assert!(store.health_error().is_none());
     }
 }
 
@@ -374,7 +401,7 @@ fn nonempty_legacy_queue_requires_history() {
 }
 
 #[test]
-fn migration_preserves_queue_and_leaves_legacy_files_untouched() {
+fn migration_preserves_queue_and_retires_legacy_files() {
     let dir = temp_dir("migration");
     let history = serde_json::to_string(&[record("queued", "queued")]).unwrap();
     let pending = r#"[["queued","peer","music/queued.flac",42]]"#;
@@ -388,19 +415,27 @@ fn migration_preserves_queue_and_leaves_legacy_files_untouched() {
         Store::new(&dir).load_snapshot().unwrap().pending[0].0,
         "queued"
     );
+    // Каноническое поколение на диске — пара старого формата выведена из
+    // эксплуатации. Иначе потеря state.json (удаление, частичный откат из
+    // бэкапа) воскресила бы до-миграционную очередь и потеряла книгу пиров.
+    for name in ["downloads.json", "pending.json"] {
+        assert!(!dir.join(name).exists(), "{name} должен быть выведен");
+        assert!(
+            dir.join(format!("{name}.migrated")).exists(),
+            "{name}.migrated должен остаться для отката"
+        );
+    }
     assert_eq!(
-        std::fs::read_to_string(dir.join("downloads.json")).unwrap(),
-        history
+        std::fs::read_to_string(dir.join("downloads.json.migrated")).unwrap(),
+        history,
+        "содержимое старой истории не теряется"
     );
-    assert_eq!(
-        std::fs::read_to_string(dir.join("pending.json")).unwrap(),
-        pending
+    std::fs::remove_file(dir.join("state.json")).unwrap();
+    let after_loss = Store::new(&dir).load_snapshot().unwrap();
+    assert!(
+        after_loss.downloads.is_empty() && after_loss.pending.is_empty(),
+        "старая очередь не должна воскресать"
     );
-    // Once canonical exists, invalid legacy data is irrelevant.
-    std::fs::write(dir.join("pending.json"), "bad").unwrap();
-    assert!(store.load_snapshot().is_ok());
-    store.save(&[record("replacement", "succeeded")]).unwrap();
-    assert_eq!(store.load_pending().unwrap()[0].0, "queued");
 }
 
 #[test]

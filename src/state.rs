@@ -1740,11 +1740,28 @@ impl State {
     pub fn persistence_snapshot(
         &self,
     ) -> (Vec<DownloadRecord>, Vec<(String, String, String, u64)>) {
+        let (downloads, pending, _) = self.full_snapshot();
+        (downloads, pending)
+    }
+
+    /// История, очередь и книга репутации из ОДНОГО мгновения.
+    ///
+    /// `persistence_snapshot` и `peer_snapshot` берут замок по отдельности, поэтому
+    /// пара «история + пиры» из двух вызовов — это два разных поколения, а
+    /// `store::Snapshot` обещает одно. Сохранение обязано брать всё здесь.
+    pub fn full_snapshot(
+        &self,
+    ) -> (
+        Vec<DownloadRecord>,
+        Vec<(String, String, String, u64)>,
+        BTreeMap<String, PeerStats>,
+    ) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         normalize_retry_families_if_needed(&mut inner);
         (
             inner.downloads.values().cloned().collect(),
             inner.pending.clone(),
+            inner.peers.clone(),
         )
     }
 
