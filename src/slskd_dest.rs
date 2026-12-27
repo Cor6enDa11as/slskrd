@@ -125,15 +125,7 @@ pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "у принятого файла нет имени".to_owned())?;
-    let (placeholder, target_name) = reserve_name(&dir, name)?;
-    if let Err(error) = publish(file, &dir, &target_name, owner) {
-        // Заглушку не оставляем: следующий лендинг увидит «занято» и создаст
-        // лишнюю ticks-копию.
-        drop(placeholder);
-        unlink_at(&dir, &target_name);
-        return Err(error);
-    }
-    drop(placeholder);
+    let target_name = publish(file, &dir, name, owner)?;
     // Запись имени в каталоге должна быть durable ДО статуса `succeeded`,
     // иначе после сбоя питания клиент увидит успех без файла.
     sync_dir(&dir)?;
@@ -216,117 +208,170 @@ fn sync_dir(dir: &File) -> Result<(), String> {
         .map_err(|error| format!("fsync каталога: {error}"))
 }
 
-/// Занять имя в каталоге атомарно. Возвращает ОТКРЫТЫЙ дескриптор заглушки и
-/// выбранное имя.
+/// Опубликовать файл под первым свободным именем. Возвращает выбранное имя.
 ///
-/// ⛔ `exists()` + `rename` — гонка: между проверкой и переименованием второй
-/// писатель успевает на то же имя, и `rename` затирает чужой файл. `create_new`
-/// (O_EXCL) — проверка, которая действительно атомарна.
+/// ⛔ Имя занимается атомарно самим переносом: `renameat2(RENAME_NOREPLACE)` (или
+/// `linkat`, где NOREPLACE не поддержан). Под финальным именем никогда не
+/// появляется ни пустой заглушки, ни недописанного файла — прежняя схема
+/// «create_new-заглушка, потом переписать её» показывала клиенту нулевой файл всё
+/// время копирования через границу ФС.
 ///
-/// ⛔ Дескриптор держим до публикации: переоткрытие по пути (`write`+`truncate`)
-/// разыменовывало симлинк, который клиент мог положить вместо заглушки, и root
-/// писал бы содержимое передачи в произвольный файл.
-fn reserve_name(dir: &File, name: &str) -> Result<(File, String), String> {
-    for attempt in 0..MAX_NAME_ATTEMPTS {
-        let candidate = if attempt == 0 {
-            name.to_owned()
-        } else {
-            ticks_copy(name, attempt)
-        };
-        let c_name = CString::new(candidate.clone())
-            .map_err(|_| format!("имя {candidate:?} содержит NUL"))?;
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::mode_t,
-            )
-        };
-        if fd >= 0 {
-            return Ok((unsafe { File::from_raw_fd(fd) }, candidate));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            continue;
-        }
-        return Err(format!("занять {candidate}: {error}"));
-    }
-    Err(format!(
-        "не удалось занять имя для {name}: {MAX_NAME_ATTEMPTS} попыток"
-    ))
-}
-
-/// Опубликовать файл под уже зарезервированным именем.
-///
-/// На одной ФС — `renameat` поверх собственной заглушки: атомарно, и `rename`
-/// заменяет саму запись имени, не разыменовывая симлинк. На разных ФС — сначала
-/// заполняется ВРЕМЕННЫЙ файл в том же каталоге, и уже он переименовывается
-/// поверх заглушки: под финальным именем никогда не бывает недописанного файла.
-/// Права и владелец ставятся по дескриптору до появления имени.
-fn publish(file: &Path, dir: &File, target_name: &str, owner: (u32, u32)) -> Result<(), String> {
-    // Права финального файла — на исходнике: на одной ФС rename сохраняет его
-    // inode, и path-основанный chmod после публикации был бы и лишним, и опасным.
+/// Права и владелец ставятся по дескриптору ДО публикации: path-основанные
+/// `chmod`/`chown` шли бы по симлинку, подложенному клиентом.
+fn publish(file: &Path, dir: &File, name: &str, owner: (u32, u32)) -> Result<String, String> {
     {
         let source = std::fs::File::open(file)
             .map_err(|error| format!("открыть {}: {error}", file.display()))?;
         set_handle_mode(&source, 0o644)?;
         set_handle_owner(&source, owner)?;
     }
-    match rename_path_to(file, dir, target_name) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {}
-        Err(error) => return Err(format!("перенос в {target_name}: {error}")),
+    // Одна ФС: переносим готовый файл сразу под финальное имя.
+    let mut crossing = false;
+    for attempt in 0..MAX_NAME_ATTEMPTS {
+        let candidate = candidate_name(name, attempt);
+        match place_path(file, dir, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if is_exists(&error) => continue,
+            Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+                crossing = true;
+                break;
+            }
+            Err(error) => return Err(format!("перенос в {candidate}: {error}")),
+        }
     }
+    if !crossing {
+        return Err(format!(
+            "не удалось занять имя для {name}: {MAX_NAME_ATTEMPTS} попыток"
+        ));
+    }
+    // Граница ФС: сначала заполняем скрытый временный файл рядом, затем занимаем
+    // имя уже готовым содержимым.
     let temp_name = format!(".slskrd-{}.tmp", uuid::Uuid::new_v4().simple());
     let temp = create_at(dir, &temp_name, 0o600)?;
-    let outcome = copy_into(file, &temp)
+    let prepared = copy_into(file, &temp)
         .and_then(|()| set_handle_mode(&temp, 0o644))
-        .and_then(|()| set_handle_owner(&temp, owner))
-        .and_then(|()| {
-            rename_name_to(dir, &temp_name, target_name)
-                .map_err(|error| format!("перенос в {target_name}: {error}"))
-        });
-    drop(temp);
-    if let Err(error) = outcome {
-        unlink_at(dir, &temp_name);
-        return Err(error);
+        .and_then(|()| set_handle_owner(&temp, owner));
+    let mut chosen: Option<String> = None;
+    let mut failure: Option<String> = None;
+    if let Err(error) = prepared {
+        failure = Some(error);
+    } else {
+        for attempt in 0..MAX_NAME_ATTEMPTS {
+            let candidate = candidate_name(name, attempt);
+            match place_name(dir, &temp_name, &candidate) {
+                Ok(()) => {
+                    chosen = Some(candidate);
+                    break;
+                }
+                Err(error) if is_exists(&error) => continue,
+                Err(error) => {
+                    failure = Some(format!("перенос в {candidate}: {error}"));
+                    break;
+                }
+            }
+        }
     }
-    std::fs::remove_file(file).map_err(|error| format!("удалить {}: {error}", file.display()))
+    drop(temp);
+    let Some(chosen) = chosen else {
+        unlink_at(dir, &temp_name);
+        return Err(failure.unwrap_or_else(|| {
+            format!("не удалось занять имя для {name}: {MAX_NAME_ATTEMPTS} попыток")
+        }));
+    };
+    std::fs::remove_file(file).map_err(|error| format!("удалить {}: {error}", file.display()))?;
+    Ok(chosen)
 }
 
-fn rename_path_to(source: &Path, dir: &File, name: &str) -> std::io::Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в пути"))?;
-    let name = CString::new(name)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
+/// Имя кандидата: первая попытка — исходное, дальше «тики»-копии как у slskd.
+fn candidate_name(name: &str, attempt: u64) -> String {
+    if attempt == 0 {
+        name.to_owned()
+    } else {
+        ticks_copy(name, attempt)
+    }
+}
+
+fn is_exists(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+}
+
+/// `renameat2(RENAME_NOREPLACE)`; `Ok(false)` — ядро/ФС такой флаг не знает.
+fn rename_noreplace(
+    from_dir: libc::c_int,
+    from: &CString,
+    to_dir: libc::c_int,
+    to: &CString,
+) -> std::io::Result<bool> {
+    // Значение флага из <linux/fs.h>; libc-константа есть не во всех сборках.
+    const RENAME_NOREPLACE: libc::c_long = 1;
     let rc = unsafe {
-        libc::renameat(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            dir.as_raw_fd(),
-            name.as_ptr(),
+        libc::syscall(
+            libc::SYS_renameat2,
+            from_dir as libc::c_long,
+            from.as_ptr(),
+            to_dir as libc::c_long,
+            to.as_ptr(),
+            RENAME_NOREPLACE,
         )
     };
     if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOSYS) | Some(libc::EINVAL) => Ok(false),
+        _ => Err(error),
     }
 }
 
-fn rename_name_to(dir: &File, from: &str, to: &str) -> std::io::Result<()> {
-    let from = CString::new(from)
+/// Занять имя готовым файлом (одна ФС). `linkat` — запасной путь: он тоже
+/// никогда не перезаписывает цель.
+fn place_path(source: &Path, dir: &File, name: &str) -> std::io::Result<()> {
+    let src = CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в пути"))?;
+    let dst = CString::new(name)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
-    let to = CString::new(to)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
-    let rc =
-        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
+    if rename_noreplace(libc::AT_FDCWD, &src, dir.as_raw_fd(), &dst)? {
+        return Ok(());
     }
+    if unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            dir.as_raw_fd(),
+            dst.as_ptr(),
+            0,
+        )
+    } == 0
+    {
+        return std::fs::remove_file(source);
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+/// Занять имя готовым временным файлом внутри того же каталога (граница ФС).
+fn place_name(dir: &File, from: &str, to: &str) -> std::io::Result<()> {
+    let src = CString::new(from)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
+    let dst = CString::new(to)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
+    if rename_noreplace(dir.as_raw_fd(), &src, dir.as_raw_fd(), &dst)? {
+        return Ok(());
+    }
+    if unsafe {
+        libc::linkat(
+            dir.as_raw_fd(),
+            src.as_ptr(),
+            dir.as_raw_fd(),
+            dst.as_ptr(),
+            0,
+        )
+    } == 0
+    {
+        unlink_at(dir, from);
+        return Ok(());
+    }
+    Err(std::io::Error::last_os_error())
 }
 
 fn create_at(dir: &File, name: &str, mode: u32) -> Result<File, String> {
