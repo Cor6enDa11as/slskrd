@@ -1676,6 +1676,71 @@ mod engine {
             assert_eq!(state.download("dl-2").unwrap().status, "succeeded");
         }
 
+        /// ⛔ `{"all": true}` раньше сносил ФАЙЛЫ всей истории: `files` по
+        /// умолчанию был `true`. Клиент просил «почистить записи» и терял файлы.
+        /// Теперь для `all` диск не трогается без явного `files: true`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn delete_all_keeps_files_unless_asked() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let staged = f.dir.join("staged.flac");
+            std::fs::write(&staged, b"fLaC").unwrap();
+            engine.state.put_download(crate::state::DownloadRecord {
+                id: "dl-keep".to_owned(),
+                user: "peer".to_owned(),
+                remote_path: "music/a.flac".to_owned(),
+                size: 4,
+                expected_size: 4,
+                transfer_size: Some(4),
+                status: "succeeded".to_owned(),
+                priority: 5,
+                bytes_downloaded: 4,
+                local_path: Some(staged.to_string_lossy().into_owned()),
+                error: None,
+                query: None,
+                retry_of: None,
+                retry_family: None,
+                destination: None,
+                batch_id: None,
+                created_at: 1,
+                queue_position: None,
+                attribs: crate::state::AudioAttribs::default(),
+            });
+            let app = crate::api::router(
+                engine.clone(),
+                Some("clean-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/downloads/delete")
+                        .header("x-api-key", "clean-key-0123456789")
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"all":true}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(
+                staged.exists(),
+                "«почистить записи» не должно удалять файлы без явного files:true"
+            );
+            assert!(
+                engine.state.download("dl-keep").is_none(),
+                "сама запись обязана исчезнуть"
+            );
+            engine.shutdown().await.unwrap();
+        }
+
         /// Три контракта из аудита API:
         /// 1) подсказка «пароль ещё admin/admin» не уходит ключу — только живому
         ///    входу в UI (`/api/session` это поле анониму уже не отдаёт);
