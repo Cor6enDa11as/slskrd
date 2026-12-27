@@ -20,8 +20,11 @@ an API key cannot sign into the web UI's admin actions (see below).
 - **Password storage** — argon2id with a random 16-byte salt; no plaintext password is
   written anywhere. Changing it rewrites `web_auth.json` atomically (tmp + rename, 0600).
 - **Sessions** — random uuid v4 identifiers held in memory, `Set-Cookie: ***
-  HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` (30 days). No token in
-  `localStorage`; a restart invalidates every session.
+  HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` (30 days), plus `Secure` when the
+  request arrived over the HTTPS listener (the flag follows the transport, so a plain-HTTP
+  listener keeps working; browsers would otherwise refuse to store the cookie). No token in
+  `localStorage`; a restart invalidates every session. All `Cookie` headers and duplicate names
+  are checked — a planted cookie with the same name cannot shadow the real one.
 - **Sign-in throttling** — 5 consecutive failures → `429` with `Retry-After`, the pause
   doubles from 5 s up to 300 s; counters are kept globally and per client IP.
 - **Session-only administration** — changing web credentials, revealing or rotating the

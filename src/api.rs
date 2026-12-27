@@ -721,9 +721,13 @@ fn session_cookie_id(web: &crate::webauth::WebAuth, headers: &HeaderMap) -> Opti
         .find(|id| web.session_valid(id))
 }
 
-fn set_session_cookie(id: &str) -> String {
+fn set_session_cookie(id: &str, secure: bool) -> String {
+    // Secure только на TLS-листенере: на http:// он превращает вход в петлю
+    // (браузер не сохраняет cookie), поэтому флаг берётся из транспорта, а не
+    // из конфига — один и тот же роутер обслуживает оба листенера.
+    let secure = if secure { "; Secure" } else { "" };
     format!(
-        "{}={id}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+        "{}={id}; Path=/; HttpOnly; SameSite=Strict{secure}; Max-Age={}",
         crate::webauth::SESSION_COOKIE,
         crate::webauth::SESSION_TTL_SECONDS
     )
@@ -736,10 +740,17 @@ fn clear_session_cookie() -> String {
     )
 }
 
+/// Метка транспорта: запрос пришёл по TLS-листенеру (см. HTTPS-сервер в
+/// `main.rs`, который вешает её на свой роутер). Нужна только для атрибута
+/// `Secure` у cookie сессии: на голом HTTP такой атрибут превратил бы вход в
+/// петлю, а на TLS без него cookie уезжает открытым текстом при downgrade.
+#[derive(Clone, Copy, Debug)]
+pub struct SecureTransport;
+
 /// 204 + cookie сессии: тело не нужно, браузер сам пошлёт cookie дальше.
-fn session_created(id: &str) -> Response {
+fn session_created(id: &str, secure: bool) -> Response {
     let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Ok(value) = set_session_cookie(id).parse() {
+    if let Ok(value) = set_session_cookie(id, secure).parse() {
         response
             .headers_mut()
             .insert(axum::http::header::SET_COOKIE, value);
@@ -920,6 +931,7 @@ async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Resp
 async fn web_login(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    secure: Option<axum::Extension<SecureTransport>>,
     _headers: HeaderMap,
     Json(body): Json<WebLoginRequest>,
 ) -> Response {
@@ -933,7 +945,7 @@ async fn web_login(
         Some(&body.code),
     );
     match session {
-        Ok(id) => session_created(id.as_str()),
+        Ok(id) => session_created(id.as_str(), secure.is_some()),
         Err(LoginError::TooManyAttempts(seconds)) => (
             StatusCode::TOO_MANY_REQUESTS,
             [("retry-after", seconds.to_string())],
@@ -3250,6 +3262,67 @@ pub(crate) fn folder_order_response(user: String, order: FolderOrder) -> Respons
         "next": "/api/downloads",
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod session_cookie_tests {
+    use super::*;
+
+    /// `Secure` только на TLS-листенере: на голом HTTP такой атрибут не даёт
+    /// браузеру сохранить cookie, и вход превращается в петлю.
+    #[test]
+    fn the_session_cookie_is_secure_only_over_tls() {
+        let plain = set_session_cookie("abc", false);
+        assert!(!plain.contains("Secure"), "{plain}");
+        assert!(plain.contains("HttpOnly"), "{plain}");
+        assert!(plain.contains("SameSite=Strict"), "{plain}");
+        let tls = set_session_cookie("abc", true);
+        assert!(tls.contains("; Secure;"), "{tls}");
+        assert!(tls.contains("Max-Age="), "{tls}");
+    }
+
+    /// Дубли имени: валидная сессия должна находиться, даже если первая одноимённая
+    /// cookie подложена.
+    #[test]
+    fn a_bogus_cookie_does_not_shadow_a_valid_one() {
+        let web = crate::webauth::WebAuth::in_memory_default();
+        let id = web.login(None, "admin", "admin", None).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "cookie",
+            axum::http::HeaderValue::from_str(&format!("{}={id}", crate::webauth::SESSION_COOKIE))
+                .unwrap(),
+        );
+        headers.append(
+            "cookie",
+            axum::http::HeaderValue::from_str(&format!(
+                "{}=bogus; other=1",
+                crate::webauth::SESSION_COOKIE
+            ))
+            .unwrap(),
+        );
+        // Подложенная первой «bogus» не должна скрыть настоящую.
+        assert!(session_cookie_ok(&web, &headers));
+        let mut reversed = HeaderMap::new();
+        reversed.append(
+            "cookie",
+            axum::http::HeaderValue::from_str(&format!(
+                "{}=bogus; other=1",
+                crate::webauth::SESSION_COOKIE
+            ))
+            .unwrap(),
+        );
+        reversed.append(
+            "cookie",
+            axum::http::HeaderValue::from_str(&format!("{}={id}", crate::webauth::SESSION_COOKIE))
+                .unwrap(),
+        );
+        assert!(session_cookie_ok(&web, &reversed));
+        assert_eq!(
+            session_cookie_id(&web, &headers).as_deref(),
+            Some(id.as_str())
+        );
+    }
 }
 
 #[cfg(test)]
