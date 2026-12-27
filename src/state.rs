@@ -496,6 +496,12 @@ mod retry_tests;
 pub struct Inner {
     /// Completed received; keep the slot and protect validation from cancellation.
     pub finalizing: std::collections::HashSet<String>,
+    /// Записи, по которым терминальное уведомление (webhook + событие
+    /// `download.complete`) уже отправлено. Терминальный исход ставят ДВА пути —
+    /// watcher в конце своей работы и сторож зависаний (`cancel_stuck`), — и без
+    /// этого набора подписчик получал два одинаковых события. Набор не
+    /// персистится: после рестарта терминальные записи никого не уведомляют.
+    pub noticed: std::collections::HashSet<String>,
     pub downloads: HashMap<String, DownloadRecord>,
     /// Очередь ожидающих слотов: (id, user, remote_path, size).
     pub pending: Vec<(String, String, String, u64)>,
@@ -1051,6 +1057,16 @@ impl State {
         inner.downloads.get(id).cloned()
     }
 
+    /// Право на ОДНО терминальное уведомление по записи: `true` — этот вызов
+    /// первый, ему и отправлять webhook/событие; `false` — уже отправлено.
+    ///
+    /// ⛔ Терминальный исход ставят два пути (`cancel_stuck` и watcher), поэтому
+    /// «просто отправить» давало бы подписчику два одинаковых события.
+    pub fn claim_terminal_notice(&self, id: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.noticed.insert(id.to_owned())
+    }
+
     /// Обрезать историю: держим не больше `keep` записей, выкидывая самые старые
     /// ЗАВЕРШЁННЫЕ. Незавершённые (queued/running) не трогаем никогда.
     pub fn trim_history(&self, keep: usize) {
@@ -1077,6 +1093,12 @@ impl State {
             inner.remove_download(&id);
             inner.progress.remove(&id);
             inner.remote_queued.remove(&id);
+        }
+        // Метки «уведомление отправлено» живут ровно столько же, сколько записи:
+        // иначе набор растёт всю жизнь процесса.
+        if !inner.noticed.is_empty() {
+            let live: std::collections::HashSet<String> = inner.downloads.keys().cloned().collect();
+            inner.noticed.retain(|id| live.contains(id));
         }
     }
 
