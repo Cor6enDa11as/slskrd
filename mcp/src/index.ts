@@ -731,6 +731,8 @@ server.registerTool(
       "Block until every given download reaches a terminal state (Completed, Succeeded / " +
       "Completed, Errored / Completed, Cancelled) or the timeout expires. Polls " +
       "GET /api/downloads for you, so an agent does not have to loop slskrd_download_status. " +
+      "An unknown id fails IMMEDIATELY with code:'not_found' instead of waiting for the timeout, " +
+      "and only unknown ids in a batch answer status:'not_found' once the known ones finish. " +
       "A timeout is NOT an error: it answers status:'timeout' with the current states, so you " +
       "can decide to wait again, cancel, or retry. Pass `id` for one download or `ids` for a batch.",
     inputSchema: {
@@ -795,19 +797,36 @@ server.registerTool(
       };
 
       let downloads = await snapshot();
+      // ⛔ `not_found` не терминален по своей природе, и раньше опечатка в id
+      // висела до самого таймаута (300 с, максимум 900). Ошибка, видимая в
+      // первом же снимке, должна закрывать вызов сразу.
+      if (downloads.every((row) => row.state === "not_found")) {
+        throw Object.assign(new Error("download ids not found — check the id (or the record was deleted)"), {
+          code: "not_found",
+          retryable: false,
+          detail: { downloads },
+        });
+      }
+      // Неизвестный id в батче не должен блокировать ожидание остальных:
+      // окончание — терминальное состояние ИЛИ `not_found`.
+      const settled = (row: { state: string }) =>
+        isTerminalState(row.state) || row.state === "not_found";
       // Терминальность проверяем и до первого сна: завершённая запись
       // отвечает сразу, без искусственной паузы в один интервал.
-      while (!downloads.every((row) => isTerminalState(row.state))) {
+      while (!downloads.every(settled)) {
         const remaining = timeoutMs - (Date.now() - startedAt);
         if (remaining <= 0) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
         if (Date.now() - startedAt >= timeoutMs) break;
         downloads = await snapshot();
       }
+      const missing = downloads.filter((row) => row.state === "not_found").map((row) => row.id);
       const completed = downloads.every((row) => isTerminalState(row.state));
       return success({
-        status: completed ? "completed" : "timeout",
+        // `not_found` в ответе — не «файл готов»: этих id демон не знает.
+        status: completed ? "completed" : missing.length ? "not_found" : "timeout",
         elapsed_ms: Date.now() - startedAt,
+        ...(missing.length ? { missing } : {}),
         downloads,
       });
     } catch (error) {
