@@ -23,9 +23,34 @@ import { z } from "zod";
 const env = process.env;
 const BASE = (env.SLSKRD_URL ?? "http://127.0.0.1:5030").replace(/\/+$/, "");
 const TOKEN = env.SLSKRD_API_TOKEN ?? "";
-/** Худший случай подбора в `/api/fetch` (секунды): 3 кандидата, по 15 с +
- *  один поиск 15 с. Выходит 60; запас держим на стороне вызова. */
-const WORST_CASE_PICK_SECONDS = 60;
+/** Таймаут одного быстрого `api()`-вызова к демону. */
+const DEFAULT_CALL_TIMEOUT_MS = 60_000;
+/** Верхняя граница окна поиска, которое адаптер готов ждать.
+ *
+ * `search_timeout_seconds` демона не ограничен сверху (`src/config.rs`), а в
+ * `/api/stats` его нет, читать конфиг адаптер не может — поэтому берём его из
+ * окружения (`SLSKRD_SEARCH_TIMEOUT_SECONDS`, дефолт — заводские 15 с демона) и
+ * ЖЁСТКО режем до `MAX_SEARCH_WINDOW_S`. При окне 120 с 60-секундный `api()`
+ * рвал соединение: поиск доигрывался в пустоту, живой SSE-поиск отменялся, а
+ * `/api/fetch` успевал создать загрузку — id терялся и передача шла «в никуда».
+ */
+const MAX_SEARCH_WINDOW_S = 60;
+const SEARCH_WINDOW_S = (() => {
+  const raw = Number(env.SLSKRD_SEARCH_TIMEOUT_SECONDS ?? 15);
+  if (!Number.isFinite(raw) || raw < 1) return 15;
+  return Math.min(Math.round(raw), MAX_SEARCH_WINDOW_S);
+})();
+/** Бюджет запроса, который ждёт поиск: окно + запас на очередь движка
+ * (поиск ставится в общую очередь, поэтому дефолтные 15 с могут стать
+ * «15 с + ожидание»). Ниже прежних 60 с не опускаем. */
+const SEARCH_CALL_TIMEOUT_MS = Math.max(
+  DEFAULT_CALL_TIMEOUT_MS,
+  SEARCH_WINDOW_S * 1000 + 30_000,
+);
+/** Худший случай подбора в `/api/fetch` (секунды): один поиск
+ * (`SEARCH_WINDOW_S`) + до трёх кандидатов по 15 с ожидания старта передачи.
+ * При заводских 15 с выходит 60 — прежняя константа. */
+const WORST_CASE_PICK_SECONDS = SEARCH_WINDOW_S + 45;
 /** Сколько кандидатов отдавать, если агент не просил иначе. */
 const DEFAULT_SEARCH_LIMIT = 10;
 /** Потолок демона: `MAX_SEARCH_LIMIT` в его коде. */
@@ -82,7 +107,7 @@ function requireDownloadId(body: unknown): string {
 async function api<T = Json>(
   path: string,
   init: RequestInit = {},
-  timeoutMs = 60_000,
+  timeoutMs = DEFAULT_CALL_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -154,7 +179,7 @@ async function api<T = Json>(
 }
 
 /** Consume a live SSE search and return the final `done` payload plus update count. */
-async function streamSearch(path: string, timeoutMs = 60_000): Promise<Json> {
+async function streamSearch(path: string, timeoutMs = SEARCH_CALL_TIMEOUT_MS): Promise<Json> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -394,21 +419,28 @@ server.registerTool(
   },
   async ({ query, limit, lossless_only, free_slot_only, dedupe }) => {
     try {
-      const body = await api("/api/searches", {
-        method: "POST",
-        body: JSON.stringify({
-          query,
-          limit: limit ?? DEFAULT_SEARCH_LIMIT,
-          // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
-          // `#[serde(default)]` = false), а адаптер молча включал dedupe.
-          // Описание подаёт dedupe как опцию — контракт должен совпадать с
-          // демоном, иначе агент теряет других пиров и не знает об этом.
-          // Найдено ревью Gemini и повторно Qwen.
-          dedupe: dedupe ?? false,
-          lossless_only: lossless_only ?? false,
-          free_slot_only: free_slot_only ?? false,
-        }),
-      });
+      const body = await api(
+        "/api/searches",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            query,
+            limit: limit ?? DEFAULT_SEARCH_LIMIT,
+            // ⛔ Демон по умолчанию НЕ схлопывает поверх api (SearchRequest:
+            // `#[serde(default)]` = false), а адаптер молча включал dedupe.
+            // Описание подаёт dedupe как опцию — контракт должен совпадать с
+            // демоном, иначе агент теряет других пиров и не знает об этом.
+            // Найдено ревью Gemini и повторно Qwen.
+            dedupe: dedupe ?? false,
+            lossless_only: lossless_only ?? false,
+            free_slot_only: free_slot_only ?? false,
+          }),
+        },
+        // ⛔ 60 с были выведены из заводских 15 с окна поиска: при
+        // `search_timeout_seconds = 120` адаптер рвал соединение, а демон
+        // доигрывал поиск в пустоту. Бюджет теперь из окна + запас на очередь.
+        SEARCH_CALL_TIMEOUT_MS,
+      );
       return success({
         ok: true,
         ...body,
@@ -444,8 +476,13 @@ server.registerTool(
         .number()
         .int()
         .min(1)
+        .max(MAX_SEARCH_WINDOW_S)
         .optional()
-        .describe("Search window in seconds (capped by the daemon's search_timeout_seconds)"),
+        .describe(
+          `Search window in seconds (default and max ${SEARCH_WINDOW_S}: the adapter requires ` +
+            "the daemon's `search_timeout_seconds` to be ≤ " +
+            `${MAX_SEARCH_WINDOW_S}, otherwise large windows outlive the adapter's call budget)`,
+        ),
     },
     annotations: { readOnlyHint: true },
   },
@@ -459,7 +496,13 @@ server.registerTool(
         free_slot_only: String(free_slot_only ?? false),
       });
       if (timeout_seconds !== undefined) params.set("timeout_seconds", String(timeout_seconds));
-      const body = await streamSearch(`/api/searches/stream?${params.toString()}`);
+      // Окно поиска больше бюджета вызова означало бы обрыв SSE на середине —
+      // а вместе с ним отмену поиска на стороне демона (`LiveSearch::drop`).
+      const windowS = Math.min(timeout_seconds ?? SEARCH_WINDOW_S, MAX_SEARCH_WINDOW_S);
+      const body = await streamSearch(
+        `/api/searches/stream?${params.toString()}`,
+        Math.max(SEARCH_CALL_TIMEOUT_MS, windowS * 1000 + 15_000),
+      );
       return success({
         ok: true,
         ...body,
@@ -518,10 +561,10 @@ server.registerTool(
           }),
         },
         // ⛔ Подбор у демона — не «до минуты», как писал комментарий в api.rs:
-        // `search_timeout` (15 с) × до трёх кандидатов × 15 с ожидания старта =
-        // до ~60 с ДО первого байта. При `wait_seconds = 0` прежние 30 с рвали
-        // соединение ровно на 30-й секунде, и агент терял уже выданный id.
-        // Теперь бюджет покрывает худший подбор + ожидание пользователя.
+        // окно поиска (`SEARCH_WINDOW_S`) × до трёх кандидатов × 15 с ожидания
+        // старта. При `wait_seconds = 0` прежние 30 с рвали соединение ровно на
+        // 30-й секунде, и агент терял уже выданный id. Теперь бюджет покрывает
+        // худший подбор + ожидание пользователя.
         (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 30)) * 1000 + 15_000,
       );
       return success({ ok: true, ...(body as Json) });
