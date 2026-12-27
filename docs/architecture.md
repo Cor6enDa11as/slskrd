@@ -62,9 +62,19 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
   crash leaves either the old or the new snapshot, never a torn one. A failed commit is
   reported to the client as `503 persistence_failed` with the download id, and `/api/status`
   shows `degraded`.
+- The pre-0.12 `downloads.json` / `pending.json` pair is read once, when `state.json` does not
+  exist yet, and nothing is written on that read. Once a canonical generation is committed,
+  both files are renamed to `*.migrated` (content kept, not deleted): otherwise a later loss of
+  `state.json` — manual delete, partial restore from a backup — would silently resurrect the
+  pre-migration queue and drop the peer book. To fall back by hand, stop the daemon and rename
+  `downloads.json.migrated` / `pending.json.migrated` back.
+- History, queue and peer reputation are captured under one state lock (`State::full_snapshot`),
+  so a saved generation never mixes an outcome with a reputation recorded for a different one.
 - `.part` files carry a manifest (`partial_identity`) of peer, remote path and size; on
   restart the engine restores resumable downloads and marks orphans `failed` instead of
-  silently overwriting them.
+  silently overwriting them. The manifest is staged through a temp file named after the
+  basename, removed under the same per-basename lock before creation, so a `SIGKILL` between
+  create and `rename` cannot block that download with `EEXIST` for good.
 
   This is not theory: a real download was killed with `SIGKILL` mid-transfer on the
   production daemon (0.12.6). At the moment of the kill the record stood at

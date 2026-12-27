@@ -11,11 +11,9 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8] = b"SLskResume\0\x01";
 const MAX: usize = 1024 * 1024;
-static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 thread_local! { static FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) }; }
 #[cfg(test)]
@@ -309,8 +307,18 @@ pub fn salvageable_full_size(
     Ok((file.metadata()?.len() == size).then_some(size))
 }
 
+/// Temp name for the admission manifest. It is keyed to the basename and fixed,
+/// so a leftover from a SIGKILLed admission is removable under the same
+/// per-basename lock `admit_transfer` already holds. A pid+counter name is
+/// reproducible across restarts (pid namespaces reuse pids) and O_EXCL then
+/// refuses that download forever; a random name would leak one file per kill.
+fn admission_temp_name(basename: &str) -> String {
+    format!(".soulseek-identity-{}.tmp", md5(basename))
+}
+
 /// Caller holds the basename lock through the lifetime of the partial.
 pub(crate) fn admit(dir: &Directory, user: &str, filename: &str, size: u64) -> io::Result<()> {
+    let base = basename(filename)?;
     if let Some(old) = read(dir, user, filename)? {
         // Legacy partial names use only 32 hash bits. Never reuse a colliding
         // old-size partial when switching durable identities.
@@ -320,14 +328,13 @@ pub(crate) fn admit(dir: &Directory, user: &str, filename: &str, size: u64) -> i
             return Err(invalid());
         }
     }
-    let name = manifest_name(basename(filename)?);
+    let name = manifest_name(base);
     let bytes = encode(user, filename, size)?;
-    let temp = format!(
-        ".soulseek-identity-{}-{}.tmp",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    // Exclusive creation: a stale temp or symlink cannot be followed or truncated.
+    let temp = admission_temp_name(base);
+    // Stale temp from a killed admission is removed under the per-basename lock
+    // (no other writer can own this name right now), so it cannot block us.
+    dir.remove(&temp);
+    // Exclusive creation: a symlink cannot be followed or truncated.
     let mut file = dir.open_file(&temp, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
     let outcome = (|| {
         stage("manifest-write")?;
@@ -365,7 +372,7 @@ mod tests {
             "slskrd-pid-{}-{}-{}",
             std::process::id(),
             tag,
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&path).unwrap();
         path
@@ -442,6 +449,23 @@ mod tests {
         assert_eq!(
             salvageable_full_size("peer", "y.flac", d).unwrap(),
             Some(100)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_admission_temp_never_blocks_admission() {
+        let dir = scratch("stale-temp");
+        let d = dir.to_str().unwrap();
+        // SIGKILL между созданием temp и rename: имя детерминировано по
+        // basename, и раньше O_EXCL отказывал такой загрузке навсегда.
+        let stale = dir.join(admission_temp_name("s.flac"));
+        fs::write(&stale, b"half-written manifest").unwrap();
+        admit_transfer(d, "peer", "music/s.flac", 10).unwrap();
+        assert!(!stale.exists(), "устаревший temp должен быть снят");
+        assert_eq!(
+            durable_partial_size("peer", "music/s.flac", d).unwrap(),
+            Some(10)
         );
         let _ = fs::remove_dir_all(&dir);
     }

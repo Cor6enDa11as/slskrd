@@ -184,28 +184,16 @@ impl Store {
 
     pub fn save_state(&self, state: &crate::state::State) -> io::Result<()> {
         // Capture only AFTER acquiring the writer lock to prevent stale queued saves.
+        // One state lock for all three parts: history, queue and peer book must be
+        // the same generation, otherwise a restart restores a pair that never existed.
         let _guard = self.save_mutex.lock().unwrap_or_else(|p| p.into_inner());
-        let (mut downloads, pending) = state.persistence_snapshot();
-        let peers = state.peer_snapshot();
+        let (mut downloads, pending, peers) = state.full_snapshot();
         downloads.sort_by(|a, b| a.id.cmp(&b.id));
         self.report_save(self.write_snapshot(Snapshot {
             downloads,
             pending,
             peers,
         }))
-    }
-
-    /// Replace history without silently dropping an existing queue. Refuse corrupt input.
-    pub fn save(&self, records: &[DownloadRecord]) -> io::Result<()> {
-        let _guard = self.save_mutex.lock().unwrap_or_else(|p| p.into_inner());
-        self.report_save((|| {
-            let snapshot = self.load_snapshot()?;
-            self.write_snapshot(Snapshot {
-                downloads: records.to_vec(),
-                pending: snapshot.pending,
-                peers: snapshot.peers,
-            })
-        })())
     }
 
     /// Test-only seam: fail the next write at `stage` (`before_write`,
@@ -281,8 +269,49 @@ impl Store {
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
+        } else {
+            retire_legacy(parent);
         }
         result.map_err(|e| contextual(&self.path, "save", &e, e.kind()))
+    }
+}
+
+/// Retire the pre-migration pair once a canonical generation is durable.
+///
+/// Load treats `state.json` absent as "legacy directory", so leaving
+/// `downloads.json`/`pending.json` beside a working state directory means that
+/// any later loss of `state.json` (manual delete, partial restore) silently
+/// resurrects the pre-migration queue and drops the peer book. Renaming — not
+/// deleting — keeps the evidence for a manual rollback or recovery.
+fn retire_legacy(state_dir: &Path) {
+    let mut renamed = false;
+    for name in ["downloads.json", "pending.json"] {
+        let from = state_dir.join(name);
+        let to = state_dir.join(format!("{name}.migrated"));
+        match std::fs::rename(&from, &to) {
+            Ok(()) => renamed = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    event = "persistence.legacy_not_retired",
+                    path = %from.display(),
+                    error = %error,
+                    "could not retire pre-migration state file"
+                );
+                return;
+            }
+        }
+    }
+    if !renamed {
+        return;
+    }
+    if let Err(error) = sync_directory(state_dir) {
+        tracing::warn!(
+            event = "persistence.legacy_not_retired",
+            path = %state_dir.display(),
+            error = %error,
+            "legacy files renamed but the directory entry was not synchronized"
+        );
     }
 }
 
@@ -355,7 +384,7 @@ mod tests {
         let guard = store.save_mutex.lock().unwrap();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            clone.save(&[]).unwrap();
+            clone.save_state(&State::default()).unwrap();
             tx.send(()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
@@ -365,6 +394,28 @@ mod tests {
         worker.join().unwrap();
         assert!(store.load().unwrap().is_empty());
         std::fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_canonical_generation_retires_the_legacy_pair() {
+        let store = store();
+        let dir = directory(&store);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("downloads.json"), "[]").unwrap();
+        std::fs::write(dir.join("pending.json"), "[]").unwrap();
+
+        store.save_state(&State::default()).unwrap();
+        assert!(store.path.exists());
+        for name in ["downloads.json", "pending.json"] {
+            assert!(!dir.join(name).exists(), "{name} must be retired");
+            assert!(dir.join(format!("{name}.migrated")).exists());
+        }
+        // The canonical file is the only source now: losing it must not
+        // resurrect the pre-migration pair.
+        std::fs::remove_file(&store.path).unwrap();
+        let snapshot = store.load_snapshot().unwrap();
+        assert!(snapshot.downloads.is_empty() && snapshot.pending.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -406,7 +457,6 @@ mod tests {
         })
         .join()
         .is_err());
-        store.save(&[]).unwrap();
         store.save_state(&State::default()).unwrap();
         assert!(store.load_snapshot().unwrap().pending.is_empty());
         std::fs::remove_dir_all(store.path.parent().unwrap()).unwrap();
