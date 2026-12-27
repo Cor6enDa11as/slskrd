@@ -1674,6 +1674,96 @@ mod engine {
             assert_eq!(state.download("dl-2").unwrap().status, "succeeded");
         }
 
+        /// Три контракта из аудита API:
+        /// 1) подсказка «пароль ещё admin/admin» не уходит ключу — только живому
+        ///    входу в UI (`/api/session` это поле анониму уже не отдаёт);
+        /// 2) неизвестный id отмены — `404` с `code:"not_found"`, как обещает
+        ///    спека (было `409`, то есть «сейчас нельзя» вместо «нет такой»);
+        /// 3) `read_only`-ключ может заказать загрузку: `docs/security.md`
+        ///    обещает «reading and ordering downloads», а маршрут отвечал 403.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn api_contracts_from_the_audit() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let mut keys = std::collections::HashMap::new();
+            keys.insert(
+                "ro".to_owned(),
+                crate::config::ApiKeyConfig {
+                    key: "read-only-key-0123456789".into(),
+                    role: "read_only".into(),
+                    cidr: String::new(),
+                },
+            );
+            let app = crate::api::router(
+                engine.clone(),
+                Some("contract-key-0123456789".into()),
+                keys,
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory_default()),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |method: &'static str,
+                        uri: &'static str,
+                        body: Option<&'static str>,
+                        key: &'static str| {
+                let app = app.clone();
+                async move {
+                    let mut builder = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-api-key", key);
+                    if body.is_some() {
+                        builder = builder.header("content-type", "application/json");
+                    }
+                    app.oneshot(builder.body(Body::from(body.unwrap_or_default())).unwrap())
+                        .await
+                        .unwrap()
+                }
+            };
+
+            let settings = call("GET", "/api/settings", None, "contract-key-0123456789").await;
+            assert_eq!(settings.status(), 200);
+            let bytes = axum::body::to_bytes(settings.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                text.contains("\"default_password\":false"),
+                "ключ не должен узнавать, что вход открыт по умолчанию: {text}"
+            );
+
+            let missing = call(
+                "DELETE",
+                "/api/downloads/there-is-no-such-id",
+                None,
+                "contract-key-0123456789",
+            )
+            .await;
+            assert_eq!(missing.status(), 404, "спека: NotFound, а не Conflict");
+            let bytes = axum::body::to_bytes(missing.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&bytes).contains("\"not_found\""));
+
+            let order = call(
+                "POST",
+                "/api/downloads",
+                Some(r#"{"user":"peer","remotePath":"a.flac","size":8}"#),
+                "read-only-key-0123456789",
+            )
+            .await;
+            assert_ne!(
+                order.status(),
+                403,
+                "read_only-ключ обязан уметь заказывать загрузку"
+            );
+
+            engine.shutdown().await.unwrap();
+        }
+
         /// `GET /api/v0/searches` — список в форме slskd `Search[]`.
         ///
         /// ⛔ Раньше маршрута не было: клиент (aurral) получал 405 и показывал

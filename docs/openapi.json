@@ -557,13 +557,37 @@
         ],
         "responses": {
           "200": {
-            "description": "Список записей загрузок",
+            "description": "Страница записей загрузок: объект с метаданными (не массив)",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/DownloadRecord"
+                  "type": "object",
+                  "required": [
+                    "downloads",
+                    "returned",
+                    "total",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "downloads": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DownloadRecord"
+                      },
+                      "description": "Записи, новые последними, не больше `limit`"
+                    },
+                    "returned": {
+                      "type": "integer",
+                      "description": "Сколько записей в этом ответе"
+                    },
+                    "total": {
+                      "type": "integer",
+                      "description": "Сколько всего записей в истории"
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "История больше `limit`: ответ — только хвост"
+                    }
                   }
                 }
               }
@@ -1158,13 +1182,39 @@
         ],
         "responses": {
           "200": {
-            "description": "Список пиров",
+            "description": "Страница пиров: объект с метаданными (не массив)",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "type": "object"
+                  "type": "object",
+                  "required": [
+                    "peers",
+                    "returned",
+                    "total",
+                    "banned",
+                    "truncated"
+                  ],
+                  "properties": {
+                    "peers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      },
+                      "description": "Статистика пиров: забаненные первыми, затем по числу попыток"
+                    },
+                    "returned": {
+                      "type": "integer"
+                    },
+                    "total": {
+                      "type": "integer"
+                    },
+                    "banned": {
+                      "type": "integer",
+                      "description": "Сколько пиров забанено (до фильтра `banned_only`)"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    }
                   }
                 }
               }
