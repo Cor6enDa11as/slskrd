@@ -100,24 +100,31 @@ async function api<T = Json>(
     });
     const text = await response.text();
     let body: unknown;
+    let parsed = false;
     try {
       body = JSON.parse(text);
+      parsed = true;
     } catch {
-      // ⛔ Не-JSON при 2xx раньше уезжал агенту как {ok: true, error: "<html>"}
-      // — типичный случай «SLSKRD_URL указывает на чужой сервис». Молчаливый
-      // успех здесь дороже ошибки. Найдено ревью Claude.
-      throw Object.assign(new Error(`не JSON в ответе ${path}: ${text.slice(0, 200)}`), {
-        code: "bad_response",
-        retryable: false,
-        status: response.status,
-      });
+      // Сырой текст не выбрасываем: ниже он станет причиной ошибки, если
+      // статус неуспешный, или поводом для `bad_response`, если успешный.
     }
     if (!response.ok) {
-      const detail = body as Json;
+      // ⛔ Раньше тело разбиралось ДО проверки статуса: text/plain-отказ axum
+      // (`422 Failed to deserialize the JSON body into the target type`, пустой
+      // 404 старого демона) объявлялся `bad_response` — «сервер сломан» вместо
+      // «неверный аргумент» / «демон устарел», и `status` с телом пропадали.
+      // Порядок теперь правильный: статус решает, тело только уточняет.
+      const detail: Json =
+        parsed && body !== null && typeof body === "object" && !Array.isArray(body)
+          ? (body as Json)
+          : { error: text.trim().slice(0, 300) || `HTTP ${response.status}` };
       // ⛔ `>= 500` не покрывает 429: демон (и любой посредник) отвечает так
       // при «одна операция за раз» — это временно, повтор после паузы
       // правильнее, чем смена стратегии. Найдено ревью Gemini.
       const { error: _error, code: _code, retryable: _retryable, ...rest } = detail;
+      // Не-JSON тело сохраняем целиком (в пределах разумного): в нём и лежит
+      // объяснение отказа.
+      if (!parsed) rest.raw = text.slice(0, 300);
       throw Object.assign(new Error(String(detail.error ?? `HTTP ${response.status}`)), {
         // ⛔ Общий `http_error` склеивал «неверный токен» (чинить конфиг),
         // «id не найден» (прекратить опрос) и «демон занят» (подождать) в один
@@ -128,6 +135,16 @@ async function api<T = Json>(
         // Всё, что демон прислал сверх текста ошибки (id, state, query) —
         // агенту нужно: без id он не может ни проверить, ни повторить.
         detail: rest,
+      });
+    }
+    if (!parsed) {
+      // ⛔ Не-JSON при 2xx раньше уезжал агенту как {ok: true, error: "<html>"}
+      // — типичный случай «SLSKRD_URL указывает на чужой сервис». Молчаливый
+      // успех здесь дороже ошибки. Найдено ревью Claude.
+      throw Object.assign(new Error(`не JSON в ответе ${path}: ${text.slice(0, 200)}`), {
+        code: "bad_response",
+        retryable: false,
+        status: response.status,
       });
     }
     return body as T;
@@ -226,6 +243,7 @@ function failure(error: unknown) {
     hint?: string;
     detail?: Record<string, unknown>;
     name?: string;
+    status?: number;
     cause?: { code?: string; message?: string };
   };
   // ⛔ `fetch` не кладёт сетевую причину в `e.code`: отказ соединения — это
@@ -270,6 +288,7 @@ function failure(error: unknown) {
     error: fullMessage,
     code,
     retryable,
+    ...(typeof e.status === "number" ? { status: e.status } : {}),
     ...(e.detail ?? {}),
     ...(hint ? { hint } : {}),
   });
