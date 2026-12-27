@@ -13,7 +13,8 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -38,6 +39,10 @@ const MAX_BLOCK_SECONDS: u64 = 300;
 const ATTEMPT_TTL: Duration = Duration::from_secs(15 * 60);
 /// Потолок размера карты адресов (защита от наплыва уникальных IP).
 const MAX_TRACKED_IPS: usize = 1024;
+/// Сколько argon2-проверок входа может идти одновременно. Один вход с
+/// 10-символьным «кодом» стоит до 11 хешей (по 19 МиБ), и без потолка пачка
+/// таких запросов съедает CPU и память процесса.
+const MAX_CONCURRENT_HASHES: usize = 3;
 /// Потолок числа живых сессий; старейшая вытесняется.
 const MAX_SESSIONS: usize = 64;
 
@@ -140,6 +145,65 @@ pub struct WebAuth {
     inner: Mutex<Inner>,
     /// Сериализует запись файла кредов (UI и CLI не должны перетирать tmp).
     persist: Mutex<()>,
+    /// Сколько argon2-проверок идёт прямо сейчас (потолок — MAX_CONCURRENT_HASHES).
+    hashing: AtomicUsize,
+}
+
+/// Пропуск на одну дорогую проверку: счётчик возвращается в Drop, чтобы отказ
+/// на любом пути не оставил его задранным.
+struct HashPermit<'a>(&'a AtomicUsize);
+
+impl Drop for HashPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Межпроцессный замок записи кредов.
+///
+/// `persist`-мьютекс сериализует только потоки демона: CLI `reset-password`
+/// пишет в тот же файл из другого процесса. Без flock окно «сверил отпечаток →
+/// записал» открыто между процессами, и аварийный сброс молча теряется.
+struct CredsGuard {
+    _file: std::fs::File,
+}
+
+/// Взять межпроцессный замок кредов рядом с `web_auth.json`.
+fn lock_creds(path: &Path) -> Result<Option<CredsGuard>, String> {
+    let Some(dir) = path.parent() else {
+        return Ok(None);
+    };
+    if dir.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    let lock_path = dir.join("web_auth.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = match options.open(&lock_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("lock {}: {error}", lock_path.display()));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Блокирующий LOCK_EX: ждём чужую запись, а не пишем поверх неё.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(format!(
+                "flock {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(Some(CredsGuard { _file: file }))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -236,6 +300,7 @@ impl WebAuth {
                 ..Inner::default()
             }),
             persist: Mutex::new(()),
+            hashing: AtomicUsize::new(0),
         })
     }
 
@@ -248,6 +313,7 @@ impl WebAuth {
             config_password: Some(password.to_owned()),
             inner: Mutex::new(Inner::default()),
             persist: Mutex::new(()),
+            hashing: AtomicUsize::new(0),
         }
     }
 
@@ -260,6 +326,7 @@ impl WebAuth {
             config_password: None,
             inner: Mutex::new(Inner::default()),
             persist: Mutex::new(()),
+            hashing: AtomicUsize::new(0),
         }
     }
 
@@ -363,6 +430,7 @@ impl WebAuth {
             .persist
             .lock()
             .map_err(|_| TotpError::Storage("persist lock poisoned".to_owned()))?;
+        let _creds = lock_creds(&self.path).map_err(TotpError::Storage)?;
         {
             let mut inner = self
                 .inner
@@ -446,6 +514,7 @@ impl WebAuth {
             .persist
             .lock()
             .map_err(|_| TotpError::Storage("persist lock poisoned".to_owned()))?;
+        let _creds = lock_creds(&self.path).map_err(TotpError::Storage)?;
         // Свежие креды под коротким замком: за время хеширования файл могли
         // сменить снаружи, а запись идёт без `inner` (fsync не держит API).
         let stored = {
@@ -536,6 +605,7 @@ impl WebAuth {
             .persist
             .lock()
             .map_err(|_| TotpError::Storage("persist lock poisoned".to_owned()))?;
+        let _creds = lock_creds(&self.path).map_err(TotpError::Storage)?;
         let stored = {
             let mut inner = self
                 .inner
@@ -714,7 +784,10 @@ pub fn now_seconds() -> u64 {
 /// Ключ для счётчика попыток: у IPv6 берём /64 — один хост иначе получает по
 /// пять попыток на каждый из 2^64 адресов, и лимит не значит ничего.
 fn attempt_key(ip: IpAddr) -> IpAddr {
-    match ip {
+    // ⛔ Сначала канонизируем: на dual-stack слушателе IPv4 приходит как
+    // ::ffff:a.b.c.d, и обнуление последних 8 байт сделало бы из ЛЮБОГО IPv4
+    // адрес :: — все клиенты делили одну корзину, включая владельца.
+    match ip.to_canonical() {
         IpAddr::V6(address) => {
             let mut octets = address.octets();
             octets[8..].fill(0);
@@ -787,6 +860,13 @@ impl WebAuth {
             self.refund_failure(key);
             return Err(LoginError::TotpRequired);
         }
+        // Потолок на параллельные argon2: один вход с 10-символьным «кодом»
+        // стоит до 11 хешей, и пачка таких запросов без потолка съедает CPU и
+        // память. Отказ — та же пауза, что у перебора, и попытка возвращается.
+        let Some(_permit) = self.acquire_hash_permit() else {
+            self.refund_failure(key);
+            return Err(LoginError::TooManyAttempts(1));
+        };
         let password_ok = verify_snapshot(&snapshot, username, password);
         // Код проверяем всегда (`&`, а не `&&`), но побочных действий здесь
         // нет: резервный код жжётся только после верного пароля и под замком.
@@ -806,6 +886,7 @@ impl WebAuth {
             .persist
             .lock()
             .map_err(|_| LoginError::BadCredentials)?;
+        let _creds = lock_creds(&self.path).map_err(|_| LoginError::BadCredentials)?;
         let mut inner = self.inner.lock().map_err(|_| LoginError::BadCredentials)?;
         self.reload_if_changed(&mut inner);
         if self.snapshot(&inner) != Some(snapshot) {
@@ -846,6 +927,25 @@ impl WebAuth {
         Ok(new_session(&mut inner))
     }
 
+    /// Взять пропуск на дорогую проверку; `None` — потолок уже выбран.
+    fn acquire_hash_permit(&self) -> Option<HashPermit<'_>> {
+        let mut current = self.hashing.load(Ordering::SeqCst);
+        loop {
+            if current >= MAX_CONCURRENT_HASHES {
+                return None;
+            }
+            match self.hashing.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(HashPermit(&self.hashing)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Вернуть одну неудачу, зарегистрированную авансом.
     ///
     /// Нужно ровно для ветки «код не передан»: там не было ни проверки пароля,
@@ -877,7 +977,9 @@ impl WebAuth {
     pub fn totp_blocked_for(&self, ip: Option<IpAddr>) -> Option<u64> {
         let key = attempt_key(ip.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
         let Ok(mut inner) = self.inner.lock() else {
-            return None;
+            // Замок отравлен: состояние неизвестно, но троттлинг не должен
+            // молча выключаться — отвечаем консервативной паузой.
+            return Some(MAX_BLOCK_SECONDS);
         };
         prune_attempts(&mut inner, Instant::now());
         blocked_for(&inner, key)
@@ -1003,6 +1105,7 @@ impl WebAuth {
             .persist
             .lock()
             .map_err(|_| CredentialsError::Storage("persist lock poisoned".to_owned()))?;
+        let _creds = lock_creds(&self.path).map_err(CredentialsError::Storage)?;
         {
             let mut inner = self
                 .inner
@@ -1138,8 +1241,11 @@ impl WebAuth {
         Some(Snapshot::Plain { username, password })
     }
 
+    /// Запись кредов. Вызывающий обязан держать межпроцессный `lock_creds`
+    /// (его берут все пути записи перед сверкой отпечатка) — иначе окно
+    /// «сверил → записал» открыто для CLI.
     fn persist(&self, stored: &Stored) -> Result<(), String> {
-        persist_to(&self.path, stored)
+        write_creds(&self.path, stored)
     }
 }
 
@@ -1190,6 +1296,13 @@ fn stamp_of(path: &std::path::Path) -> Option<Stamp> {
 /// Запись кредов в файл 0600 — атомарно (tmp + rename). Отдельная функция:
 /// её же использует сброс пароля по SSH.
 fn persist_to(path: &std::path::Path, stored: &Stored) -> Result<(), String> {
+    // Межпроцессный замок берёт именно эта функция (её же зовёт CLI).
+    let _guard = lock_creds(path)?;
+    write_creds(path, stored)
+}
+
+/// Запись без взятия межпроцессного замка: вызывающий уже держит `CredsGuard`.
+fn write_creds(path: &std::path::Path, stored: &Stored) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Ok(());
     }
@@ -1256,17 +1369,16 @@ fn write_secret(tmp: &std::path::Path, bytes: &[u8], path: &std::path::Path) -> 
     }
     // Без fsync каталога после rename запись может пропасть при отключении
     // питания — и тогда отсутствие web_auth.json означало бы admin/admin.
-    if let Some(parent) = path.parent() {
-        match std::fs::File::open(parent) {
-            Ok(dir) => {
-                if let Err(error) = dir.sync_all() {
-                    tracing::warn!(event = "secret.dir_sync_failed", error = %error);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(event = "secret.dir_open_failed", error = %error);
-            }
-        }
+    // Поэтому ошибка синхронизации каталога — ОШИБКА, а не предупреждение:
+    // вызывающий покажет её владельцу, а не сообщит об успешной смене пароля.
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let dir = std::fs::File::open(parent)
+            .map_err(|error| format!("open каталога {}: {error}", parent.display()))?;
+        dir.sync_all()
+            .map_err(|error| format!("fsync каталога {}: {error}", parent.display()))?;
     }
     Ok(())
 }
@@ -1322,6 +1434,9 @@ fn backoff(failed: u32) -> Duration {
 
 fn register_failure(inner: &mut Inner, key: IpAddr) {
     let now = Instant::now();
+    // Чистим карту здесь же: `totp_failed` зовёт эту функцию без всякого
+    // `blocked_for`, и без prune карта росла бы выше потолка.
+    prune_attempts(inner, now);
     let attempt = inner.attempts.entry(key).or_insert(Attempt {
         failed: 0,
         blocked_until: None,
@@ -1335,9 +1450,8 @@ fn register_failure(inner: &mut Inner, key: IpAddr) {
 }
 
 /// Убирает старые записи и ограничивает карту: иначе поток входов с разных
-/// адресов (особенно IPv6) тихо съедает память. При переполнении вытесняем
-/// САМЫЕ СТАРЫЕ записи по одной: нельзя сбрасывать неблокированные счётчики
-/// целиком — атакующий «смыл» бы свой счётчик наплывом чужих адресов.
+/// адресов (особенно IPv6) тихо съедает память. Неблокированные счётчики нельзя
+/// сбрасывать целиком: атакующий «смыл» бы свой счётчик наплывом чужих адресов.
 fn prune_attempts(inner: &mut Inner, now: Instant) {
     inner.attempts.retain(|_, attempt| {
         matches!(attempt.blocked_until, Some(until) if until > now)
@@ -1346,19 +1460,23 @@ fn prune_attempts(inner: &mut Inner, now: Instant) {
     if inner.attempts.len() <= MAX_TRACKED_IPS {
         return;
     }
-    // ⛔ Блокированный адрес не вытесняем: наплыв чужих ключей «смывал»
-    // активную паузу, и заблокированный продолжал перебор. Сначала уходят
-    // неблокированные старейшие, и только если их не хватает — остальные.
+    // Уходит запись с наименьшим ОСТАТКОМ паузы (у неблокированных он нулевой):
+    // если вся карта заблокирована, сносим ту паузу, которая и так почти
+    // истекла, — прежняя сортировка «блокирован/нет» при полной карте снимала
+    // активные паузы и открывала перебор.
     let now = Instant::now();
-    let mut evictable: Vec<(IpAddr, Instant, bool)> = inner
+    let mut evictable: Vec<(IpAddr, u64, Instant)> = inner
         .attempts
         .iter()
         .map(|(key, attempt)| {
-            let blocked = matches!(attempt.blocked_until, Some(until) if until > now);
-            (*key, attempt.last, blocked)
+            let remaining = match attempt.blocked_until {
+                Some(until) if until > now => until.duration_since(now).as_secs(),
+                _ => 0,
+            };
+            (*key, remaining, attempt.last)
         })
         .collect();
-    evictable.sort_by_key(|(_, last, blocked)| (*blocked, *last));
+    evictable.sort_by_key(|(_, remaining, last)| (*remaining, *last));
     let excess = inner.attempts.len() - MAX_TRACKED_IPS;
     for (key, _, _) in evictable.into_iter().take(excess) {
         inner.attempts.remove(&key);
@@ -1712,6 +1830,29 @@ mod tests {
         }
         // Другой /64 не страдает.
         assert!(auth.login(Some(other), "admin", "admin", None).is_ok());
+    }
+
+    /// Mapped-IPv4 с dual-stack слушателя не схлопывается в `::`: иначе все
+    /// IPv4-клиенты делили бы одну корзину, включая владельца.
+    #[test]
+    fn mapped_ipv4_clients_get_their_own_buckets() {
+        let auth = WebAuth::in_memory_default();
+        let noisy: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        let owner: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        for _ in 0..MAX_FAILED_BEFORE_BLOCK {
+            let _ = auth.login(Some(noisy), "admin", "wrong", None);
+        }
+        match auth.login(Some(noisy), "admin", "admin", None) {
+            Err(LoginError::TooManyAttempts(_)) => {}
+            other_result => panic!("ожидалась пауза для своего адреса, {other_result:?}"),
+        }
+        assert!(
+            auth.login(Some(owner), "admin", "admin", None).is_ok(),
+            "соседний IPv4-клиент не должен попадать в чужую корзину"
+        );
+        // И это та же корзина, что у «чистого» IPv4: один клиент — один счётчик.
+        let plain: IpAddr = "192.0.2.10".parse().unwrap();
+        assert_eq!(attempt_key(plain), attempt_key(owner));
     }
 
     /// Включение второго фактора: QR → подтверждение кодом → вход только с

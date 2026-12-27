@@ -103,7 +103,14 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
   single panic in the journal. The partial file was not promoted to a finished one.
   Evidence: `/root/work/evidence/enospc-live.json` on the host that ran it.
 - `web_auth.json` and `api_token` are separate 0600 files, written atomically by
-  `webauth::persist_to` / `webauth::write_private_file`.
+  `webauth::persist_to` / `webauth::write_private_file` (unique tmp, `create_new`, `O_NOFOLLOW`,
+  0600, fsync of file and directory). A failed directory fsync is an error, not a warning: the
+  alternative is a password change reported as saved and lost on power loss, which would make a
+  missing `web_auth.json` look like a first run (`admin`/`admin`).
+- Writers of `web_auth.json` (the daemon and the `slskrd reset-password` CLI) serialize through
+  an interprocess `flock` on `<state_dir>/web_auth.lock` around "compare the file stamp → write",
+  so an emergency reset cannot be silently overwritten by a password change that was verified
+  against the old secret.
 - `/api/v0` staging: batches copy/land under `<v0_download_dir>/<destination>/<basename>` so
   a client can mount that directory as its `DOWNLOAD_PATH`.
 
