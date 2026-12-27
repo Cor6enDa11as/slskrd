@@ -690,18 +690,35 @@ fn forbidden_session_only() -> Response {
         .into_response()
 }
 
-/// Сессионная cookie из заголовков. Внешний крейт не нужен: формат простой,
-/// нас интересует ровно одно имя.
-fn session_cookie(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get("cookie")?.to_str().ok()?;
-    raw.split(';').find_map(|part| {
-        let (name, value) = part.trim().split_once('=')?;
-        (name == crate::webauth::SESSION_COOKIE).then(|| value.trim().to_owned())
-    })
+/// Сессионные cookie из заголовков. Берём ВСЕ заголовки Cookie (HTTP/2
+/// разрешает дробить их на несколько) и все значения с нашим именем: браузер
+/// может прислать дубль, и один невалидный не должен затенять настоящий.
+/// Внешний крейт не нужен: формат простой, нас интересует ровно одно имя.
+fn session_cookies(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            (name == crate::webauth::SESSION_COOKIE).then(|| value.trim().to_owned())
+        })
+        .collect()
 }
 
 fn session_cookie_ok(web: &crate::webauth::WebAuth, headers: &HeaderMap) -> bool {
-    session_cookie(headers).is_some_and(|id| web.session_valid(&id))
+    session_cookies(headers)
+        .iter()
+        .any(|id| web.session_valid(id))
+}
+
+/// Id сессии, которую надо сохранить при смене секрета. Только валидная:
+/// подложенный дубль с тем же именем не должен становиться «своей» сессией.
+fn session_cookie_id(web: &crate::webauth::WebAuth, headers: &HeaderMap) -> Option<String> {
+    session_cookies(headers)
+        .into_iter()
+        .find(|id| web.session_valid(id))
 }
 
 fn set_session_cookie(id: &str) -> String {
@@ -786,7 +803,7 @@ async fn change_credentials(
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
-    let keep = session_cookie(&headers);
+    let keep = session_cookie_id(&state.web, &headers);
     match state.web.change_credentials(
         &body.current_password,
         &body.username,
@@ -1061,7 +1078,7 @@ async fn totp_confirm(
     if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
         return totp_throttled(seconds);
     }
-    let keep = session_cookie(&headers);
+    let keep = session_cookie_id(&state.web, &headers);
     match state
         .web
         .confirm_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
@@ -1107,7 +1124,7 @@ async fn totp_disable(
     if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
         return totp_throttled(seconds);
     }
-    let keep = session_cookie(&headers);
+    let keep = session_cookie_id(&state.web, &headers);
     match state
         .web
         .disable_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
@@ -1139,7 +1156,9 @@ async fn totp_disable(
 }
 
 async fn web_logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Some(id) = session_cookie(&headers) {
+    // Конец сессии — по всем валидным cookie: дубль имени не должен оставлять
+    // живую сессию после выхода.
+    for id in session_cookies(&headers) {
         state.web.end_session(&id);
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
