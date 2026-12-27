@@ -79,8 +79,14 @@ tell our events from anyone else's.
 - Every delivery — successful or not — is recorded in the in-process journal, the last
   `50` entries. The journal is not persisted: after a restart it is empty, and the
   counters start from zero.
-- At-most-once across a restart: if the daemon dies mid-delivery, the event is gone.
-  Receivers that must not miss events should also poll `/api/downloads` after a restart.
+- Events are queued on disk **before** the first attempt: `<state_dir>/webhook-outbox.json`.
+  A successful delivery is removed from the queue; an undelivered one survives a restart
+  and is re-sent once at startup (previous-run attempts are not repeated in the new run).
+  Entries older than 7 days or beyond 5000 records are dropped with a warning — a receiver
+  that is gone for a week should not grow the file without bound.
+- Delivery is therefore at-least-once: a receiver may see the same event twice if the
+  daemon dies after the receiver processed it but before the 2xx was read. Deduplicate on
+  `id` + `status`.
 
 ## Observability
 

@@ -631,6 +631,10 @@ pub struct State {
     /// снятия поисков восстановление сессии ждёт конца поиска, а вместе с ним
     /// стоят все загрузки. Слабые ссылки: метка исчезает вместе с поиском.
     live_cancels: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
+    /// Очередь недоставленных webhook-событий. Лежит рядом с журналом доставок,
+    /// но, в отличие от него, переживает рестарт: событие сначала пишется на
+    /// диск, потом отправляется.
+    pub outbox: std::sync::Arc<crate::webhook_outbox::WebhookOutbox>,
 }
 
 // Only the retained records are indexed. Missing ancestors contribute IDs, not
@@ -1527,6 +1531,7 @@ impl Default for State {
             webhooks: std::sync::Arc::new(WebhookJournal::default()),
             events: std::sync::Arc::new(crate::events::EventLog::default()),
             live_cancels: Mutex::new(Vec::new()),
+            outbox: std::sync::Arc::new(crate::webhook_outbox::WebhookOutbox::load("")),
         }
     }
 }

@@ -27,3 +27,4 @@ pub mod state;
 pub mod store;
 pub mod totp;
 pub mod track;
+pub mod webhook_outbox;

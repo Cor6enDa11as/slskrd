@@ -1544,6 +1544,113 @@ fn merge_locked_peer_takes_the_maximum_of_duplicate_replies() {
     assert_eq!(peers[0].locked_file_count, 4);
 }
 
+/// ⛔ Событие сначала ложится на диск, и только успешная доставка его вычёркивает:
+/// рестарт между исходом и отправкой раньше терял событие навсегда.
+#[test]
+fn a_failed_webhook_stays_in_the_outbox() {
+    use std::io::{Read, Write};
+
+    fn receiver(code: &'static str) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 8192];
+            let _ = stream.read(&mut request);
+            let response = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes());
+        });
+        (format!("http://{address}/hook"), handle)
+    }
+
+    fn record() -> DownloadRecord {
+        DownloadRecord {
+            id: "dl-webhook".to_owned(),
+            user: "peer".to_owned(),
+            remote_path: "music/a.flac".to_owned(),
+            size: 8,
+            expected_size: 8,
+            transfer_size: Some(8),
+            status: "failed".to_owned(),
+            priority: 5,
+            bytes_downloaded: 0,
+            local_path: None,
+            error: Some("провал".to_owned()),
+            query: None,
+            retry_of: None,
+            retry_family: None,
+            destination: None,
+            batch_id: None,
+            created_at: 1,
+            queue_position: None,
+            attribs: crate::state::AudioAttribs::default(),
+        }
+    }
+
+    fn wait_empty(outbox: &crate::webhook_outbox::WebhookOutbox) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if outbox.is_empty() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    let dir = std::env::temp_dir().join(format!("outbox-wire-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Приёмник ответил 2xx — событие вычёркивается.
+    let (url, server) = receiver("200 OK");
+    let outbox = std::sync::Arc::new(crate::webhook_outbox::WebhookOutbox::load(
+        dir.to_str().unwrap(),
+    ));
+    let webhooks = crate::config::WebhookConfig {
+        urls: vec![url],
+        events: Vec::new(),
+        attempts: 1,
+        token: String::new(),
+    };
+    dispatch_webhooks(
+        std::sync::Arc::new(crate::state::WebhookJournal::default()),
+        &outbox,
+        &webhooks,
+        &record(),
+    );
+    server.join().unwrap();
+    assert!(
+        wait_empty(&outbox),
+        "доставленное событие обязано исчезнуть из очереди"
+    );
+
+    // Приёмник ответил 5xx — событие остаётся и переживёт рестарт.
+    let (url, server) = receiver("500 Boom");
+    let webhooks = crate::config::WebhookConfig {
+        urls: vec![url],
+        events: Vec::new(),
+        attempts: 1,
+        token: String::new(),
+    };
+    dispatch_webhooks(
+        std::sync::Arc::new(crate::state::WebhookJournal::default()),
+        &outbox,
+        &webhooks,
+        &record(),
+    );
+    server.join().unwrap();
+    // Не ждём «пусто»: наоборот, событие должно остаться.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(outbox.len(), 1, "недоставленное остаётся в очереди");
+    assert_eq!(
+        crate::webhook_outbox::WebhookOutbox::load(dir.to_str().unwrap()).len(),
+        1,
+        "и переживает рестарт"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// ⛔ Заказ папки растянут по виткам: один старт файла за шаг. Раньше весь альбом
 /// запускался внутри одного витка и держал очередь загрузок, проверку зависаний и
 /// отмены на всё время заказа.
