@@ -1625,6 +1625,55 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// ⛔ Обрыв сессии закрывает канал обновлений, а запись остаётся
+        /// `running`: слот `max_active` считается по статусу, поэтому такая
+        /// передача держала бы его вечно (при `transfer_timeout_seconds = 0`
+        /// сторож зависаний тоже молчит). Три обрыва — и качать нечем.
+        #[test]
+        fn an_orphaned_transfer_is_failed_and_frees_the_slot() {
+            fn seeded(id: &str, status: &str) -> crate::state::DownloadRecord {
+                crate::state::DownloadRecord {
+                    id: id.to_owned(),
+                    user: "peer".to_owned(),
+                    remote_path: format!("music/{id}.flac"),
+                    size: 1_000,
+                    expected_size: 1_000,
+                    transfer_size: Some(1_000),
+                    status: status.to_owned(),
+                    priority: 5,
+                    bytes_downloaded: 0,
+                    local_path: None,
+                    error: None,
+                    query: None,
+                    retry_of: None,
+                    retry_family: None,
+                    destination: None,
+                    batch_id: None,
+                    created_at: 1,
+                    queue_position: None,
+                    attribs: crate::state::AudioAttribs::default(),
+                }
+            }
+
+            let state = std::sync::Arc::new(crate::state::State::default());
+            state.put_download(seeded("dl-1", "running"));
+            assert_eq!(state.active_count(), 1);
+
+            assert!(mark_orphaned(&state, "dl-1"), "передача была в работе");
+            let stored = state.download("dl-1").expect("запись на месте");
+            assert_eq!(stored.status, "failed");
+            assert!(
+                stored.error.unwrap_or_default().contains("сессия потеряна"),
+                "клиенту нужна причина, а не пустой failed"
+            );
+            assert_eq!(state.active_count(), 0, "слот обязан освободиться");
+
+            // Терминальную запись не переписываем: успех не превращается в провал.
+            state.put_download(seeded("dl-2", "succeeded"));
+            assert!(!mark_orphaned(&state, "dl-2"));
+            assert_eq!(state.download("dl-2").unwrap().status, "succeeded");
+        }
+
         /// `GET /api/v0/searches` — список в форме slskd `Search[]`.
         ///
         /// ⛔ Раньше маршрута не было: клиент (aurral) получал 405 и показывал

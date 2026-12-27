@@ -3280,6 +3280,18 @@ fn start_download_claimed(
                     last_persist = std::time::Instant::now();
                 }
             }
+            // ⛔ Канал обновлений закрылся, а запись всё ещё «в работе»: передача
+            // прервана обрывом сессии или уничтожением библиотеки. Без явной
+            // обработки запись остаётся `running`, держит слот `max_active`
+            // (лимит считается по статусу) и не завершается никогда: при
+            // `transfer_timeout_seconds = 0` («доверяю библиотеке») её не тронет
+            // и сторож зависаний. Три обрыва — и демон перестаёт качать.
+            if mark_orphaned(&state_for_updates, &id_for_updates) {
+                warn!(
+                    "загрузка {}: канал обновлений закрыт на незавершённой передаче — помечаю failed",
+                    id_for_updates
+                );
+            }
             // Терминальный исход: всегда фиксируем на диск и подрезаем историю.
             state_for_updates.trim_history(200);
             let _ = persist_state(&state_for_updates, &store_for_updates);
@@ -4785,6 +4797,29 @@ pub fn current_threads() -> usize {
 /// Проверка недорогая (счётчик по уже загруженным записям), но держать её в
 /// каждом витке незачем: скользящее окно в 5 с не изменит вердикта.
 const STALL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Причина снятия передачи, чей канал обновлений закрылся.
+const ORPHANED_BY_SESSION_LOSS: &str = "сессия потеряна: передача прервана, повторите загрузку";
+
+/// Пометить передачу `failed`, если её watcher потерял канал, пока она ещё
+/// «в работе». Возвращает `true`, если запись действительно была снята.
+///
+/// ⛔ Пир здесь не виноват (обрыв сессии — не его отказ), поэтому
+/// `record_peer_failure` не зовём: иначе сетевой сбой на нашей стороне банил бы
+/// подряд всех пиров.
+fn mark_orphaned(state: &Arc<State>, id: &str) -> bool {
+    state
+        .update_download_with(id, |record| {
+            if matches!(record.status.as_str(), "queued" | "running") {
+                record.status = "failed".to_owned();
+                record.error = Some(ORPHANED_BY_SESSION_LOSS.to_owned());
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
 
 /// Отменить передачу, признанную зависшей.
 ///
