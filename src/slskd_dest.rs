@@ -15,7 +15,12 @@
 //! `rename` молча затирал уже принятый файл (нашли Gemini, Qwen и ChatGPT
 //! независимо).
 
+use std::ffi::CString;
+use std::fs::File;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Component, Path, PathBuf};
 
 /// Максимальная глубина `destination` (альбом/диск/…). slskd принимает
@@ -26,6 +31,8 @@ const MAX_DEPTH: usize = 8;
 const MAX_COMPONENT: usize = 200;
 /// Сколько раз пробовать занять имя, прежде чем сдаться.
 const MAX_NAME_ATTEMPTS: u64 = 64;
+/// Предел длины имени файла на типовой Linux-ФС (`NAME_MAX`).
+const NAME_MAX: usize = 255;
 
 /// Проверить и нормализовать `destination` из батча.
 ///
@@ -77,15 +84,14 @@ pub fn normalize_destination(destination: &str) -> Result<String, String> {
 
 /// Переложить принятый файл в `<root>/<destination>/`.
 ///
-/// Возвращает итоговый путь. Имя публикуется атомарно: `create_new` занимает
-/// имя (O_EXCL), затем файл переименовывается на эту зарезервированную
-/// заглушку. Параллельный лендинг того же basename получает `AlreadyExists` и
-/// берёт «тики»-копию, как это делает slskd.
+/// Возвращает итоговый путь. Все шаги идут через дескрипторы каталогов
+/// (`openat`/`mkdirat`/`renameat` + `O_NOFOLLOW`), а не по склеенному пути:
+/// каталог назначения принадлежит клиенту, его uid может там писать, поэтому
+/// «создать по пути» от root позволяло клиенту подменить компонент симлинком и
+/// получить запись или `chmod` в произвольное место.
 ///
-/// ⛔ Каталог назначения может быть симлинком наружу: после `create_dir_all`
-/// канонизируем и требуем, чтобы он лежал внутри канонического корня.
-/// Остаточная TOCTOU-щель между canonicalize и rename закрывается владением:
-/// корень v0 — каталог root:root, менять его содержимое посторонний uid не может.
+/// Права: каталоги 0o755 и файл 0o644 с владельцем корня v0 (клиент). Прежние
+/// 0o777 без sticky давали право удалять и подменять стейджинг любому uid.
 pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result<PathBuf, String> {
     let relative = normalize_destination(destination)?;
     let root_path = Path::new(root);
@@ -93,81 +99,144 @@ pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result
         .map_err(|error| format!("каталог v0 {}: {error}", root_path.display()))?;
     let root_real = std::fs::canonicalize(root_path)
         .map_err(|error| format!("каталог v0 {}: {error}", root_path.display()))?;
-
-    let mut dir = root_path.to_path_buf();
+    let owner = {
+        let meta = std::fs::metadata(&root_real)
+            .map_err(|error| format!("каталог v0 {}: {error}", root_real.display()))?;
+        (meta.uid(), meta.gid())
+    };
+    let mut dir = File::open(&root_real)
+        .map_err(|error| format!("открыть {}: {error}", root_real.display()))?;
     for part in relative.split('/') {
         // Уже проверено normalize_destination: только Normal-компоненты.
         debug_assert!(matches!(
             Path::new(part).components().next(),
             Some(Component::Normal(_))
         ));
-        dir.push(part);
-    }
-    std::fs::create_dir_all(&dir).map_err(|error| format!("создать {}: {error}", dir.display()))?;
-    let dir_real = std::fs::canonicalize(&dir)
-        .map_err(|error| format!("создать {}: {error}", dir.display()))?;
-    if !dir_real.starts_with(&root_real) {
-        return Err(format!("destination вне корня v0: {}", dir_real.display()));
-    }
-    // Клиент (Soulbeet) работает под своим uid: без права записи в каталог он
-    // не сможет ни забрать файл, ни убрать стейджинг после импорта.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir_real, std::fs::Permissions::from_mode(0o777))
-            .map_err(|error| format!("права {}: {error}", dir_real.display()))?;
+        dir = open_or_make_dir(&dir, part, owner)
+            .map_err(|error| format!("каталог {part}: {error}"))?;
     }
 
     let name = file
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "у принятого файла нет имени".to_owned())?;
-    let target = reserve_name(&dir_real, name)?;
-
-    if let Err(error) = publish(file, &target) {
-        // Зарезервированную пустую заглушку не оставляем: иначе следующий
-        // лендинг увидит «занято» и создаст лишнюю ticks-копию.
-        let _ = std::fs::remove_file(&target);
-        return Err(error);
-    }
-    // Файл в стейджинге читает клиент под другим uid: права выставляем явно,
-    // а не наследуем от каталога движка.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))
-            .map_err(|error| format!("права {}: {error}", target.display()))?;
-    }
-    #[cfg(unix)]
-    if let Some(parent) = target.parent() {
-        if let Ok(directory) = std::fs::File::open(parent) {
-            let _ = directory.sync_all();
-        }
-    }
-    Ok(target)
+    let (placeholder, target_name) = reserve_name(&dir, name)?;
+    // Права и владелец — по дескриптору и ДО того, как имя станет видимым:
+    // path-основанные chmod/chown шли бы по симлинку, подложенному клиентом.
+    set_handle_mode(&placeholder, 0o644)?;
+    set_handle_owner(&placeholder, owner)?;
+    publish(file, &dir, &target_name, &placeholder)?;
+    // Запись имени в каталоге должна быть durable ДО статуса `succeeded`,
+    // иначе после сбоя питания клиент увидит успех без файла.
+    sync_dir(&dir)?;
+    Ok(root_real.join(&relative).join(&target_name))
 }
 
-/// Занять имя в каталоге атомарно. Возвращает созданный пустой файл-заглушку.
+/// Открыть существующий подкаталог, не разыменовывая симлинки.
+fn open_dir(parent: &File, name: &str) -> std::io::Result<File> {
+    let c_name = CString::new(name).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени каталога")
+    })?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Открыть подкаталог, создав его при отсутствии. Компонент-симлинк — ошибка.
+fn open_or_make_dir(parent: &File, name: &str, owner: (u32, u32)) -> Result<File, String> {
+    match open_dir(parent, name) {
+        Ok(dir) => return Ok(dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let c_name = CString::new(name).map_err(|_| "NUL в имени каталога".to_owned())?;
+    // 0o700 на время создания: пока каталог не получил владельца, войти в него
+    // не должен никто.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // Гонку проиграли — каталог создал кто-то другой; открываем как есть.
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("создать: {error}"));
+        }
+    }
+    let dir = open_dir(parent, name).map_err(|error| error.to_string())?;
+    set_handle_mode(&dir, 0o755)?;
+    set_handle_owner(&dir, owner)?;
+    Ok(dir)
+}
+
+fn set_handle_mode(file: &File, mode: u32) -> Result<(), String> {
+    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(format!("права: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn set_handle_owner(file: &File, owner: (u32, u32)) -> Result<(), String> {
+    if unsafe { libc::fchown(file.as_raw_fd(), owner.0, owner.1) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // Демон не root, а корень v0 чужой: оставляем текущего владельца, но
+        // говорим об этом — иначе клиент молча не сможет убрать стейджинг.
+        if error.raw_os_error() != Some(libc::EPERM) {
+            return Err(format!("владелец: {error}"));
+        }
+        tracing::warn!(
+            event = "v0.owner_unchanged",
+            error = %error,
+            "не удалось выставить владельца стейджинга"
+        );
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &File) -> Result<(), String> {
+    dir.sync_all()
+        .map_err(|error| format!("fsync каталога: {error}"))
+}
+
+/// Занять имя в каталоге атомарно. Возвращает ОТКРЫТЫЙ дескриптор заглушки и
+/// выбранное имя.
 ///
 /// ⛔ `exists()` + `rename` — гонка: между проверкой и переименованием второй
 /// писатель успевает на то же имя, и `rename` затирает чужой файл. `create_new`
 /// (O_EXCL) — проверка, которая действительно атомарна.
-fn reserve_name(dir: &Path, name: &str) -> Result<PathBuf, String> {
+///
+/// ⛔ Дескриптор держим до публикации: переоткрытие по пути (`write`+`truncate`)
+/// разыменовывало симлинк, который клиент мог положить вместо заглушки, и root
+/// писал бы содержимое передачи в произвольный файл.
+fn reserve_name(dir: &File, name: &str) -> Result<(File, String), String> {
     for attempt in 0..MAX_NAME_ATTEMPTS {
         let candidate = if attempt == 0 {
-            dir.join(name)
+            name.to_owned()
         } else {
-            dir.join(ticks_copy(name, attempt))
+            ticks_copy(name, attempt)
         };
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(_) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("занять {}: {error}", candidate.display())),
+        let c_name = CString::new(candidate.clone())
+            .map_err(|_| format!("имя {candidate:?} содержит NUL"))?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::mode_t,
+            )
+        };
+        if fd >= 0 {
+            return Ok((unsafe { File::from_raw_fd(fd) }, candidate));
         }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            continue;
+        }
+        return Err(format!("занять {candidate}: {error}"));
     }
     Err(format!(
         "не удалось занять имя для {name}: {MAX_NAME_ATTEMPTS} попыток"
@@ -176,35 +245,45 @@ fn reserve_name(dir: &Path, name: &str) -> Result<PathBuf, String> {
 
 /// Опубликовать файл под уже зарезервированным именем.
 ///
-/// На одной ФС — `rename` поверх собственной заглушки (атомарно и без
-/// перезаписи чужого). На разных ФС — копия в заглушку, fsync и удаление
-/// исходника; при ошибке заглушку убирает вызывающий.
-fn publish(file: &Path, target: &Path) -> Result<(), String> {
-    match std::fs::rename(file, target) {
-        Ok(()) => Ok(()),
-        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-            copy_into(file, target)?;
-            std::fs::remove_file(file)
-                .map_err(|error| format!("удалить {}: {error}", file.display()))
-        }
-        Err(error) => Err(format!("перенос в {}: {error}", target.display())),
+/// На одной ФС — `renameat` поверх собственной заглушки: атомарно, и `rename`
+/// заменяет саму запись имени, не разыменовывая симлинк. На разных ФС — копия в
+/// ОТКРЫТЫЙ дескриптор заглушки, fsync и удаление исходника.
+fn publish(file: &Path, dir: &File, target_name: &str, placeholder: &File) -> Result<(), String> {
+    let source = CString::new(file.as_os_str().as_bytes())
+        .map_err(|_| "путь принятого файла содержит NUL".to_owned())?;
+    let name = CString::new(target_name).map_err(|_| "NUL в имени файла".to_owned())?;
+    let renamed = unsafe {
+        libc::renameat(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            dir.as_raw_fd(),
+            name.as_ptr(),
+        )
+    };
+    if renamed == 0 {
+        return Ok(());
     }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EXDEV) {
+        return Err(format!("перенос в {target_name}: {error}"));
+    }
+    copy_into(file, placeholder)?;
+    std::fs::remove_file(file).map_err(|error| format!("удалить {}: {error}", file.display()))
 }
 
-fn copy_into(from: &Path, to: &Path) -> Result<(), String> {
+/// Скопировать исходник в дескриптор заглушки (переход через границу ФС).
+fn copy_into(from: &Path, to: &File) -> Result<(), String> {
     let mut source = std::fs::File::open(from)
         .map_err(|error| format!("открыть {}: {error}", from.display()))?;
-    let mut target = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(to)
-        .map_err(|error| format!("открыть {}: {error}", to.display()))?;
-    std::io::copy(&mut source, &mut target)
-        .map_err(|error| format!("копировать в {}: {error}", to.display()))?;
+    let mut target = to;
     target
-        .flush()
-        .and_then(|()| target.sync_all())
-        .map_err(|error| format!("sync {}: {error}", to.display()))?;
+        .set_len(0)
+        .map_err(|error| format!("усечь стейджинг: {error}"))?;
+    std::io::copy(&mut source, &mut target).map_err(|error| format!("копировать: {error}"))?;
+    target.flush().map_err(|error| format!("flush: {error}"))?;
+    target
+        .sync_all()
+        .map_err(|error| format!("fsync стейджинга: {error}"))?;
     Ok(())
 }
 
@@ -217,10 +296,32 @@ fn copy_into(from: &Path, to: &Path) -> Result<(), String> {
 fn ticks_copy(name: &str, attempt: u64) -> String {
     let ticks = dotnet_ticks().saturating_add(attempt.saturating_mul(10_000));
     let stamp = format!("{ticks:018}");
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem}_{stamp}.{ext}"),
-        _ => format!("{name}_{stamp}"),
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (name, None),
+    };
+    // ⛔ Суффикс и расширение важнее хвоста имени: basename от пира бывает до
+    // ~241 байта (вендор добавляет к нему `.hash.part`), и «+19 байт» выводило
+    // компонент за NAME_MAX. Тогда вторая доставка с тем же именем падала
+    // ENAMETOOLONG, хотя файл уже скачан.
+    let suffix = 1 + stamp.len() + ext.map_or(0, |ext| ext.len() + 1);
+    let stem = truncate_utf8(stem, NAME_MAX.saturating_sub(suffix));
+    match ext {
+        Some(ext) => format!("{stem}_{stamp}.{ext}"),
+        None => format!("{stem}_{stamp}"),
     }
+}
+
+/// Обрезать строку до `budget` байт по границе символа (имена — UTF-8).
+fn truncate_utf8(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
+        return text;
+    }
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn dotnet_ticks() -> u64 {
@@ -354,9 +455,12 @@ mod tests {
         assert!(digits.bytes().all(|b| b.is_ascii_digit()), "{name}");
     }
 
+    /// Каталоги и файл принадлежат клиенту (владельцу корня v0) и не открыты
+    /// всему миру: прежние 0o777 без sticky позволяли любому uid подменять
+    /// стейджинг, а это и включало подмену заглушки симлинком.
     #[cfg(unix)]
     #[test]
-    fn landing_sets_readable_file_and_writable_directory() {
+    fn landing_sets_client_owned_modes() {
         use std::os::unix::fs::PermissionsExt;
         let root = scratch("perms");
         let staged = root.join("stage");
@@ -364,17 +468,86 @@ mod tests {
         let file = staged.join("a.flac");
         std::fs::write(&file, b"fLaC").unwrap();
         let landed = land_in_destination(root.join("dl").to_str().unwrap(), "A/B", &file).unwrap();
-        let mode = std::fs::metadata(&landed).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-        let dir_mode = std::fs::metadata(landed.parent().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
+        let meta = std::fs::metadata(&landed).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+        let dir_meta = std::fs::metadata(landed.parent().unwrap()).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o755);
+        let root_meta = std::fs::metadata(root.join("dl")).unwrap();
         assert_eq!(
-            dir_mode, 0o777,
-            "клиент под своим uid должен писать в каталог"
+            (dir_meta.uid(), dir_meta.gid()),
+            (root_meta.uid(), root_meta.gid()),
+            "каталог отдан владельцу корня v0"
+        );
+        assert_eq!(
+            (meta.uid(), meta.gid()),
+            (root_meta.uid(), root_meta.gid()),
+            "файл отдан владельцу корня v0"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Симлинк внутри корня не должен уводить лендинг за его пределы.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_inside_the_root_is_refused() {
+        let root = scratch("symlink-escape");
+        let downloads = root.join("dl");
+        std::fs::create_dir_all(downloads.join("Album")).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, downloads.join("Album").join("escape")).unwrap();
+
+        let staged = root.join("stage");
+        std::fs::create_dir_all(&staged).unwrap();
+        let file = staged.join("x.flac");
+        std::fs::write(&file, b"fLaC").unwrap();
+        let error = land_in_destination(downloads.to_str().unwrap(), "Album/escape/deeper", &file)
+            .unwrap_err();
+        assert!(error.contains("каталог"), "{error}");
+        assert!(
+            !outside.join("deeper").exists(),
+            "каталог не должен появиться за корнем"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Симлинк с именем будущего файла не должен становиться целью записи:
+    /// заглушка занимается через O_EXCL, поэтому берётся ticks-копия.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_symlink_never_receives_the_payload() {
+        let root = scratch("symlink-file");
+        let downloads = root.join("dl");
+        std::fs::create_dir_all(downloads.join("Album")).unwrap();
+        let outside = root.join("outside.flac");
+        std::fs::write(&outside, b"not ours").unwrap();
+        std::os::unix::fs::symlink(&outside, downloads.join("Album").join("x.flac")).unwrap();
+
+        let staged = root.join("stage");
+        std::fs::create_dir_all(&staged).unwrap();
+        let file = staged.join("x.flac");
+        std::fs::write(&file, b"fLaC").unwrap();
+        let landed = land_in_destination(downloads.to_str().unwrap(), "Album", &file).unwrap();
+        assert_ne!(landed, downloads.join("Album").join("x.flac"));
+        assert_eq!(std::fs::read(&landed).unwrap(), b"fLaC");
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"not ours",
+            "цель симлинка не тронута"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// «Тики»-копия длинного basename обязана влезать в NAME_MAX.
+    #[test]
+    fn ticks_copy_fits_name_max() {
+        let long = format!("{}.flac", "я".repeat(120)); // 240 байт кириллицы
+        assert!(long.len() > 200);
+        let copy = ticks_copy(&long, 1);
+        assert!(copy.len() <= NAME_MAX, "{} байт", copy.len());
+        assert!(copy.ends_with(".flac"), "{copy}");
+        assert!(copy.is_char_boundary(copy.len() - 5), "имя осталось UTF-8");
+        let stamp = copy.rsplit('_').next().unwrap().trim_end_matches(".flac");
+        assert_eq!(stamp.len(), 18, "{copy}");
     }
 }
