@@ -59,6 +59,11 @@ pub fn normalize_destination(destination: &str) -> Result<String, String> {
     }
     let mut parts: Vec<&str> = Vec::new();
     for part in trimmed.split(['/', '\\']) {
+        // ⛔ Каждый компонент обрезаем по краям: нормализация обязана быть
+        // идемпотентной (`f(f(x)) == f(x)`). Раньше тримилась только вся строка,
+        // поэтому `./ x` сохранялось как ` x`, а лендинг повторно нормализовал
+        // его в `x` — клиент искал файл по несуществующему пути.
+        let part = part.trim();
         if part.is_empty() || part == "." {
             continue;
         }
@@ -121,11 +126,14 @@ pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result
         .and_then(|name| name.to_str())
         .ok_or_else(|| "у принятого файла нет имени".to_owned())?;
     let (placeholder, target_name) = reserve_name(&dir, name)?;
-    // Права и владелец — по дескриптору и ДО того, как имя станет видимым:
-    // path-основанные chmod/chown шли бы по симлинку, подложенному клиентом.
-    set_handle_mode(&placeholder, 0o644)?;
-    set_handle_owner(&placeholder, owner)?;
-    publish(file, &dir, &target_name, &placeholder)?;
+    if let Err(error) = publish(file, &dir, &target_name, owner) {
+        // Заглушку не оставляем: следующий лендинг увидит «занято» и создаст
+        // лишнюю ticks-копию.
+        drop(placeholder);
+        unlink_at(&dir, &target_name);
+        return Err(error);
+    }
+    drop(placeholder);
     // Запись имени в каталоге должна быть durable ДО статуса `succeeded`,
     // иначе после сбоя питания клиент увидит успех без файла.
     sync_dir(&dir)?;
@@ -153,7 +161,13 @@ fn open_dir(parent: &File, name: &str) -> std::io::Result<File> {
 /// Открыть подкаталог, создав его при отсутствии. Компонент-симлинк — ошибка.
 fn open_or_make_dir(parent: &File, name: &str, owner: (u32, u32)) -> Result<File, String> {
     match open_dir(parent, name) {
-        Ok(dir) => return Ok(dir),
+        Ok(dir) => {
+            // Каталог мог остаться от прежних версий с 0777: приводим режим и
+            // владельца к норме при каждом лендинге, а не только при создании.
+            set_handle_mode(&dir, 0o755)?;
+            set_handle_owner(&dir, owner)?;
+            return Ok(dir);
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
@@ -246,13 +260,47 @@ fn reserve_name(dir: &File, name: &str) -> Result<(File, String), String> {
 /// Опубликовать файл под уже зарезервированным именем.
 ///
 /// На одной ФС — `renameat` поверх собственной заглушки: атомарно, и `rename`
-/// заменяет саму запись имени, не разыменовывая симлинк. На разных ФС — копия в
-/// ОТКРЫТЫЙ дескриптор заглушки, fsync и удаление исходника.
-fn publish(file: &Path, dir: &File, target_name: &str, placeholder: &File) -> Result<(), String> {
-    let source = CString::new(file.as_os_str().as_bytes())
-        .map_err(|_| "путь принятого файла содержит NUL".to_owned())?;
-    let name = CString::new(target_name).map_err(|_| "NUL в имени файла".to_owned())?;
-    let renamed = unsafe {
+/// заменяет саму запись имени, не разыменовывая симлинк. На разных ФС — сначала
+/// заполняется ВРЕМЕННЫЙ файл в том же каталоге, и уже он переименовывается
+/// поверх заглушки: под финальным именем никогда не бывает недописанного файла.
+/// Права и владелец ставятся по дескриптору до появления имени.
+fn publish(file: &Path, dir: &File, target_name: &str, owner: (u32, u32)) -> Result<(), String> {
+    // Права финального файла — на исходнике: на одной ФС rename сохраняет его
+    // inode, и path-основанный chmod после публикации был бы и лишним, и опасным.
+    {
+        let source = std::fs::File::open(file)
+            .map_err(|error| format!("открыть {}: {error}", file.display()))?;
+        set_handle_mode(&source, 0o644)?;
+        set_handle_owner(&source, owner)?;
+    }
+    match rename_path_to(file, dir, target_name) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {}
+        Err(error) => return Err(format!("перенос в {target_name}: {error}")),
+    }
+    let temp_name = format!(".slskrd-{}.tmp", uuid::Uuid::new_v4().simple());
+    let temp = create_at(dir, &temp_name, 0o600)?;
+    let outcome = copy_into(file, &temp)
+        .and_then(|()| set_handle_mode(&temp, 0o644))
+        .and_then(|()| set_handle_owner(&temp, owner))
+        .and_then(|()| {
+            rename_name_to(dir, &temp_name, target_name)
+                .map_err(|error| format!("перенос в {target_name}: {error}"))
+        });
+    drop(temp);
+    if let Err(error) = outcome {
+        unlink_at(dir, &temp_name);
+        return Err(error);
+    }
+    std::fs::remove_file(file).map_err(|error| format!("удалить {}: {error}", file.display()))
+}
+
+fn rename_path_to(source: &Path, dir: &File, name: &str) -> std::io::Result<()> {
+    let source = CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в пути"))?;
+    let name = CString::new(name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
+    let rc = unsafe {
         libc::renameat(
             libc::AT_FDCWD,
             source.as_ptr(),
@@ -260,15 +308,52 @@ fn publish(file: &Path, dir: &File, target_name: &str, placeholder: &File) -> Re
             name.as_ptr(),
         )
     };
-    if renamed == 0 {
-        return Ok(());
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() != Some(libc::EXDEV) {
-        return Err(format!("перенос в {target_name}: {error}"));
+}
+
+fn rename_name_to(dir: &File, from: &str, to: &str) -> std::io::Result<()> {
+    let from = CString::new(from)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
+    let to = CString::new(to)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени"))?;
+    let rc =
+        unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    copy_into(file, placeholder)?;
-    std::fs::remove_file(file).map_err(|error| format!("удалить {}: {error}", file.display()))
+}
+
+fn create_at(dir: &File, name: &str, mode: u32) -> Result<File, String> {
+    let name = CString::new(name).map_err(|_| "NUL в имени файла".to_owned())?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode as libc::mode_t,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "создать временный файл: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn unlink_at(dir: &File, name: &str) {
+    if let Ok(name) = CString::new(name) {
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0);
+        }
+    }
 }
 
 /// Скопировать исходник в дескриптор заглушки (переход через границу ФС).
@@ -355,6 +440,28 @@ mod tests {
         assert!(normalize_destination(" /a/ ").is_err(), "абсолютный путь");
     }
 
+    /// Нормализация обязана быть идемпотентной: ровно это значение уходит в
+    /// запись и повторно нормализуется при лендинге (`f(f(x)) == f(x)`).
+    #[test]
+    fn destination_normalization_is_idempotent() {
+        for sample in [
+            "./ x",
+            " x",
+            "a/ /b",
+            "Artist\\Album ",
+            " . / a ",
+            "Artist/Album/CD1",
+            "a/./b//c",
+        ] {
+            let Ok(once) = normalize_destination(sample) else {
+                continue;
+            };
+            let twice = normalize_destination(&once).expect("повторная нормализация");
+            assert_eq!(once, twice, "не идемпотентно для {sample:?}");
+            assert!(!once.split('/').any(|part| part != part.trim()), "{once:?}");
+        }
+    }
+
     #[test]
     fn destination_rejects_traversal_and_empty() {
         for bad in ["", "   ", "..", "a/../b", "/etc", r"C:\Windows", "a/\0b"] {
@@ -389,6 +496,13 @@ mod tests {
         );
         assert_eq!(std::fs::read(&landed).unwrap(), b"fLaCdata");
         assert!(!file.exists(), "исходник переехал, не скопирован");
+        let leftovers: Vec<_> = std::fs::read_dir(landed.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".slskrd-"))
+            .collect();
+        assert!(leftovers.is_empty(), "временные файлы: {leftovers:?}");
 
         // Повторное имя получает «тики» из 18 цифр.
         let again = staged.join("01 - Track.flac");
