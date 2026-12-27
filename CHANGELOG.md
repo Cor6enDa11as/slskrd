@@ -3,6 +3,42 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.15
+
+**Webhooks**
+
+- Events are queued on disk (`<state_dir>/webhook-outbox.json`) before the first attempt; an
+  undelivered event survives a restart and is re-sent once at startup (7 days / 5000 records cap).
+  Delivery is now at-least-once — deduplicate on `id` + `status`, see `docs/webhooks.md`.
+- The response status line is read to `\r\n` (bounded, 5 s) and interim `1xx` answers are skipped. A
+  single 64-byte `read()` used to report code `20` or `0` for a fragmented reply, which retried an
+  already-delivered event.
+
+**Engine**
+
+- The live (SSE) search has an absolute deadline (`budget + 10 s`): if the runner thread dies without
+  setting `done`, the stream closes with `search_failed` instead of holding a live-search slot forever.
+- Folder orders start one file per engine pass instead of the whole album inside one pass, so a slow
+  peer no longer stalls the download queue, the stall watchdog and cancellation for the length of the
+  order.
+- Searches run in their own thread (max two at a time); reconnect cancels live searches instead of
+  blocking on the client write lock; a watcher whose channel closes marks the transfer `failed` and
+  frees its slot; the stall watchdog emits the terminal webhook exactly once.
+
+**HTTP API**
+
+- `DELETE /api/v0/transfers/downloads/{user}/{id}` honours `{user}`; `DELETE /api/downloads/{id}`
+  answers `404 not_found`; `read_only` keys may order downloads and folder orders; `/api/settings`
+  hides the default-password hint from API keys; batches are capped at 1000 files and the `409`
+  carries `code` (`batch_exists` / `batch_registry_full`); the spec for `GET /api/downloads` and
+  `GET /api/peers` documents the object they return.
+
+**MCP adapter**
+
+- Daemon-unreachable errors are recognised (`error.cause.code`), the status is checked before the body
+  is parsed, unknown ids fail fast in `slskrd_wait`, an empty `user` is refused in `slskrd_download`,
+  `slskrd_stats` takes `version` from `/api/status`, and the search window is capped at 60 s.
+
 ## 0.12.14
 
 Fixes from the post-release audits of the MCP adapter, the REST layer and the engine.
