@@ -888,7 +888,7 @@ impl Engine {
                 limit: MAX_LIVE_SEARCHES,
             });
         }
-        let mut live = LiveSearch::new(query);
+        let mut live = LiveSearch::new(query, budget);
         live.slot = Some(self.live_searches.clone());
         // Регистрируем флаг отмены: реконнект снимет поиск, чтобы получить
         // `write`-замок клиента, который этот поток держит на всё время стрима.
@@ -1378,6 +1378,10 @@ pub fn next_command(
 /// каждого пира из ответов, поэтому «сколько пришло» не годится: два поиска — это
 /// уже десятки новых пиров (см. `PeerBacklog`).
 const MAX_SEARCH_THREADS: usize = 2;
+
+/// Запас к бюджету живого поиска до абсолютного дедлайна: сам поиск обязан
+/// закончиться раньше, а запас покрывает публикацию последних ответов.
+const LIVE_SEARCH_DEADLINE_SLACK: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Счётчик разрешений на поток поиска. Разрешение возвращается в `Drop`, поэтому
 /// паника внутри поиска не «съедает» слот навсегда.
@@ -2615,6 +2619,8 @@ struct LiveSearchShared {
     done: Arc<std::sync::atomic::AtomicBool>,
     error: Arc<std::sync::Mutex<Option<String>>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Когда стрим обязан закрыться, даже если раннер так и не выставил `done`.
+    deadline: std::time::Instant,
 }
 
 /// Ручка живого поиска. При выпадении SSE-потока (drop) отменяет поиск.
@@ -2625,7 +2631,7 @@ pub struct LiveSearch {
 }
 
 impl LiveSearch {
-    fn new(query: String) -> Self {
+    fn new(query: String, budget: std::time::Duration) -> Self {
         Self {
             shared: LiveSearchShared {
                 query,
@@ -2633,6 +2639,11 @@ impl LiveSearch {
                 done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 error: Arc::new(std::sync::Mutex::new(None)),
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                // ⛔ Абсолютный дедлайн живого поиска. `done` выставляет поток
+                // раннера, но при его панике флаг не встанет никогда, и SSE висел
+                // бы вечно, держа слот `MAX_LIVE_SEARCHES`. Дедлайн закрывает
+                // стрим независимо от того, жив ли раннер.
+                deadline: std::time::Instant::now() + budget + LIVE_SEARCH_DEADLINE_SLACK,
             },
             slot: None,
         }
@@ -2664,6 +2675,20 @@ impl LiveSearch {
         self.shared
             .cancel
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Тестовый конструктор с явным дедлайном: иначе проверка ждала бы
+    /// заводской запас в 10 секунд.
+    #[cfg(test)]
+    fn with_deadline(query: String, deadline: std::time::Instant) -> Self {
+        let mut live = Self::new(query, std::time::Duration::ZERO);
+        live.shared.deadline = deadline;
+        live
+    }
+
+    /// Истёк ли абсолютный дедлайн поиска (раннер мог упасть, не выставив `done`).
+    pub fn expired(&self) -> bool {
+        std::time::Instant::now() >= self.shared.deadline
     }
 }
 
@@ -2743,7 +2768,7 @@ fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchSh
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn test_live_search(query: &str, stages: Vec<Vec<SearchHit>>) -> LiveSearch {
-    let live = LiveSearch::new(query.to_owned());
+    let live = LiveSearch::new(query.to_owned(), std::time::Duration::from_secs(30));
     let shared = live.shared();
     let _ = std::thread::Builder::new()
         .name("slskrd-live-test".to_owned())
@@ -2769,7 +2794,7 @@ pub(crate) fn test_live_search(query: &str, stages: Vec<Vec<SearchHit>>) -> Live
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn test_live_search_error(query: &str, error: &str) -> LiveSearch {
-    let live = LiveSearch::new(query.to_owned());
+    let live = LiveSearch::new(query.to_owned(), std::time::Duration::from_secs(30));
     *live.shared.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.to_owned());
     live.shared
         .done

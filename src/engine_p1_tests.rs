@@ -1327,6 +1327,7 @@ fn live_shared_for_test() -> LiveSearchShared {
         done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         error: Arc::new(std::sync::Mutex::new(None)),
         cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        deadline: std::time::Instant::now() + Duration::from_secs(30),
     }
 }
 
@@ -1542,6 +1543,25 @@ fn merge_locked_peer_takes_the_maximum_of_duplicate_replies() {
     assert_eq!(peers[0].speed, Some(300));
     assert_eq!(peers[0].queue_length, 9);
     assert_eq!(peers[0].locked_file_count, 4);
+}
+
+/// ⛔ `done` выставляет поток раннера. Если он упал, флаг не встанет никогда, и SSE
+/// висел бы вечно, держа слот живых поисков. Абсолютный дедлайн закрывает стрим.
+#[test]
+fn a_live_search_expires_without_its_runner() {
+    // Раннер не запускаем вовсе — это и есть «упал, не выставив done».
+    let live = LiveSearch::with_deadline(
+        "query".to_owned(),
+        std::time::Instant::now() + Duration::from_millis(50),
+    );
+    assert!(!live.expired(), "до дедлайна поиск ещё живой");
+    std::thread::sleep(Duration::from_millis(90));
+    assert!(live.expired(), "после дедлайна стрим обязан закрыться");
+    let (_, done, _) = live.snapshot();
+    assert!(
+        !done,
+        "дедлайн не подменяет флаг `done` — стрим закрывает потребитель"
+    );
 }
 
 /// ⛔ Событие сначала ложится на диск, и только успешная доставка его вычёркивает:
