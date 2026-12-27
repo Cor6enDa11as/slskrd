@@ -624,6 +624,12 @@ fn readonly_allows(method: &Method, path: &str) -> bool {
                 path,
                 "/api/searches"
                     | "/api/fetch"
+                    // ⛔ Заказ файла у конкретного пира: `docs/security.md`
+                    // обещает read_only «reading and ordering downloads», а
+                    // маршрут отвечал 403 — то есть дефолтная роль ключа не
+                    // могла скачать ничего (MCP-тул `slskrd_download` упирался
+                    // в 403, хотя v0-аналог был разрешён). Найдено аудитом MCP.
+                    | "/api/downloads"
                     | "/api/v0/searches"
                     | "/api/v0/transfers/downloads/batches"
             )
@@ -632,6 +638,10 @@ fn readonly_allows(method: &Method, path: &str) -> bool {
                 || path
                     .strip_prefix("/api/v0/transfers/downloads/")
                     .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+                // Заказ целой папки — то же «ordering downloads».
+                || path
+                    .strip_prefix("/api/users/")
+                    .is_some_and(|rest| rest.ends_with("/folder-order"))
         }
         _ => false,
     }
@@ -915,7 +925,12 @@ async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_seconds": state.engine.uptime_seconds(),
         "web_username": state.web.username(),
-        "default_password": state.web.is_default_password(),
+        // ⛔ Подсказка «пароль ещё admin/admin» — только живому входу в UI.
+        // `/api/session` это поле анониму не отдаёт (иначе любой в сети узнаёт,
+        // что admin/admin сработает), а здесь его получал КАЖДЫЙ ключ, включая
+        // read_only: то есть автоматизация узнавала, что вход открыт.
+        "default_password": session_cookie_ok(&state.web, &headers)
+            && state.web.is_default_password(),
         "soulseek_username": state.settings.soulseek_username,
         "download_dir": state.settings.download_dir,
         "state_dir": state.settings.state_dir,
@@ -1813,14 +1828,17 @@ async fn cancel_active(state: &ApiState, id: &str) -> Response {
             if let Some(response) = persistence_failure(&error) {
                 return response;
             }
-            let (code, retryable) = if error.contains("не найдена") {
-                ("not_found", false)
+            // ⛔ Спека обещает `404` на неизвестный id (`NotFound`), а не `409`:
+            // для клиента это разница между «такой записи нет» и «сейчас нельзя,
+            // но запись есть». Найдено аудитом API.
+            let (status, code) = if error.contains("не найдена") {
+                (StatusCode::NOT_FOUND, "not_found")
             } else {
-                ("not_cancellable", false)
+                (StatusCode::CONFLICT, "not_cancellable")
             };
             (
-                StatusCode::CONFLICT,
-                Json(json!({ "error": error, "cancelled": id, "code": code, "retryable": retryable })),
+                status,
+                Json(json!({ "error": error, "cancelled": id, "code": code, "retryable": false })),
             )
                 .into_response()
         }
