@@ -626,6 +626,11 @@ pub struct State {
     /// общий журнал делал бы проверки «сколько событий» зависимыми от порядка
     /// тестов — ровно тот флейк, который мы уже лечили в `session_recovery`.
     pub events: std::sync::Arc<crate::events::EventLog>,
+    /// Флаги отмены активных ЖИВЫХ поисков (SSE). Реконнекту нужен `write`-замок
+    /// клиента, а живой поиск держит `read` всё время стрима (минуты) — без
+    /// снятия поисков восстановление сессии ждёт конца поиска, а вместе с ним
+    /// стоят все загрузки. Слабые ссылки: метка исчезает вместе с поиском.
+    live_cancels: Mutex<Vec<std::sync::Weak<std::sync::atomic::AtomicBool>>>,
 }
 
 // Only the retained records are indexed. Missing ancestors contribute IDs, not
@@ -1067,6 +1072,29 @@ impl State {
         inner.noticed.insert(id.to_owned())
     }
 
+    /// Запомнить флаг отмены живого поиска, чтобы реконнект мог его снять.
+    pub fn register_live_search(&self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let mut flags = self.live_cancels.lock().unwrap_or_else(|p| p.into_inner());
+        // Мёртвые метки (поиск уже закончился) выбрасываем при каждой записи:
+        // иначе список рос бы вместе с числом поисков за сутки.
+        flags.retain(|weak| weak.strong_count() > 0);
+        flags.push(std::sync::Arc::downgrade(cancel));
+    }
+
+    /// Снять все живые поиски (перед реконнектом). Возвращает, сколько сняли.
+    pub fn cancel_live_searches(&self) -> usize {
+        let mut flags = self.live_cancels.lock().unwrap_or_else(|p| p.into_inner());
+        let mut cancelled = 0;
+        for weak in flags.iter() {
+            if let Some(flag) = weak.upgrade() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                cancelled += 1;
+            }
+        }
+        flags.retain(|weak| weak.strong_count() > 0);
+        cancelled
+    }
+
     /// Обрезать историю: держим не больше `keep` записей, выкидывая самые старые
     /// ЗАВЕРШЁННЫЕ. Незавершённые (queued/running) не трогаем никогда.
     pub fn trim_history(&self, keep: usize) {
@@ -1498,6 +1526,7 @@ impl Default for State {
             session_drops: std::sync::atomic::AtomicU64::new(0),
             webhooks: std::sync::Arc::new(WebhookJournal::default()),
             events: std::sync::Arc::new(crate::events::EventLog::default()),
+            live_cancels: Mutex::new(Vec::new()),
         }
     }
 }
