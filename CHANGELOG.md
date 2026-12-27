@@ -3,6 +3,49 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.14
+
+Fixes from the post-release audits of the MCP adapter, the REST layer and the engine.
+
+**Engine**
+
+- The download watcher no longer leaves a transfer `running` when its update channel closes (session
+  loss): it becomes `failed` with a reason and releases its `max_active` slot, which used to stay taken
+  forever with `transfer_timeout_seconds = 0`.
+- The stall watchdog now emits the terminal webhook and `download.complete`; before, a watchdog-killed
+  transfer was the only terminal outcome nobody was told about. A one-shot claim per record keeps the
+  watcher from also sending a second identical event.
+- Reconnect cancels live searches instead of blocking on the client write lock they hold for the whole
+  SSE stream; the session recovers in seconds instead of after the search.
+- Searches run in their own thread (at most two at a time) instead of inside the engine loop, which used
+  to stand still for the whole search (up to 300 s with a large window).
+
+**HTTP API**
+
+- `DELETE /api/v0/transfers/downloads/{user}/{id}` honours `{user}`: any key could cancel another peer's
+  transfer and, with `?remove=true`, delete its files.
+- `DELETE /api/downloads/{id}` answers `404 not_found` for an unknown id, as the spec says; it used to
+  return `409`, which reads as "not now" instead of "no such record".
+- `POST /api/downloads` and `POST /api/users/{}/folder-order` accept `read_only` keys: the documented
+  "reading and ordering downloads" role got `403`, so the default MCP key could not order anything.
+- `/api/settings` no longer returns the "still the default password" hint to API keys (only to a live UI
+  session); it told any automation that `admin/admin` works.
+- A batch is capped at 1000 files (`400 batch_too_large` with `limit`); the request body ceiling allowed
+  hundreds of thousands of records, which bloated `state.json` and the response.
+- Batch `409` distinguishes `batch_exists` from `batch_registry_full` and is no longer a bare string.
+- The spec for `GET /api/downloads` and `GET /api/peers` describes the object they return (with
+  `total`/`returned`/`truncated`) instead of an array.
+
+**MCP adapter**
+
+- `failure()` reads `error.cause.code`, so `ECONNREFUSED`/`ENOTFOUND`/`ECONNRESET` become
+  `daemon_unreachable` with a retry hint instead of `code:"error", retryable:false`.
+- Status is checked before the body is parsed: axum's text/plain `422`/`404` no longer masquerades as
+  `bad_response`, and the status plus the raw body survive.
+- `slskrd_wait`: unknown ids fail immediately (`not_found`) instead of polling for the full timeout;
+  `slskrd_download` refuses an empty `user` (the daemon would silently switch to autopick, ignoring `size`);
+  `slskrd_stats` takes `version`/`degraded` from `/api/status`; the search window is capped at 60 s.
+
 ## 0.12.13
 
 Security hardening after the v3-B (auth) and v3-C (v0 staging) review rounds.
