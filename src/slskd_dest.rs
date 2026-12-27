@@ -98,7 +98,13 @@ pub fn normalize_destination(destination: &str) -> Result<String, String> {
 /// Права: каталоги 0o755 и файл 0o644 с владельцем корня v0 (клиент). Прежние
 /// 0o777 без sticky давали право удалять и подменять стейджинг любому uid.
 pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result<PathBuf, String> {
-    let relative = normalize_destination(destination)?;
+    // Пустой destination — сам корень v0: так ведёт себя slskd для клиентов,
+    // которые папку не присылают вообще (голый массив `slskd_api`/soularr).
+    let relative = if destination.trim().is_empty() {
+        String::new()
+    } else {
+        normalize_destination(destination)?
+    };
     let root_path = Path::new(root);
     std::fs::create_dir_all(root_path)
         .map_err(|error| format!("каталог v0 {}: {error}", root_path.display()))?;
@@ -111,7 +117,7 @@ pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result
     };
     let mut dir = File::open(&root_real)
         .map_err(|error| format!("открыть {}: {error}", root_real.display()))?;
-    for part in relative.split('/') {
+    for part in relative.split('/').filter(|part| !part.is_empty()) {
         // Уже проверено normalize_destination: только Normal-компоненты.
         debug_assert!(matches!(
             Path::new(part).components().next(),
@@ -129,7 +135,12 @@ pub fn land_in_destination(root: &str, destination: &str, file: &Path) -> Result
     // Запись имени в каталоге должна быть durable ДО статуса `succeeded`,
     // иначе после сбоя питания клиент увидит успех без файла.
     sync_dir(&dir)?;
-    Ok(root_real.join(&relative).join(&target_name))
+    let directory = if relative.is_empty() {
+        root_real.clone()
+    } else {
+        root_real.join(&relative)
+    };
+    Ok(directory.join(&target_name))
 }
 
 /// Открыть существующий подкаталог, не разыменовывая симлинки.
@@ -602,6 +613,21 @@ mod tests {
             .unwrap()
             .count();
         assert_eq!(names, 8, "каждому файлу — своё имя");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Клиент без destination (голый массив `slskd_api`) получает файл в корне
+    /// v0 — как у slskd, а не «успех без файла нигде».
+    #[test]
+    fn landing_without_destination_goes_to_the_root() {
+        let root = scratch("root-landing");
+        let staged = root.join("stage");
+        std::fs::create_dir_all(&staged).unwrap();
+        let file = staged.join("song.flac");
+        std::fs::write(&file, b"fLaC").unwrap();
+        let landed = land_in_destination(root.join("dl").to_str().unwrap(), "", &file).unwrap();
+        assert_eq!(landed, root.join("dl").join("song.flac"));
+        assert_eq!(std::fs::read(&landed).unwrap(), b"fLaC");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
