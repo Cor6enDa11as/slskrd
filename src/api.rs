@@ -5174,14 +5174,17 @@ async fn v0_enqueue_user(
             .into_response();
     }
     let destination = match options.and_then(|options| options.destination) {
-        // Пустой destination — «по умолчанию», как у slskd (маршрут его вообще
-        // не принимает: путь задаётся настройками).
-        Some(raw) if raw.trim().is_empty() => None,
+        // ⛔ Нет destination — это НЕ «не стейджим». Настоящий slskd такого поля
+        // в этом маршруте не принимает вообще: файл падает в его папку загрузок.
+        // Старый клиент (`slskd_api`/soularr) шлёт голый массив, и раньше получал
+        // «успех» с файлом во внутреннем каталоге демона — то есть нигде, где он
+        // его ищет. Пустая строка означает «корень v0», как у slskd.
+        Some(raw) if raw.trim().is_empty() => Some(String::new()),
         Some(raw) => match slskrd::slskd_dest::normalize_destination(&raw) {
             Ok(normalized) => Some(normalized),
             Err(error) => return (StatusCode::BAD_REQUEST, Json(json!(error))).into_response(),
         },
-        None => None,
+        None => Some(String::new()),
     };
     let batch_id = id
         .map(|id| id.trim().to_owned())

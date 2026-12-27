@@ -112,7 +112,14 @@ HTTP (axum) ──► token_gate (KeyStore: role + CIDR, or session cookie)
   so an emergency reset cannot be silently overwritten by a password change that was verified
   against the old secret.
 - `/api/v0` staging: batches copy/land under `<v0_download_dir>/<destination>/<basename>` so
-  a client can mount that directory as its `DOWNLOAD_PATH`.
+  a client can mount that directory as its `DOWNLOAD_PATH`. The landing walks the destination with
+  `openat`/`mkdirat` + `O_NOFOLLOW` from a root descriptor (a symlink component is an error, never
+  followed), reserves the name with `O_EXCL` and keeps that descriptor until the file is published —
+  so a symlink planted inside the client-writable tree can never become the write or `chmod` target.
+  Directories are `0755` and the file `0644`, both owned by the owner of the v0 root (the client):
+  the client can read and remove staged files, any other local uid cannot (previously the album
+  directory was `0777`, which made replacing a staged file — and the placeholder — a matter of
+  anyone's `unlink`). The parent directory is `fsync`ed before a record is declared `succeeded`.
 
 ## Events
 
