@@ -61,6 +61,29 @@ fn a_terminal_notice_is_claimed_once() {
     assert!(state.claim_terminal_notice("b"));
 }
 
+/// ⛔ Реконнекту нужен `write`-замок клиента, а живой поиск держит `read` всё
+/// время стрима. Без снятия поисков восстановление сессии ждёт конца поиска —
+/// и всё это время загрузки стоят.
+#[test]
+fn live_searches_can_be_cancelled_for_reconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let state = State::default();
+    let first = Arc::new(AtomicBool::new(false));
+    let second = Arc::new(AtomicBool::new(false));
+    state.register_live_search(&first);
+    state.register_live_search(&second);
+
+    assert_eq!(state.cancel_live_searches(), 2);
+    assert!(first.load(Ordering::Acquire), "первый поиск снят");
+    assert!(second.load(Ordering::Acquire), "второй поиск снят");
+
+    // Завершённый поиск выпадает из списка: регистр не растёт бесконечно.
+    drop(first);
+    assert_eq!(state.cancel_live_searches(), 1);
+}
+
 #[test]
 fn update_returns_value_from_the_same_lock() {
     let state = State::default();

@@ -833,6 +833,9 @@ impl Engine {
         }
         let mut live = LiveSearch::new(query);
         live.slot = Some(self.live_searches.clone());
+        // Регистрируем флаг отмены: реконнект снимет поиск, чтобы получить
+        // `write`-замок клиента, который этот поток держит на всё время стрима.
+        self.state.register_live_search(&live.shared.cancel);
         let shared = live.shared();
         let poll_client = client.clone();
         let poll_shared = shared.clone();
@@ -1409,6 +1412,26 @@ fn run_engine(
             session_loss(&guard).is_some()
         };
         if session_lost {
+            // ⛔ Живой поиск держит `read` клиента всё время стрима (минуты), а
+            // реконнекту нужен `write`: бесконечное ожидание замка означало, что
+            // сессия не восстанавливается, пока идёт поиск, — и всё это время
+            // стоят загрузки. Снимаем поиски и даём им короткое окно выйти.
+            let cancelled = state.cancel_live_searches();
+            if cancelled > 0 {
+                warn!(
+                    "сессия потеряна: снимаю {cancelled} живых поисков, чтобы забрать замок на реконнект"
+                );
+                let deadline = std::time::Instant::now() + RECONNECT_LOCK_GRACE;
+                while std::time::Instant::now() < deadline {
+                    match client.try_write() {
+                        Ok(guard) => {
+                            drop(guard);
+                            break;
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                    }
+                }
+            }
             let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
             supervise_session(&mut guard, &state);
         }
@@ -4797,6 +4820,11 @@ pub fn current_threads() -> usize {
 /// Проверка недорогая (счётчик по уже загруженным записям), но держать её в
 /// каждом витке незачем: скользящее окно в 5 с не изменит вердикта.
 const STALL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Сколько ждать освобождения `write`-замка клиента после снятия живых поисков.
+/// Поиск проверяет флаг отмены на каждом ответе (секунды), 3 с — с запасом;
+/// дальше ждём блокирующе, как раньше: сессию восстанавливать всё равно надо.
+const RECONNECT_LOCK_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Причина снятия передачи, чей канал обновлений закрылся.
 const ORPHANED_BY_SESSION_LOSS: &str = "сессия потеряна: передача прервана, повторите загрузку";
