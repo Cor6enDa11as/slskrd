@@ -2254,6 +2254,13 @@ async fn stream_live_search_response(
                 return None;
             }
             let (hits, done, error) = state.live.snapshot();
+            // ⛔ Раннер поиска мог упасть, не выставив `done`: без абсолютного
+            // дедлайна такой стрим висел бы вечно и держал слот живых поисков.
+            let error = if !done && error.is_none() && state.live.expired() {
+                Some("поиск не уложился в отведённое время".to_owned())
+            } else {
+                error
+            };
             let marker = (hits.len(), done, error.is_some());
             if state.last.as_ref() == Some(&marker) {
                 tokio::time::sleep(std::time::Duration::from_millis(120)).await;
