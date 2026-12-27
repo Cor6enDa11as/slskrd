@@ -4473,7 +4473,7 @@ fn connect_http_stream(
 /// Доставить тело на `url`. Возвращает HTTP-код последней попытки (0 —
 /// соединение не дошло) и итог: `Ok`, если приёмник ответил 2xx.
 fn post_json_http(url: &str, body: &[u8], token: &str) -> (u16, Result<(), String>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let rest = match url.strip_prefix("http://") {
         Some(rest) => rest,
         None => return (0, Err("только http:// webhook-и поддерживаются".to_owned())),
@@ -4519,18 +4519,57 @@ fn post_json_http(url: &str, body: &[u8], token: &str) -> (u16, Result<(), Strin
     {
         return (0, Err(format!("write: {error}")));
     }
-    let mut status_line = [0u8; 64];
-    let read = stream.read(&mut status_line).unwrap_or(0);
-    let text = String::from_utf8_lossy(&status_line[..read]);
-    let code = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
+    let code = match read_status_code(&mut stream) {
+        Ok(code) => code,
+        Err(reason) => return (0, Err(reason)),
+    };
     if (200..300).contains(&code) {
         (code, Ok(()))
     } else {
         (code, Err(format!("HTTP {code}")))
+    }
+}
+
+/// Код из строки статуса HTTP-ответа.
+///
+/// ⛔ Раньше код читался ОДНИМ `read()` в буфер на 64 байта: если приёмник
+/// отдавал строку статуса частями (или сначала `100 Continue`), «HTTP/1.1 » без
+/// цифр давало код 0 — доставка считалась неуспешной, шёл повтор, и приёмник
+/// получал ДУБЛЬ уже доставленного события. Читаем до `\r\n`, отбрасываем 1xx.
+fn read_status_code(stream: &mut std::net::TcpStream) -> Result<u16, String> {
+    use std::io::Read;
+    const MAX_HEAD: usize = 1024;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut buffer: Vec<u8> = Vec::with_capacity(128);
+    let mut chunk = [0u8; 64];
+    loop {
+        if let Some(end) = buffer.windows(2).position(|window| window == b"\r\n") {
+            let line = String::from_utf8_lossy(&buffer[..end]).into_owned();
+            let code = line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(0);
+            // Пустая строка и 1xx — не финальный ответ: настоящий код придёт
+            // следующей строкой статуса.
+            if line.trim().is_empty() || (100..200).contains(&code) {
+                buffer.drain(..end + 2);
+                continue;
+            }
+            return Ok(code);
+        }
+        if buffer.len() > MAX_HEAD {
+            return Err("ответ приёмника без строки статуса".to_owned());
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("приёмник не прислал строку статуса".to_owned());
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("приёмник закрыл соединение без ответа".to_owned()),
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("read: {error}")),
+        }
     }
 }
 
