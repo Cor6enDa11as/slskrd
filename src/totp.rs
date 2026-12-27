@@ -6,35 +6,17 @@
 //! пароль без телефона не даёт входа, а «код на 30 секунд» нельзя подсмотреть
 //! в базе.
 //!
-//! Криптография — из RustCrypto (`hmac`/`sha1`), не своя: самодельный SHA1 в
-//! security-коде — это баг, который дождётся ревью через год. Здесь только
-//! TOTP-обвязка: base32-секрет, счётчик шагов, окно и проверка.
+//! Криптография — из `ring`, не своя: SHA-1 берётся у того же провайдера, что у
+//! TLS-листенера, а HMAC — `ring::hmac` (отдельный крейт `hmac` не нужен).
+//! Здесь только TOTP-обвязка: base32-секрет, счётчик шагов, окно и проверка.
+//! Векторы RFC 2202 и RFC 6238 — в тестах ниже.
 
-use ring::digest::{digest, SHA1_FOR_LEGACY_USE_ONLY};
+use ring::hmac::{sign, Key, HMAC_SHA1_FOR_LEGACY_USE_ONLY};
 
-/// SHA-1 берём из `ring` (тот же провайдер, что у TLS-листенера): своя
-/// компрессионная функция в security-коде — это баг, ждущий ревью через год.
-/// HMAC-обвязка (RFC 2104) — здесь: ipad/opad над блочным хешем, ключ длиннее
-/// блока сначала хешируется. Векторы RFC 2202 — в тестах ниже.
 fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
-    const BLOCK: usize = 64;
-    let mut key_block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let hashed = digest(&SHA1_FOR_LEGACY_USE_ONLY, key);
-        key_block[..hashed.as_ref().len()].copy_from_slice(hashed.as_ref());
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Vec::with_capacity(BLOCK + message.len());
-    inner.extend(key_block.iter().map(|byte| byte ^ 0x36));
-    inner.extend_from_slice(message);
-    let inner_digest = digest(&SHA1_FOR_LEGACY_USE_ONLY, &inner);
-    let mut outer = Vec::with_capacity(BLOCK + 20);
-    outer.extend(key_block.iter().map(|byte| byte ^ 0x5c));
-    outer.extend_from_slice(inner_digest.as_ref());
-    let outer_digest = digest(&SHA1_FOR_LEGACY_USE_ONLY, &outer);
+    let key = Key::new(HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
     let mut tag = [0u8; 20];
-    tag.copy_from_slice(outer_digest.as_ref());
+    tag.copy_from_slice(sign(&key, message).as_ref());
     tag
 }
 
@@ -71,15 +53,26 @@ pub fn base32_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Разобрать base32 (регистр и пробелы не важны, паддинг `=` допускается).
-/// `None` — строка не является base32: секрет из неё не собираем.
+/// Разобрать base32 (регистр и пробелы не важны, паддинг `=` допускается в
+/// хвосте). `None` — строка не является канонической base32: секрет из неё не
+/// собираем. Хвостовые биты обязаны быть нулевыми — иначе две разные строки
+/// дают один и тот же секрет.
 pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 5 / 8);
     let mut buffer: u32 = 0;
     let mut bits: u32 = 0;
+    let mut padding = false;
     for ch in text.chars() {
-        if ch == '=' || ch.is_whitespace() || ch == '-' {
+        if ch.is_whitespace() || ch == '-' {
             continue;
+        }
+        if ch == '=' {
+            padding = true;
+            continue;
+        }
+        // Паддинг только в хвосте: `MZ=XW` — не base32.
+        if padding {
+            return None;
         }
         let value = match ch.to_ascii_uppercase() {
             c @ 'A'..='Z' => c as u32 - 'A' as u32,
@@ -93,11 +86,17 @@ pub fn base32_decode(text: &str) -> Option<Vec<u8>> {
             out.push(((buffer >> bits) & 0xff) as u8);
         }
     }
+    if bits > 0 && (buffer & ((1u32 << bits) - 1)) != 0 {
+        return None;
+    }
     Some(out)
 }
 
 /// HOTP (RFC 4226): `HMAC-SHA1(secret, counter)` и динамическое обрезание.
 pub fn hotp(secret: &[u8], counter: u64, digits: u32) -> String {
+    // 10^10 не влезает в u32: без этого guard «усиление» до 10+ цифр паниковало
+    // бы в debug и молча считало неверные коды в release.
+    assert!((1..=9).contains(&digits), "digits must be 1..=9");
     let tag = hmac_sha1(secret, &counter.to_be_bytes());
     // RFC 4226 §5.3: берём последние 4 байта, снимаем знаковый бит и режем по
     // модулю 10^digits.
@@ -258,6 +257,18 @@ mod tests {
             "1/0/8/9 и знаки — не base32"
         );
         assert!(base32_decode("MZXW8").is_none(), "8 не входит в алфавит");
+        assert!(
+            base32_decode("MZXW6YTBOJ").is_none(),
+            "ненулевые хвостовые биты — не каноническая запись"
+        );
+        assert!(
+            base32_decode("MZ=XW6YTBOI").is_none(),
+            "паддинг только в хвосте"
+        );
+        assert_eq!(
+            base32_decode("MZXW6YTBOI ====").unwrap(),
+            b"foobar".to_vec()
+        );
     }
 
     /// RFC 6238 Appendix B: секрет — ASCII «12345678901234567890», SHA1.
