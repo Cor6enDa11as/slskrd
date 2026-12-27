@@ -550,8 +550,19 @@ server.registerTool(
       "Returns an id immediately; poll with slskrd_download_status. The daemon enforces " +
       "its own concurrency limit and will queue the request if all slots are busy.",
     inputSchema: {
-      user: z.string().describe("Peer username, as returned by slskrd_search"),
-      path: z.string().describe("Remote file path, as returned by slskrd_search"),
+      user: z
+        .string()
+        .trim()
+        .min(1, "peer username is required — use slskrd_fetch to let the daemon pick a peer")
+        .describe(
+          "Peer username, as returned by slskrd_search. Required: an empty user makes the " +
+            "daemon run a fresh autopick search on the path string and ignore `size`",
+        ),
+      path: z
+        .string()
+        .trim()
+        .min(1, "remote path is required")
+        .describe("Remote file path, as returned by slskrd_search"),
       size: z
         .number()
         .int()
@@ -578,11 +589,25 @@ server.registerTool(
   },
   async ({ user, path, size, attribs }) => {
     try {
+      // ⛔ Пустой `user` демон трактует как «найди лучшего пира по строке
+      // пути» (`download_best_async`): `size` и `attribs` при этом молча
+      // игнорируются, а качается другой файл у другого пира. Схема такое уже
+      // не пропускает, но проверяем и здесь — вызов в обход схемы не должен
+      // превращаться в автопоиск.
+      if (!user.trim() || !path.trim()) {
+        throw Object.assign(
+          new Error(
+            "user and path are required — use slskrd_fetch to let the daemon pick a peer, " +
+              "or pass the peer name from slskrd_search (empty user turns the order into an autopick)",
+          ),
+          { code: "bad_request", retryable: false },
+        );
+      }
       const body = await api("/api/downloads", {
         method: "POST",
         body: JSON.stringify({
-          user,
-          remotePath: path,
+          user: user.trim(),
+          remotePath: path.trim(),
           size: size ?? 0,
           ...(attribs ? { attribs } : {}),
         }),
