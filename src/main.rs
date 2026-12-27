@@ -282,7 +282,9 @@ async fn main() {
                 std::process::exit(7);
             }
         };
-        let tls_app = app.clone();
+        // Метка транспорта: по ней вход ставит cookie `Secure`. Голый HTTP её
+        // не получает — иначе браузер перестал бы сохранять cookie на http://.
+        let tls_app = app.clone().layer(axum::Extension(api::SecureTransport));
         // Порт может быть занят: без этой проверки ошибка bind'а уходила бы в
         // залогированный фон, а демон продолжал бы жить на голом HTTP, хотя
         // оператору уже сказали «HTTPS поднят».
