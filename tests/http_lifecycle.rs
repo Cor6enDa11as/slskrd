@@ -1548,6 +1548,83 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// ⛔ `{user}` в пути отмены — часть ключа, как и `{id}`. Раньше его
+        /// игнорировали: `DELETE /transfers/downloads/<любой>/<id>` отменял
+        /// ЧУЖУЮ передачу, а с `?remove=true` — стирал её файлы. Правильный
+        /// ответ — 404 (как у `GET`), запись остаётся нетронутой.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_cancel_is_scoped_to_the_user_in_the_path() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            fn scoped(id: &str, user: &str) -> crate::state::DownloadRecord {
+                crate::state::DownloadRecord {
+                    id: id.to_owned(),
+                    user: user.to_owned(),
+                    remote_path: format!("music/{id}.flac"),
+                    size: 1_000,
+                    expected_size: 1_000,
+                    transfer_size: Some(1_000),
+                    status: "running".to_owned(),
+                    priority: 5,
+                    bytes_downloaded: 0,
+                    local_path: None,
+                    error: None,
+                    query: None,
+                    retry_of: None,
+                    retry_family: None,
+                    destination: None,
+                    batch_id: None,
+                    created_at: 1,
+                    queue_position: None,
+                    attribs: crate::state::AudioAttribs::default(),
+                }
+            }
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            engine.state.put_download(scoped("dl-1", "peer-a"));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("scope-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |uri: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method("DELETE")
+                            .uri(uri)
+                            .header("x-api-key", "scope-key-0123456789")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            let foreign = call("/api/v0/transfers/downloads/peer-b/dl-1").await;
+            assert_eq!(
+                foreign.status(),
+                404,
+                "чужой пир не должен отменять передачу"
+            );
+            assert_eq!(
+                engine.state.download("dl-1").map(|row| row.status),
+                Some("running".to_owned()),
+                "запись обязана остаться нетронутой"
+            );
+
+            let own = call("/api/v0/transfers/downloads/peer-a/dl-1").await;
+            assert_eq!(own.status(), 204, "свой пир отменяет как раньше");
+            engine.shutdown().await.unwrap();
+        }
+
         /// `GET /api/v0/searches` — список в форме slskd `Search[]`.
         ///
         /// ⛔ Раньше маршрута не было: клиент (aurral) получал 405 и показывал

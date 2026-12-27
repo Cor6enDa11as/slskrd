@@ -4743,7 +4743,7 @@ pub(crate) struct V0RemoveQuery {
 async fn v0_cancel_download(
     State(state): State<ApiState>,
     headers: HeaderMap,
-    Path((_user, id)): Path<(String, String)>,
+    Path((user, id)): Path<(String, String)>,
     Query(query): Query<V0RemoveQuery>,
 ) -> Response {
     if !authorized(&state, &headers) {
@@ -4752,6 +4752,13 @@ async fn v0_cancel_download(
     let Some(record) = state.engine.state.download(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response();
     };
+    // ⛔ `{user}` — часть ключа, как `{id}`. Раньше его игнорировали: запрос
+    // `DELETE /transfers/downloads/<любой>/<id>` отменял ЧУЖУЮ передачу, а с
+    // `?remove=true` — стирал её файлы. Отвечаем 404, как `v0_get_download`:
+    // 403 подтверждал бы существование чужой записи.
+    if record.user != user {
+        return (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response();
+    }
     if matches!(record.status.as_str(), "queued" | "running") {
         // Отмена асинхронна; ошибку движка («уже не активна») не превращаем
         // в 500 — клиент всё равно убирает запись.
