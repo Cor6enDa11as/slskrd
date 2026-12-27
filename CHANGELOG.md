@@ -3,6 +3,32 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.12
+
+Durability review of `store.rs` + `partial_identity.rs` (four confirmed findings).
+
+- History, queue and peer reputation are captured under **one** state lock
+  (`State::full_snapshot()`). `save_state` used to call `persistence_snapshot()` and
+  `peer_snapshot()` separately, so a committed generation could pair "download X still running"
+  with a peer table that already recorded X's failure — the type's own "one coherent generation"
+  contract was not upheld by its only producer.
+- `Store::save(&[DownloadRecord])` is gone. It wrote a slice the caller had captured before the
+  writer lock next to a queue read from disk (two different instants in one snapshot), it was never
+  called from the daemon — only from tests — and as a "reset" it could never recover: with a
+  corrupt `state.json` it re-entered the loader and failed forever.
+- The pre-0.12 `downloads.json` / `pending.json` pair is now retired (renamed to `*.migrated`,
+  contents kept) as soon as a canonical generation is committed. Before, the fallback stayed armed
+  forever: losing `state.json` — an operator delete, a partial restore from a backup — silently
+  resurrected the pre-migration queue and dropped the whole peer book, which is exactly what the
+  "no silent fallback on canonical state" rule exists to prevent.
+- The admission manifest is staged through a temp file named after the basename and any leftover
+  is unlinked under the same per-basename lock before creation. The old name
+  `.soulseek-identity-{pid}-{seq}.tmp` was reproducible across restarts (pid namespaces reuse
+  pids), so a `SIGKILL` between create and `rename` could refuse that download with
+  `durable admission: File exists` on every attempt until someone deleted the file by hand.
+
+`docs/architecture.md` (Persistence) documents the retirement and the manual rollback.
+
 ## 0.12.11
 
 Fourth review round, full admission path.
