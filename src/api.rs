@@ -1721,7 +1721,10 @@ async fn delete_downloads_batch(
     } else {
         request.ids
     };
-    let files = request.files.unwrap_or(true);
+    // ⛔ Для `all` файлы по умолчанию НЕ трогаем: одним запросом `{"all": true}`
+    // клиент сносил файлы всей истории, хотя просил «почистить записи». Явное
+    // `files: true` работает как раньше.
+    let files = request.files.unwrap_or(!request.all);
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
     let mut missing = Vec::new();
@@ -5272,15 +5275,21 @@ async fn v0_enqueue_user(
         armed: true,
     };
     let (transfers, failures) = enqueue_files(&state, &user, files, destination, &batch_id).await;
-    guard.armed = false;
-    finish_batch(
-        &state.v0,
-        &batch_id,
-        transfers
-            .iter()
-            .map(|(filename, id)| (filename.clone(), id.clone()))
-            .collect(),
-    );
+    if transfers.is_empty() {
+        // ⛔ Ни один файл не принят: id НЕ фиксируем. Иначе клиент, повторивший
+        // тот же батч после сетевой ошибки пира, получал 409 до истечения TTL,
+        // хотя не было создано ни одной передачи. Страж снимает резерв на выходе.
+    } else {
+        guard.armed = false;
+        finish_batch(
+            &state.v0,
+            &batch_id,
+            transfers
+                .iter()
+                .map(|(filename, id)| (filename.clone(), id.clone()))
+                .collect(),
+        );
+    }
 
     let enqueued: Vec<_> = transfers
         .iter()
@@ -5391,15 +5400,21 @@ async fn v0_batch(
 
     let (transfers, failures) =
         enqueue_files(&state, &user, request.files, Some(destination), &batch_id).await;
-    guard.armed = false;
-    finish_batch(
-        &state.v0,
-        &batch_id,
-        transfers
-            .iter()
-            .map(|(filename, id)| (filename.clone(), id.clone()))
-            .collect(),
-    );
+    if transfers.is_empty() {
+        // ⛔ Ни один файл не принят: id НЕ фиксируем. Иначе клиент, повторивший
+        // тот же батч после сетевой ошибки пира, получал 409 до истечения TTL,
+        // хотя не было создано ни одной передачи. Страж снимает резерв на выходе.
+    } else {
+        guard.armed = false;
+        finish_batch(
+            &state.v0,
+            &batch_id,
+            transfers
+                .iter()
+                .map(|(filename, id)| (filename.clone(), id.clone()))
+                .collect(),
+        );
+    }
 
     let status = if failures.is_empty() {
         StatusCode::CREATED
