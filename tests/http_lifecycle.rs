@@ -1832,6 +1832,50 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// ⛔ Строка статуса может прийти частями (и перед ней бывает `100 Continue`):
+        /// раньше код читался одним `read()`, «HTTP/1.1 » без цифр давало 0, доставка
+        /// считалась неуспешной, и приёмник получал ДУБЛЬ уже доставленного события.
+        #[test]
+        fn webhook_status_line_split_across_reads() {
+            use std::io::{Read, Write};
+
+            fn serve(fragments: Vec<&'static str>) -> (String, std::thread::JoinHandle<()>) {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap();
+                let handle = std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    // Дочитываем запрос целиком, иначе приёмник закроет сокет до ответа.
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request);
+                    for fragment in fragments {
+                        let _ = stream.write_all(fragment.as_bytes());
+                        let _ = stream.flush();
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                });
+                (format!("http://{address}/hook"), handle)
+            }
+
+            let (url, server) = serve(vec!["HTTP/1.1 20", "0 OK\r\nContent-Length: 0\r\n\r\n"]);
+            let (code, result) = post_json_http(&url, b"{}", "");
+            server.join().unwrap();
+            assert_eq!(code, 200, "код из разрезанной строки статуса");
+            assert!(
+                result.is_ok(),
+                "доставка не должна считаться неудачной: {result:?}"
+            );
+
+            // Промежуточный 1xx перед настоящим кодом.
+            let (url, server) = serve(vec![
+                "HTTP/1.1 100 Continue\r\n\r\n",
+                "HTTP/1.1 204 No Content\r\n\r\n",
+            ]);
+            let (code, result) = post_json_http(&url, b"{}", "");
+            server.join().unwrap();
+            assert_eq!(code, 204, "1xx — не финальный ответ");
+            assert!(result.is_ok(), "204 — успешная доставка: {result:?}");
+        }
+
         /// `GET /api/v0/searches` — список в форме slskd `Search[]`.
         ///
         /// ⛔ Раньше маршрута не было: клиент (aurral) получал 405 и показывал
