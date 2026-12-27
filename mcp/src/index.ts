@@ -204,6 +204,19 @@ async function streamSearch(path: string, timeoutMs = 60_000): Promise<Json> {
   }
 }
 
+/** Сетевые причины отказа соединения, которые `undici` кладёт в `error.cause.code`. */
+const UNREACHABLE_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EPIPE",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
 /** Uniform failure shape: what happened, whether to try again, what to do. */
 function failure(error: unknown) {
   const e = error as {
@@ -212,34 +225,53 @@ function failure(error: unknown) {
     retryable?: boolean;
     hint?: string;
     detail?: Record<string, unknown>;
+    name?: string;
+    cause?: { code?: string; message?: string };
   };
-  // ⛔ `AbortError` приходит с ЧИСЛОВЫМ code (20) от DOMException, а отказ
-  // соединения — с code `ECONNREFUSED` или вовсе без него: агент видел
-  // "code": 20 без подсказки и бросал задачу. Плюс для POST после таймаута
-  // неизвестно, создана ли загрузка. Найдено ревью Claude.
-  const raw = String(e.code ?? "");
+  // ⛔ `fetch` не кладёт сетевую причину в `e.code`: отказ соединения — это
+  // `TypeError("fetch failed")` с `code: undefined`, а `ECONNREFUSED` /
+  // `ENOTFOUND` / `ECONNRESET` лежат в `e.cause.code` (`e.cause.message` —
+  // `connect ECONNREFUSED 127.0.0.1:5030`). Прежний разбор читал только
+  // `e.code`, поэтому ветка «демон недоступен» была недостижима: на живой
+  // перезапуск демона агент видел `code:"error", retryable:false` и бросал
+  // задачу вместо короткого ожидания. Числовой `AbortError` (code 20 от
+  // DOMException) остаётся `timeout`.
+  const cause = e.cause;
+  const raw = String(e.code ?? cause?.code ?? "");
+  const causeText = `${cause?.code ?? ""} ${cause?.message ?? ""}`;
   const timedOut = e.message === "This operation was aborted" || raw === "20";
   const unreachable =
-    raw === "ECONNREFUSED" || raw === "ENOTFOUND" || raw === "ECONNRESET" || raw === "fetch failed";
-  const code = timedOut ? "timeout" : unreachable ? "daemon_unreachable" : e.code ?? "error";
+    UNREACHABLE_CODES.has(raw) ||
+    raw === "fetch failed" ||
+    (e.name === "TypeError" && e.message === "fetch failed") ||
+    [...UNREACHABLE_CODES].some((code) => causeText.includes(code));
+  const code = timedOut ? "timeout" : unreachable ? "daemon_unreachable" : (e.code ?? "error");
   const retryable = e.retryable ?? (timedOut || unreachable);
+  const message = e.message ?? String(error);
+  // «fetch failed» без причины ничего не говорит — добавляем строку из cause.
+  const fullMessage =
+    unreachable && cause?.message && !message.includes(cause.message)
+      ? `${message} (${cause.message})`
+      : message;
+  const hint =
+    e.hint ??
+    (unreachable
+      ? "Демон недоступен или перезапускается — это временно: подожди пару секунд, " +
+        "проверь slskrd_stats и повтори. Для POST сначала загляни в slskrd_downloads: " +
+        "запрос мог дойти до демона."
+      : timedOut
+        ? "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
+          " (или slskrd_stats) прежде чем повторять."
+        : undefined);
   // Тело ответа демона может нести id/state (fetch: failed) — их НЕЛЬЗЯ
   // терять: иначе агент не может ни проверить, ни повторить именно её.
   const text = JSON.stringify({
     ok: false,
-    error: e.message ?? String(error),
+    error: fullMessage,
     code,
     retryable,
     ...(e.detail ?? {}),
-    ...(e.hint
-      ? { hint: e.hint }
-      : timedOut || unreachable
-        ? {
-            hint:
-              "Демон мог успеть выполнить запрос: проверь slskrd_downloads" +
-              " (или slskrd_stats) прежде чем повторять.",
-          }
-        : {}),
+    ...(hint ? { hint } : {}),
   });
   return { content: [{ type: "text" as const, text }], isError: true };
 }
