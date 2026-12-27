@@ -1,0 +1,246 @@
+//! Durable queue of terminal download events that still have to reach a webhook.
+//!
+//! ⛔ Раньше попытки доставки и журнал жили только в памяти: рестарт (или падение)
+//! между терминальным исходом и отправкой терял событие навсегда — приёмник о нём
+//! не узнавал никогда. Здесь событие сначала ложится на диск, потом отправляется,
+//! а после успеха вычёркивается.
+//!
+//! Формат — один JSON на строку, файл перезаписывается целиком (tmp + fsync +
+//! rename) при каждом изменении: записей мало (по одной на завершённую загрузку),
+//! зато при сбое питания не бывает «половины строки».
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Имя файла очереди в `state_dir`.
+pub const OUTBOX_FILE: &str = "webhook-outbox.json";
+
+/// Сколько дней хранить недоставленное событие.
+pub const OUTBOX_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// Потолок записей: мёртвый приёмник неделю иначе растит файл без предела.
+pub const OUTBOX_MAX_ENTRIES: usize = 5000;
+
+/// Одно недоставленное событие.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub id: String,
+    pub url: String,
+    /// Тело запроса ровно в том виде, в каком оно уже пробовалось уйти: при
+    /// повторной отправке после рестарта приёмник должен получить то же событие.
+    pub body: String,
+    /// Сколько попыток потрачено в этой жизни файла.
+    pub attempts: u32,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Envelope {
+    entries: Vec<OutboxEntry>,
+}
+
+pub struct WebhookOutbox {
+    path: PathBuf,
+    entries: std::sync::Mutex<Vec<OutboxEntry>>,
+}
+
+impl WebhookOutbox {
+    /// Открыть очередь в `state_dir`. Битый или отсутствующий файл — пустая
+    /// очередь: потерять события из-за одной строки хуже, чем начать заново.
+    pub fn load(state_dir: &str) -> Self {
+        // Пустой `state_dir` — очередь только в памяти (юнит-тесты и `State::default`).
+        let path = if state_dir.is_empty() {
+            PathBuf::new()
+        } else {
+            Path::new(state_dir).join(OUTBOX_FILE)
+        };
+        let entries = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Envelope>(&text).ok())
+            .map(|envelope| envelope.entries)
+            .unwrap_or_default();
+        let outbox = Self {
+            path,
+            entries: std::sync::Mutex::new(entries),
+        };
+        outbox.prune();
+        outbox
+    }
+
+    /// Поставить событие в очередь. Возвращает id для `mark_done`.
+    pub fn append(&self, url: &str, body: &str, attempts: u32) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            entries.push(OutboxEntry {
+                id: id.clone(),
+                url: url.to_owned(),
+                body: body.to_owned(),
+                attempts,
+                created_at: unix_now(),
+            });
+        }
+        self.prune();
+        self.persist();
+        id
+    }
+
+    /// Событие доставлено — вычеркнуть.
+    pub fn mark_done(&self, id: &str) {
+        {
+            let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let before = entries.len();
+            entries.retain(|entry| entry.id != id);
+            if entries.len() == before {
+                return;
+            }
+        }
+        self.persist();
+    }
+
+    /// Что осталось доставить (снимок для повтора при старте).
+    pub fn pending(&self) -> Vec<OutboxEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Убрать протухшее и лишнее. Старое событие всё равно уже ничего не значит
+    /// для подписчика, а очередь не должна расти без предела.
+    fn prune(&self) {
+        let now = unix_now();
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let before = entries.len();
+        entries.retain(|entry| now.saturating_sub(entry.created_at) < OUTBOX_MAX_AGE_SECONDS);
+        if entries.len() > OUTBOX_MAX_ENTRIES {
+            let excess = entries.len() - OUTBOX_MAX_ENTRIES;
+            entries.drain(..excess);
+        }
+        if entries.len() != before {
+            tracing::warn!(
+                "webhook-очередь: выброшено {} записей (возраст > {} сут или больше {} записей)",
+                before - entries.len(),
+                OUTBOX_MAX_AGE_SECONDS / 86_400,
+                OUTBOX_MAX_ENTRIES
+            );
+        }
+        drop(entries);
+        self.persist();
+    }
+
+    /// Переписать файл целиком: tmp + fsync + rename. Ошибка записи не валит
+    /// движок — событие всё равно уйдёт в этой жизни процесса.
+    fn persist(&self) {
+        let entries = match self.entries.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let body = match serde_json::to_vec(&Envelope { entries }) {
+            Ok(body) => body,
+            Err(error) => {
+                tracing::warn!("webhook-очередь: не сериализуется: {error}");
+                return;
+            }
+        };
+        if self.path.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        let written = std::fs::write(&tmp, &body)
+            .and_then(|()| std::fs::File::open(&tmp).and_then(|file| file.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp, &self.path));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&tmp);
+            tracing::warn!(
+                "webhook-очередь: не записалась {}: {error}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("outbox-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_undelivered_event_survives_a_restart() {
+        let dir = dir("restart");
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        let id = outbox.append("http://127.0.0.1:9/hook", "{\"event\":1}", 3);
+        assert_eq!(outbox.len(), 1);
+
+        // «Рестарт»: новый объект читает тот же файл.
+        let reopened = WebhookOutbox::load(dir.to_str().unwrap());
+        let pending = reopened.pending();
+        assert_eq!(pending.len(), 1, "событие обязано пережить рестарт");
+        assert_eq!(pending[0].id, id);
+        assert_eq!(pending[0].body, "{\"event\":1}");
+        assert_eq!(pending[0].attempts, 3);
+
+        reopened.mark_done(&id);
+        assert!(
+            WebhookOutbox::load(dir.to_str().unwrap()).is_empty(),
+            "доставленное вычёркивается на диске"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_entries_are_dropped_on_load() {
+        let dir = dir("stale");
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        outbox.append("http://x/hook", "{}", 1);
+        // Состарим запись на восемь суток прямо в файле.
+        let path = dir.join(OUTBOX_FILE);
+        let mut envelope: Envelope =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        envelope.entries[0].created_at -= OUTBOX_MAX_AGE_SECONDS + 60;
+        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        assert!(
+            WebhookOutbox::load(dir.to_str().unwrap()).is_empty(),
+            "протухшее событие не должно воскресать после рестарта"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_broken_file_does_not_take_the_daemon_down() {
+        let dir = dir("broken");
+        std::fs::write(dir.join(OUTBOX_FILE), b"{not json").unwrap();
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        assert!(
+            outbox.is_empty(),
+            "битый файл — пустая очередь, а не паника"
+        );
+        outbox.append("http://x/hook", "{}", 1);
+        assert_eq!(outbox.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

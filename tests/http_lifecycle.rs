@@ -30,6 +30,8 @@ pub mod totp;
 pub mod track;
 #[path = "../src/webauth.rs"]
 pub mod webauth;
+#[path = "../src/webhook_outbox.rs"]
+pub mod webhook_outbox;
 // The index page is unrelated to command admission or HTTP drain.
 mod web {
     pub async fn index() -> &'static str {

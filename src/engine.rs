@@ -180,9 +180,62 @@ fn persist_state(state: &State, store: &Store) -> Result<(), String> {
         .map_err(|error| format!("состояние не сохранено: {error}"))
 }
 
+/// Дослать недоставленные webhook-события, пережившие рестарт.
+///
+/// Адресат берётся из записи (событие адресовано ему), токен — из текущего
+/// конфига. Неудача оставляет событие в очереди до следующего старта: крутить
+/// бесконечный цикл внутри одной жизни процесса мы не хотим.
+fn replay_outbox(state: &Arc<State>, config: &Config) {
+    let pending = state.outbox.pending();
+    if pending.is_empty() {
+        return;
+    }
+    let webhooks = config.webhooks();
+    tracing::info!(
+        "webhook-очередь: досылаю {} недоставленных событий",
+        pending.len()
+    );
+    for entry in pending {
+        let outbox = state.outbox.clone();
+        let journal = state.webhooks.clone();
+        let token = webhooks.token.clone();
+        let _ = std::thread::Builder::new()
+            .name("slskrd-webhook-replay".to_owned())
+            .spawn(move || {
+                let (code, result) = post_json_http(&entry.url, entry.body.as_bytes(), &token);
+                match result {
+                    Ok(()) => {
+                        outbox.mark_done(&entry.id);
+                        journal.record(crate::state::WebhookDelivery {
+                            url: entry.url,
+                            event: "download_finished".to_owned(),
+                            status: "replayed".to_owned(),
+                            download_id: entry.id,
+                            http_code: code,
+                            attempts: entry.attempts,
+                            ok: true,
+                            at: unix_now(),
+                        });
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            "webhook {}: повтор после рестарта не удался: {reason} — событие остаётся в очереди",
+                            entry.url
+                        );
+                    }
+                }
+            });
+    }
+}
+
 fn initial_state(config: &Config) -> State {
-    let state = State::default();
+    let mut state = State::default();
     state.set_max_active(config.max_active_downloads);
+    // Очередь недоставленных webhook-событий живёт в `state_dir` и переживает
+    // рестарт (см. `webhook_outbox`).
+    state.outbox = std::sync::Arc::new(crate::webhook_outbox::WebhookOutbox::load(
+        &config.state_dir,
+    ));
     state
 }
 
@@ -759,6 +812,10 @@ impl Engine {
                 )
             })
             .map_err(|error| format!("spawn engine: {error}"))?;
+
+        // ⛔ Недоставленные события прошлой жизни досылаем сразу: рестарт между
+        // терминальным исходом и отправкой раньше означал потерю события.
+        replay_outbox(&state, &config);
 
         Ok(Self {
             tx_urgent,
@@ -3551,6 +3608,7 @@ fn start_download_claimed(
                     if state_for_updates.claim_terminal_notice(&id_for_updates) {
                         dispatch_webhooks(
                             state_for_updates.webhooks.clone(),
+                            &state_for_updates.outbox,
                             &webhooks,
                             &record,
                         );
@@ -4165,7 +4223,12 @@ fn pump_queue(
                 // для подписчика молча.
                 if let Some(record) = state.download(&id) {
                     if record.status == "failed" {
-                        dispatch_webhooks(state.webhooks.clone(), &config.webhooks(), &record);
+                        dispatch_webhooks(
+                            state.webhooks.clone(),
+                            &state.outbox,
+                            &config.webhooks(),
+                            &record,
+                        );
                         publish_download_complete(&state.events, &record);
                     }
                 }
@@ -4416,6 +4479,7 @@ fn publish_download_complete(
 /// нет» видно без grep'а журнала приёмника.
 fn dispatch_webhooks(
     journal: std::sync::Arc<crate::state::WebhookJournal>,
+    outbox: &std::sync::Arc<crate::webhook_outbox::WebhookOutbox>,
     webhooks: &crate::config::WebhookConfig,
     record: &DownloadRecord,
 ) {
@@ -4444,6 +4508,10 @@ fn dispatch_webhooks(
         let token = webhooks.token.clone();
         let status = record.status.clone();
         let download_id = record.id.clone();
+        // ⛔ Событие сначала ложится на диск: рестарт между исходом и отправкой
+        // раньше терял его навсегда. Вычеркнем после успешной доставки.
+        let outbox = outbox.clone();
+        let entry = outbox.append(&url, &payload, u32::try_from(attempts).unwrap_or(u32::MAX));
         let _ = std::thread::Builder::new()
             .name("slskrd-webhook".to_owned())
             .spawn(move || {
@@ -4471,7 +4539,9 @@ fn dispatch_webhooks(
                     }
                 }
                 if !delivered {
-                    warn!("webhook {url}: {error} (попыток: {used})");
+                    warn!("webhook {url}: {error} (попыток: {used}) — событие остаётся в очереди");
+                } else {
+                    outbox.mark_done(&entry);
                 }
                 journal.record(crate::state::WebhookDelivery {
                     url,
@@ -4806,7 +4876,12 @@ fn cancel_download(
     });
     persist_state(state, store)?;
     if let Some(record) = state.download(&ask.id) {
-        dispatch_webhooks(state.webhooks.clone(), &config.webhooks(), &record);
+        dispatch_webhooks(
+            state.webhooks.clone(),
+            &state.outbox,
+            &config.webhooks(),
+            &record,
+        );
     }
     Ok(())
 }
@@ -5161,7 +5236,7 @@ fn cancel_stuck(
     // Право одноразовое: если watcher всё-таки проснётся, второй раз не отправит.
     if let Some(record) = state.download(&ask.id) {
         if record.status == "failed" && state.claim_terminal_notice(&ask.id) {
-            dispatch_webhooks(state.webhooks.clone(), webhooks, &record);
+            dispatch_webhooks(state.webhooks.clone(), &state.outbox, webhooks, &record);
             publish_download_complete(&state.events, &record);
         }
     }

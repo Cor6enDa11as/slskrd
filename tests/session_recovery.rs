@@ -59,6 +59,8 @@ pub mod totp;
 pub mod track;
 #[path = "../src/webauth.rs"]
 pub mod webauth;
+#[path = "../src/webhook_outbox.rs"]
+pub mod webhook_outbox;
 // Индексная страница к сессии отношения не имеет.
 mod web {
     pub async fn index() -> &'static str {
