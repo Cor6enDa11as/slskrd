@@ -1317,6 +1317,112 @@ pub fn next_command(
     }
 }
 
+/// Сколько поисков может идти одновременно. Библиотека поднимает поток-актор на
+/// каждого пира из ответов, поэтому «сколько пришло» не годится: два поиска — это
+/// уже десятки новых пиров (см. `PeerBacklog`).
+const MAX_SEARCH_THREADS: usize = 2;
+
+/// Счётчик разрешений на поток поиска. Разрешение возвращается в `Drop`, поэтому
+/// паника внутри поиска не «съедает» слот навсегда.
+struct SearchGate {
+    free: std::sync::Mutex<usize>,
+}
+
+impl SearchGate {
+    fn new(capacity: usize) -> Self {
+        Self {
+            free: std::sync::Mutex::new(capacity),
+        }
+    }
+
+    fn try_acquire(self: &std::sync::Arc<Self>) -> Option<SearchPermit> {
+        let mut free = self.free.lock().unwrap_or_else(|p| p.into_inner());
+        if *free == 0 {
+            return None;
+        }
+        *free -= 1;
+        Some(SearchPermit { gate: self.clone() })
+    }
+}
+
+/// Разрешение на поиск: возвращается в счётчик при выходе из потока.
+struct SearchPermit {
+    gate: std::sync::Arc<SearchGate>,
+}
+
+impl Drop for SearchPermit {
+    fn drop(&mut self) {
+        let mut free = self.gate.free.lock().unwrap_or_else(|p| p.into_inner());
+        *free += 1;
+    }
+}
+
+/// Выполнить поиск в отдельном потоке: петля движка не должна ждать его ни
+/// секунды — иначе на всё время поиска стоят очередь загрузок, проверка
+/// зависаний и обработка отмен (до 300 с при большом окне).
+#[allow(clippy::too_many_arguments)]
+fn spawn_search(
+    queued: Queued,
+    client: Arc<std::sync::RwLock<Client>>,
+    state: Arc<State>,
+    config: Config,
+    seen_away: Arc<std::sync::Mutex<PeerBacklog>>,
+    control: Arc<WorkerControl>,
+    permit: SearchPermit,
+) {
+    let Command::Search {
+        query,
+        timeout,
+        cancel,
+        reply,
+    } = queued.command
+    else {
+        return;
+    };
+    let request = queued.request;
+    let spawned = std::thread::Builder::new()
+        .name("slskrd-search".to_owned())
+        .spawn(move || {
+            let operation = Operation {
+                control: &control,
+                request: Some(&request),
+            };
+            let outcome = match operation.check() {
+                Err(reason) => Err(reason),
+                Ok(()) => {
+                    let guard = client.read().unwrap_or_else(|p| p.into_inner());
+                    match search(&guard, &query, timeout, cancel, &config, &operation) {
+                        Ok(outcome) => {
+                            {
+                                let mut backlog =
+                                    seen_away.lock().unwrap_or_else(|e| e.into_inner());
+                                for hit in &outcome.hits {
+                                    backlog.push(hit.user.clone());
+                                }
+                                for peer in &outcome.locked_peers {
+                                    backlog.push(peer.user.clone());
+                                }
+                            }
+                            state.set_search(outcome.hits.clone());
+                            Ok(outcome)
+                        }
+                        Err(error) => {
+                            state.set_error(Some(error.clone()));
+                            Err(error)
+                        }
+                    }
+                }
+            };
+            let _ = reply.send(outcome);
+            drop(permit);
+        });
+    if let Err(error) = spawned {
+        // Поток не поднялся: вызывающий получит отменённый канал и свой таймаут,
+        // но хотя бы это видно в журнале, а не выглядит как «поиск без ответа».
+        warn!("не удалось запустить поток поиска: {error}");
+    }
+}
+
 fn run_engine(
     client: Arc<std::sync::RwLock<Client>>,
     rx_urgent: mpsc::Receiver<Queued>,
@@ -1336,12 +1442,17 @@ fn run_engine(
     // Поэтому сами подтягиваем пиров лениво: каждые SEEN_AWAY_EVERY секунд
     // просим адрес у всех, кто пришёл после прошлого раза. Запрос у сервера
     // заново запускает создание актора (а он уже есть — регистр обновит его).
-    let seen_away: std::sync::Mutex<PeerBacklog> = std::sync::Mutex::new(PeerBacklog::default());
+    let seen_away: std::sync::Arc<std::sync::Mutex<PeerBacklog>> =
+        std::sync::Arc::new(std::sync::Mutex::new(PeerBacklog::default()));
     let mut last_scan = std::time::Instant::now();
     let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     let mut pending_peer_waits: Vec<PendingPeerWait> = Vec::new();
     let mut pending_presence: Vec<PendingPresence> = Vec::new();
+    // Поиски, ждущие свободного разрешения (не больше MAX_SEARCH_THREADS разом).
+    let mut pending_searches: std::collections::VecDeque<Queued> =
+        std::collections::VecDeque::new();
+    let search_gate = std::sync::Arc::new(SearchGate::new(MAX_SEARCH_THREADS));
     loop {
         if control.check().is_err() {
             break;
@@ -1354,6 +1465,26 @@ fn run_engine(
             control: &control,
             request: None,
         };
+        // Запускаем отложенные поиски, пока есть разрешения. Петля их только
+        // ставит в очередь и поднимает потоки — сама она не ждёт ни одного поиска.
+        while !pending_searches.is_empty() {
+            let Some(permit) = search_gate.try_acquire() else {
+                break;
+            };
+            let Some(queued) = pending_searches.pop_front() else {
+                drop(permit);
+                break;
+            };
+            spawn_search(
+                queued,
+                client.clone(),
+                state.clone(),
+                config.clone(),
+                seen_away.clone(),
+                control.clone(),
+                permit,
+            );
+        }
         {
             let guard = client.read().unwrap_or_else(|p| p.into_inner());
             let client_ref: &Client = &guard;
@@ -1484,6 +1615,11 @@ fn run_engine(
         if let Command::Shutdown { reply } = queued.command {
             control.stop();
             let _ = persist_state(&state, &store);
+            // Отложенные поиски не запускаем: их вызывающие иначе ждали бы
+            // ответа до своего таймаута.
+            for pending in pending_searches.drain(..) {
+                reject_command(pending.command, "движок остановлен".to_owned());
+            }
             {
                 let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
                 guard.disconnect();
@@ -1510,9 +1646,25 @@ fn run_engine(
             reject_stale(queued.command, waited);
             continue;
         }
+        // ⛔ Обычный поиск больше НЕ исполняется в петле: он держал `read`-замок
+        // клиента и останавливал очередь загрузок, проверку зависаний и отмены на
+        // всё время поиска (до 300 с). Кладём в очередь и запускаем отдельным
+        // потоком, когда есть разрешение (`MAX_SEARCH_THREADS`).
+        // Исключение — тесты с `thread_local` моком: они гоняют петлю в своём
+        // потоке, и поиск обязан идти там же, иначе мок не виден.
+        #[cfg(test)]
+        let keep_inline = p1_tests::local_search_hook_installed();
+        #[cfg(not(test))]
+        let keep_inline = false;
+        if matches!(queued.command, Command::Search { .. }) && !keep_inline {
+            pending_searches.push_back(queued);
+            continue;
+        }
         let guard = client.read().unwrap_or_else(|p| p.into_inner());
         let client: &Client = &guard;
         match queued.command {
+            // Обычный путь — тесты с `thread_local` моком (см. `keep_inline`
+            // выше); в проде поиск уходит в отдельный поток.
             Command::Search {
                 query,
                 timeout,
@@ -2178,6 +2330,14 @@ fn search(
     operation: &Operation<'_>,
 ) -> Result<SearchOutcome, String> {
     operation.check()?;
+    #[cfg(test)]
+    if let Some(result) = p1_tests::global_search(query) {
+        operation.check()?;
+        return result.map(|hits| SearchOutcome {
+            hits,
+            locked_peers: Vec::new(),
+        });
+    }
     #[cfg(test)]
     if let Some(result) = p1_tests::mock_search() {
         operation.check()?;

@@ -33,8 +33,48 @@ pub(super) fn before_listing(user: &str) {
 pub(super) fn set_search_hook(hook: Box<dyn FnMut() -> Result<Vec<SearchHit>, String>>) {
     SEARCH.with(|slot| *slot.borrow_mut() = Some(hook));
 }
+
+/// Моки поиска, видимые ЛЮБОМУ потоку и привязанные к строке запроса: обычный
+/// поиск теперь исполняется в отдельном потоке (`slskrd-search`), а
+/// `thread_local`-хук там не виден. Привязка к запросу не даёт тестам,
+/// идущим параллельно в одном процессе, перехватывать чужие поиски.
+/// `Send` обязателен — замыкание живёт в другом потоке.
+type GlobalHook = Box<dyn FnMut() -> Result<Vec<SearchHit>, String> + Send>;
+static GLOBAL_SEARCH: std::sync::Mutex<Vec<(String, GlobalHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn set_global_search_hook(query: &str, hook: GlobalHook) {
+    let mut slots = GLOBAL_SEARCH.lock().unwrap_or_else(|p| p.into_inner());
+    slots.retain(|(existing, _)| existing != query);
+    slots.push((query.to_owned(), hook));
+}
+
+pub(super) fn clear_global_search_hook(query: &str) {
+    let mut slots = GLOBAL_SEARCH.lock().unwrap_or_else(|p| p.into_inner());
+    slots.retain(|(existing, _)| existing != query);
+}
+
+/// Мок забирается из списка на время вызова: медленный мок одного запроса не
+/// держит замок, пока другой запрос ищет свой.
+pub(super) fn global_search(query: &str) -> Option<Result<Vec<SearchHit>, String>> {
+    let mut hook = {
+        let mut slots = GLOBAL_SEARCH.lock().unwrap_or_else(|p| p.into_inner());
+        let index = slots.iter().position(|(existing, _)| existing == query)?;
+        slots.remove(index).1
+    };
+    let result = hook();
+    let mut slots = GLOBAL_SEARCH.lock().unwrap_or_else(|p| p.into_inner());
+    slots.push((query.to_owned(), hook));
+    Some(result)
+}
 pub(super) fn mock_search() -> Option<Result<Vec<SearchHit>, String>> {
     SEARCH.with(|hook| hook.borrow_mut().as_mut().map(|f| f()))
+}
+
+/// Взведён ли ПАРАМЕТРНЫЙ (thread_local) хук: такие тесты гоняют петлю в своём
+/// потоке, и поиск обязан исполняться там же, иначе мок не виден.
+pub(super) fn local_search_hook_installed() -> bool {
+    SEARCH.with(|slot| slot.borrow().is_some())
 }
 pub(super) fn set_start_hook(hook: Option<Box<dyn FnMut()>>) {
     START.with(|slot| *slot.borrow_mut() = hook);
@@ -1502,4 +1542,78 @@ fn merge_locked_peer_takes_the_maximum_of_duplicate_replies() {
     assert_eq!(peers[0].speed, Some(300));
     assert_eq!(peers[0].queue_length, 9);
     assert_eq!(peers[0].locked_file_count, 4);
+}
+
+/// ⛔ Поиск больше не исполняется в петле движка: раньше он держал `read`-замок
+/// клиента и останавливал очередь загрузок, проверку зависаний и отмены на всё
+/// время поиска (до 300 с при большом окне). Тест доказывает, что следующая
+/// команда обслуживается, пока поиск ещё идёт.
+#[test]
+fn a_slow_search_does_not_hold_the_engine_loop() {
+    let f = Fixture::new();
+    let query = format!("slow-block-{}", uuid::Uuid::new_v4());
+    set_global_search_hook(
+        &query,
+        Box::new(|| {
+            std::thread::sleep(Duration::from_millis(1200));
+            Ok(vec![hit()])
+        }),
+    );
+    let (engine, urgent, normal, client) = f.engine(8);
+    f.spawn(&engine, urgent, normal, client, None, None);
+
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel();
+    engine
+        .tx_normal
+        .send(Queued::new(
+            Command::Search {
+                query: query.clone(),
+                timeout: None,
+                cancel: None,
+                reply: slow_tx,
+            },
+            Instant::now(),
+        ))
+        .unwrap();
+    // Дать петле забрать команду и поднять поток поиска.
+    std::thread::sleep(Duration::from_millis(150));
+
+    let (fast_tx, fast_rx) = tokio::sync::oneshot::channel();
+    engine
+        .tx_urgent
+        .send(Queued::new(
+            Command::Cancel {
+                ask: DeferredCancel {
+                    id: "missing".into(),
+                    user: "none".into(),
+                    path: "none".into(),
+                    was_queued: false,
+                },
+                reply: fast_tx,
+            },
+            Instant::now(),
+        ))
+        .unwrap();
+
+    let started = Instant::now();
+    let fast = fast_rx
+        .blocking_recv()
+        .expect("петля обязана ответить, пока поиск идёт");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "петля ждала поиск {elapsed:?} вместо того, чтобы обслужить команду"
+    );
+    assert!(
+        fast.is_err(),
+        "отмена несуществующей записи — ошибка, как раньше"
+    );
+
+    // И сам поиск всё-таки доходит до ответа.
+    let slow = slow_rx.blocking_recv().expect("поиск обязан ответить");
+    assert!(slow.is_ok(), "поиск вернул {slow:?}");
+
+    clear_global_search_hook(&query);
+    engine.control.stop();
+    std::thread::sleep(Duration::from_millis(100));
 }
