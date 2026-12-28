@@ -80,6 +80,11 @@ jobs:
           echo "binary: $size bytes ($((size / 1024 / 1024)) MiB), budget 6291456 bytes (6 MiB)"
           test "$size" -le 6291456
 
+      # `unsafe` — место, где Rust перестаёт помогать: каждый блок обязан иметь
+      # комментарий SAFETY, а общий счётчик не растёт без осознанного решения.
+      - name: Audit unsafe blocks
+        run: python3 scripts/check-unsafe.py
+
       # Крейты в Cargo.lock: 134 при бюджете ≤ 140. Новый крейт — только с
       # обоснованием в PR (ROADMAP, P2), поэтому число здесь и есть гейт.
       - name: Check crate budget in Cargo.lock

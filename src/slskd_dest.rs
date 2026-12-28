@@ -151,6 +151,9 @@ fn open_dir(parent: &File, name: &str) -> std::io::Result<File> {
     let c_name = CString::new(name).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL в имени каталога")
     })?;
+    // SAFETY: `parent` — открытый дескриптор каталога, он жив до конца вызова;
+    // `c_name` — CString, NUL-терминированная и живёт до вызова; флаги — обычные
+    // константы. Возвращённый fd проверяется на `< 0` сразу ниже.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -161,6 +164,8 @@ fn open_dir(parent: &File, name: &str) -> std::io::Result<File> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fd` получен из `openat` выше и уже проверен на `>= 0`;
+    // владение переходит в `File`, который закроет его ровно один раз.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -180,6 +185,8 @@ fn open_or_make_dir(parent: &File, name: &str, owner: (u32, u32)) -> Result<File
     let c_name = CString::new(name).map_err(|_| "NUL в имени каталога".to_owned())?;
     // 0o700 на время создания: пока каталог не получил владельца, войти в него
     // не должен никто.
+    // SAFETY: `parent` — открытый дескриптор, `c_name` — валидная CString;
+    // дескриптор не закрывается во время вызова.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) } != 0 {
         let error = std::io::Error::last_os_error();
         // Гонку проиграли — каталог создал кто-то другой; открываем как есть.
@@ -194,6 +201,8 @@ fn open_or_make_dir(parent: &File, name: &str, owner: (u32, u32)) -> Result<File
 }
 
 fn set_handle_mode(file: &File, mode: u32) -> Result<(), String> {
+    // SAFETY: `file` — открытый дескриптор, режим приводится к `mode_t`; вызов
+    // не разыменовывает пользовательскую память.
     if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
         return Err(format!("права: {}", std::io::Error::last_os_error()));
     }
@@ -201,6 +210,7 @@ fn set_handle_mode(file: &File, mode: u32) -> Result<(), String> {
 }
 
 fn set_handle_owner(file: &File, owner: (u32, u32)) -> Result<(), String> {
+    // SAFETY: `file` — открытый дескриптор, uid/gid передаются числами.
     if unsafe { libc::fchown(file.as_raw_fd(), owner.0, owner.1) } != 0 {
         let error = std::io::Error::last_os_error();
         // Демон не root, а корень v0 чужой: оставляем текущего владельца, но
@@ -318,6 +328,9 @@ fn rename_noreplace(
 ) -> std::io::Result<bool> {
     // Значение флага из <linux/fs.h>; libc-константа есть не во всех сборках.
     const RENAME_NOREPLACE: libc::c_long = 1;
+    // SAFETY: сырой `syscall` нужен только из-за отсутствия libc-обёртки для
+    // `renameat2`; аргументы — целые и два живых CString, формат совпадает с
+    // `renameat2(2)`.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
@@ -348,6 +361,9 @@ fn place_path(source: &Path, dir: &File, name: &str) -> std::io::Result<()> {
     if rename_noreplace(libc::AT_FDCWD, &src, dir.as_raw_fd(), &dst)? {
         return Ok(());
     }
+    // SAFETY: `src`/`dst` — живые CString, `dir` — открытый дескриптор;
+    // `linkat` не создаёт ссылку поверх существующего файла и не разыменовывает
+    // пользовательскую память.
     if unsafe {
         libc::linkat(
             libc::AT_FDCWD,
@@ -372,6 +388,8 @@ fn place_name(dir: &File, from: &str, to: &str) -> std::io::Result<()> {
     if rename_noreplace(dir.as_raw_fd(), &src, dir.as_raw_fd(), &dst)? {
         return Ok(());
     }
+    // SAFETY: `src`/`dst` — живые CString в одном каталоге `dir`, оба
+    // дескриптора открыты; вызов не разыменовывает пользовательскую память.
     if unsafe {
         libc::linkat(
             dir.as_raw_fd(),
@@ -390,6 +408,8 @@ fn place_name(dir: &File, from: &str, to: &str) -> std::io::Result<()> {
 
 fn create_at(dir: &File, name: &str, mode: u32) -> Result<File, String> {
     let name = CString::new(name).map_err(|_| "NUL в имени файла".to_owned())?;
+    // SAFETY: `dir` — открытый дескриптор, `name` — валидная CString; режим
+    // приводится к `mode_t`. Результат проверяется на `< 0` сразу ниже.
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
@@ -404,11 +424,13 @@ fn create_at(dir: &File, name: &str, mode: u32) -> Result<File, String> {
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: `fd` проверен на `>= 0`; владение переходит в `File`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn unlink_at(dir: &File, name: &str) {
     if let Ok(name) = CString::new(name) {
+        // SAFETY: `dir` — открытый дескриптор, `name` — валидная CString.
         unsafe {
             libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0);
         }
