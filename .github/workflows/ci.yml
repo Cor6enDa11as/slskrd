@@ -139,12 +139,22 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          # Тестовые модули из замера исключаем: они исполняются всегда и
-          # раздувают процент, не говоря ничего о покрытии продуктового кода.
+          # ⛔ Фильтр `(^|/)tests?/` выбрасывал и копии `src/*.rs`, которые
+          # `http_lifecycle` компилирует через `#[path]`: путь такой копии —
+          # `…/tests/../src/api.rs`, он совпадает с `/tests/`. Теперь
+          # отбрасываются только сами тестовые файлы (`src/*_tests.rs`,
+          # `tests/foo.rs`), а копии продакшн-кода учитываются.
           cargo llvm-cov --workspace --locked --all-targets \
-            --ignore-filename-regex '(^|/)(tests?/|src/.*_tests\.rs$|src/engine_.*_tests\.rs$)' \
+            --ignore-filename-regex 'src/[^/]*_tests\.rs$|^[^/]*/?tests/[^/]+\.rs$' \
             --lcov --output-path lcov.info \
             --fail-under-lines "$COVERAGE_FLOOR"
+
+      - name: Report what got measured
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "файлов в lcov: $(grep -c '^SF:' lcov.info || true)"
+          grep '^SF:' lcov.info | sed 's|^SF:.*/slskrd/slskrd/|  |' | sort | head -30
 
       - name: Write coverage summary
         if: always()
