@@ -1676,6 +1676,143 @@ mod engine {
             assert_eq!(state.download("dl-2").unwrap().status, "succeeded");
         }
 
+        /// Пауза → возобновление и удаление пачкой: обработчики, которые
+        /// клиенты зовут постоянно, не исполнялись ни одним тестом.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn pause_resume_and_delete_by_ids_work() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            engine
+                .state
+                .begin_or_reuse("r1".into(), "peer-a", "music/r1.flac", 8);
+            engine
+                .state
+                .push_pending("r1".into(), "peer-a".into(), "music/r1.flac".into(), 8);
+
+            let key = "queue-key-0123456789";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(key.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |method: &'static str, uri: &'static str, body: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("x-api-key", key)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            let paused = call("POST", "/api/downloads/r1/pause", "").await;
+            assert_eq!(paused.status(), 200, "пауза обязана пройти");
+            assert_eq!(engine.state.download("r1").unwrap().status, "paused");
+
+            let resumed = call("POST", "/api/downloads/r1/resume", "").await;
+            assert_eq!(resumed.status(), 200, "возобновление обязано пройти");
+            assert_eq!(engine.state.download("r1").unwrap().status, "queued");
+
+            // Удалять можно только терминальные: активную запись движок
+            // отказывается трогать, пока идёт передача.
+            let active_delete = call("POST", "/api/downloads/delete", r#"{"ids":["r1"]}"#).await;
+            assert_eq!(active_delete.status(), 200);
+            assert!(
+                engine.state.download("r1").is_some(),
+                "активную запись удалять нельзя"
+            );
+
+            // Отмена — DELETE /api/downloads/{id} (как в slskd-совместимом API).
+            let cancelled = call("DELETE", "/api/downloads/r1", "").await;
+            assert_eq!(cancelled.status(), 200, "отмена обязана пройти");
+            assert_eq!(engine.state.download("r1").unwrap().status, "cancelled");
+
+            // `files: false` — только запись: у фикстуры нет каталога загрузок.
+            let deleted = call(
+                "POST",
+                "/api/downloads/delete",
+                r#"{"ids":["r1"],"files":false}"#,
+            )
+            .await;
+            assert_eq!(deleted.status(), 200);
+            assert!(
+                engine.state.download("r1").is_none(),
+                "запись обязана исчезнуть"
+            );
+
+            engine.shutdown().await.unwrap();
+        }
+
+        /// ⛔ Покрытие `api.rs` было 29.5 %: простые экраны (метрики, очередь,
+        /// пиры, вебхуки) не вызывались ни одним тестом, хотя клиенты и Grafana
+        /// ходят именно в них.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn dashboards_answer_with_content() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            engine
+                .state
+                .begin_or_reuse("q1".into(), "peer-a", "music/a.flac", 8);
+            engine
+                .state
+                .push_pending("q1".into(), "peer-a".into(), "music/a.flac".into(), 8);
+            engine.state.record_peer_success("peer-a", 1024.0, 8);
+
+            let key = "dashboard-key-0123456";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(key.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+
+            for path in ["/api/metrics", "/api/queue", "/api/peers", "/api/webhooks"] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header("x-api-key", key)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200, "{path}");
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                assert!(!body.is_empty(), "{path} вернул пустое тело");
+                if path == "/api/metrics" {
+                    let text = String::from_utf8_lossy(&body);
+                    assert!(
+                        text.contains("slskrd_uptime_seconds"),
+                        "метрики без uptime: {text}"
+                    );
+                    assert!(text.contains("slskrd_downloads"), "{text}");
+                }
+            }
+            engine.shutdown().await.unwrap();
+        }
+
         /// ⛔ Один `Option` схлопывал «поля нет» и «явный null»: любой батч БЕЗ
         /// `options` получал 500 («options is required»), то есть заказ без
         /// каталога был невозможен, хотя по контракту файл ложится в корень v0.
