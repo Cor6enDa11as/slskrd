@@ -3185,16 +3185,26 @@ fn start_download_claimed(
         return Ok(BeginOutcome::Created(id));
     }
     if !from_queue {
-        if let Some(holder_id) = state.claim_slot(&id) {
-            // ⛔ Слотов нет — но запись УЖЕ в очереди (`claim_slot` её положил).
-            // Раньше это отдавалось как ошибка без сохранения: агент не получал
-            // id, а после рестарта запись и место в очереди пропадали. Это
-            // очередь, а не отказ. Найдено ревью Claude.
-            persist_state(state, store).map_err(|error| format!("{error}; downloadId={id}"))?;
-            debug!("загрузка {id} поставлена в очередь (держит {holder_id})");
-            // Запись создана в begin_or_reuse выше (existing.is_none()): очередь
-            // полна, но создание состоялось — это Created, а не отказ.
-            return Ok(BeginOutcome::Created(id));
+        match state.claim_slot(&id) {
+            // ⛔ Отменённая/приостановленная запись больше не оживает от выдачи
+            // слота: стартовать и ставить в очередь нечего.
+            crate::state::SlotOutcome::NotStartable(status) => {
+                return Err(format!(
+                    "загрузка {id} не может стартовать: статус {status}"
+                ));
+            }
+            crate::state::SlotOutcome::Deferred(holder_id) => {
+                // ⛔ Слотов нет — но запись УЖЕ в очереди (`claim_slot` её положил).
+                // Раньше это отдавалось как ошибка без сохранения: агент не получал
+                // id, а после рестарта запись и место в очереди пропадали. Это
+                // очередь, а не отказ. Найдено ревью Claude.
+                persist_state(state, store).map_err(|error| format!("{error}; downloadId={id}"))?;
+                debug!("загрузка {id} поставлена в очередь (держит {holder_id})");
+                // Запись создана в begin_or_reuse выше (existing.is_none()): очередь
+                // полна, но создание состоялось — это Created, а не отказ.
+                return Ok(BeginOutcome::Created(id));
+            }
+            crate::state::SlotOutcome::Started => {}
         }
     }
 

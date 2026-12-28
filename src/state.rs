@@ -1432,7 +1432,9 @@ impl<'a> SlskdDownload<'a> {
     pub fn of(record: &'a DownloadRecord) -> Self {
         let state = slskd_state_name(&record.status);
         let percent = if record.size > 0 {
-            (record.bytes_downloaded as f64 / record.size as f64) * 100.0
+            // ⛔ Пир может сообщить объём больше заявленного размера: без
+            // потолка клиент получал PercentComplete > 100 и ломал прогресс-бар.
+            ((record.bytes_downloaded as f64 / record.size as f64) * 100.0).clamp(0.0, 100.0)
         } else {
             0.0
         };
@@ -1715,6 +1717,8 @@ impl State {
         let query = query.map(str::to_owned).or_else(|| parent.query.clone());
         let parent_attribs = parent.attribs;
         let parent_priority = parent.priority;
+        let parent_destination = parent.destination.clone();
+        let parent_batch = parent.batch_id.clone();
         let (mut family, members) = normalize_retry_family(&mut inner, parent_id).unwrap();
         if let Some(existing) = existing_retry_member(&inner, &family, &members)? {
             return Ok(BeginOutcome::Existing(existing));
@@ -1725,12 +1729,17 @@ impl State {
         if family.saturated || family.attempted_peers.len() >= MAX_RETRY_FAMILY_PEERS {
             return Err(RetryError::FamilySaturated);
         }
+        // ⛔ Тот же ключ, что у `begin_or_reuse_in`: обрезанные значения и
+        // destination. Иначе повтор находил «активный дубль» с другим каталогом
+        // назначения (или не находил из-за хвостового пробела) и клиент получал
+        // чужую запись либо вторую передачу того же файла.
         if let Some(existing) = inner
             .downloads
             .values()
             .filter(|record| {
-                record.user == user
-                    && record.remote_path == remote_path
+                record.user.trim() == user.trim()
+                    && record.remote_path.trim() == remote_path.trim()
+                    && record.destination.as_deref() == parent_destination.as_deref()
                     && matches!(record.status.as_str(), "queued" | "running" | "paused")
             })
             .min_by_key(|record| (record.created_at, record.id.as_str()))
@@ -1759,8 +1768,11 @@ impl State {
             query,
             retry_of: Some(parent_id.to_owned()),
             retry_family: Some(family),
-            destination: None,
-            batch_id: None,
+            // ⛔ Повтор наследует стейджинг и батч родителя: иначе файл после
+            // повтора оставался в download_dir/<id>, а клиент искал его в своём
+            // каталоге и не видел в батче.
+            destination: parent_destination.clone(),
+            batch_id: parent_batch.clone(),
             created_at: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
@@ -1939,7 +1951,11 @@ impl State {
             };
             // History is authoritative: never revive a terminal record or let
             // stale/corrupt queue metadata redirect an otherwise valid ID.
-            if matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
+            // ⛔ Паузу не оживляем: `paused` проходил фильтр (он не терминальный)
+            // и молча становился `queued`, то есть загрузка выходила из паузы без
+            // `resume_download`. Как и `restore_partials`, принимаем только
+            // незавершённые БЕЗ паузы.
+            if !matches!(record.status.as_str(), "running" | "queued")
                 || record.user != user
                 || record.remote_path != remote_path
                 || record.size != size
@@ -2065,8 +2081,19 @@ impl State {
     ///
     /// ⛔ Проверка и занятие в ОДНОЙ блокировке: снаружи между ними успевал
     /// влезть второй вызов, и лимит пробивался.
-    pub fn claim_slot(&self, id: &str) -> Option<String> {
+    pub fn claim_slot(&self, id: &str) -> SlotOutcome {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // ⛔ Стартовать можно ТОЛЬКО `queued`: отменённая, приостановленная или
+        // уже идущая запись не должна оживать от выдачи слота, а запись в
+        // финализации трогать нельзя вообще (идёт проверка и перенос файла).
+        let status = match inner.downloads.get(id) {
+            Some(record) if !inner.finalizing.contains(id) => record.status.clone(),
+            Some(record) => return SlotOutcome::NotStartable(record.status.clone()),
+            None => return SlotOutcome::NotStartable("missing".to_owned()),
+        };
+        if status != "queued" {
+            return SlotOutcome::NotStartable(status);
+        }
         let busy = inner
             .downloads
             .values()
@@ -2098,7 +2125,7 @@ impl State {
                 .min_by_key(|record| (record.created_at, record.id.as_str()))
                 .map(|record| record.id.clone())
                 .unwrap_or_default();
-            return Some(holder);
+            return SlotOutcome::Deferred(holder);
         }
         // ⛔ Занятие слота и снятие с очереди — ОДНА операция. Свободная ветка
         // раньше оставляла запись в `pending`, и та жила одновременно как
@@ -2109,7 +2136,7 @@ impl State {
         if let Some(record) = inner.downloads.get_mut(id) {
             record.status = "running".to_owned();
         }
-        None
+        SlotOutcome::Started
     }
 
     /// Отметить прогресс загрузки. Вызывается на каждом событии передачи.
@@ -2421,6 +2448,23 @@ impl State {
     }
 }
 
+/// Исход попытки занять слот под конкретную запись.
+///
+/// ⛔ Раньше метод возвращал `Option<String>`: `None` значило «стартуй», и запись
+/// в ЛЮБОМ статусе переводилась в `running`. Отменённая или приостановленная
+/// запись оживала и стартовала. Третье состояние («стартовать нельзя и в очередь
+/// ставить нечего») нужно выразить явно.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotOutcome {
+    /// Слот свободен, запись стала `running` — можно стартовать.
+    Started,
+    /// Слотов нет: запись в очереди, внутри — id того, кто держит слот.
+    Deferred(String),
+    /// Запись не в `queued` (отменена, на паузе, уже идёт) или в финализации:
+    /// стартовать нельзя, в очередь ставить нечего. Внутри — текущий статус.
+    NotStartable(String),
+}
+
 /// Чем закончилась `begin_or_reuse`: создана новая запись или взята готовая.
 ///
 /// ⛔ Отличать надо именно ЭТИМ, а не статусом записи: статус меняется по ходу
@@ -2477,6 +2521,7 @@ impl State {
         }
         record.status = "cancelled".to_owned();
         record.error = Some(error);
+        record.queue_position = None;
         inner.pending.retain(|entry| entry.0 != id);
         (CancelOutcome::Cancelled, was_queued)
     }
@@ -2646,6 +2691,9 @@ impl State {
                 let was_running = record.status == "running";
                 record.status = "paused".to_owned();
                 record.error = None;
+                // ⛔ Место в очереди пира после паузы не значит ничего: клиент
+                // видел устаревший `queue_position` и после возобновления.
+                record.queue_position = None;
                 PauseOutcome::Paused { was_running }
             }
             _ => return PauseOutcome::AlreadyFinished,

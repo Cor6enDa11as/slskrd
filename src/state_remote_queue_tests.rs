@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 fn running() -> State {
     let state = State::default();
     state.begin_or_reuse("id".into(), "peer", "song.flac", 8);
-    assert!(state.claim_slot("id").is_none());
+    assert!(matches!(state.claim_slot("id"), SlotOutcome::Started));
     state.note_progress("id", 0);
     state
 }
