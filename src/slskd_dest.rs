@@ -49,14 +49,6 @@ pub fn normalize_destination(destination: &str) -> Result<String, String> {
     if trimmed.starts_with(['/', '\\']) {
         return Err("destination должен быть относительным".to_owned());
     }
-    if trimmed.as_bytes().get(1) == Some(&b':')
-        && trimmed
-            .as_bytes()
-            .first()
-            .is_some_and(|byte| byte.is_ascii_alphabetic())
-    {
-        return Err("destination не должен быть путём Windows".to_owned());
-    }
     let mut parts: Vec<&str> = Vec::new();
     for part in trimmed.split(['/', '\\']) {
         // ⛔ Каждый компонент обрезаем по краям: нормализация обязана быть
@@ -83,6 +75,17 @@ pub fn normalize_destination(destination: &str) -> Result<String, String> {
     }
     if parts.len() > MAX_DEPTH {
         return Err("destination слишком глубокий".to_owned());
+    }
+    // ⛔ Проверка «диска Windows» шла по СЫРОМУ входу, до обрезки компонентов:
+    // вход `.\x0c\x0c\x0c\\\x0ck:-` проходил (первый байт — точка), а
+    // после нормализации становился `k:-` — то есть результат, который сама
+    // функция на повторном проходе отвергает. Нормализация обязана быть
+    // идемпотентной, поэтому проверяем ПЕРВЫЙ СОБРАННЫЙ компонент.
+    if let Some(first) = parts.first() {
+        let bytes = first.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return Err("destination не должен быть путём Windows".to_owned());
+        }
     }
     Ok(parts.join("/"))
 }
@@ -496,6 +499,21 @@ mod tests {
         assert!(normalize_destination(" /a/ ").is_err(), "абсолютный путь");
     }
 
+    /// ⛔ Найдено фаззером (таргет `destination`): вход, где первый компонент
+    /// после обрезки пуст, а второй образует «диск Windows» (`k:-`). Раньше
+    /// функция возвращала результат, который сама же отвергала на повторе.
+    #[test]
+    fn windows_like_first_component_is_rejected() {
+        assert!(normalize_destination(".\u{0c}\u{0c}\u{0c}\\\u{0c}k:-").is_err());
+        assert!(normalize_destination("C:/music").is_err());
+        assert!(normalize_destination("c:").is_err());
+        // Обычный текст с точкой в имени компонента остаётся законным.
+        assert_eq!(
+            normalize_destination("Artist./Album").unwrap(),
+            "Artist./Album"
+        );
+    }
+
     /// Нормализация обязана быть идемпотентной: ровно это значение уходит в
     /// запись и повторно нормализуется при лендинге (`f(f(x)) == f(x)`).
     #[test]
@@ -508,6 +526,11 @@ mod tests {
             " . / a ",
             "Artist/Album/CD1",
             "a/./b//c",
+            // ⛔ Найдено фаззером: первый компонент после обрезки становится
+            // пустым (`.` + переводы страницы), второй — `k:-`, то есть
+            // «диск Windows». Раньше функция возвращала `k:-`, а собственный
+            // повторный проход его отвергал — нормализация была не идемпотентна.
+            ".\u{0c}\u{0c}\u{0c}\\\u{0c}k:-",
         ] {
             let Ok(once) = normalize_destination(sample) else {
                 continue;
