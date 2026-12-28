@@ -542,6 +542,7 @@ const I18N = {
     deleted_n: "удалено {n}", dirs_removed: "каталогов удалено {n}",
     active_skipped: "активных пропущено {n}", not_found: "не найдено {n}", failed_n: "ошибок {n}",
     delete_failed: "удаление не удалось: {err}",
+    logout_failed: "не удалось завершить сессию на сервере: {err}",
     cancel_confirm: "Отменить загрузку \"{name}\"?",
     retry_confirm: "Повторить загрузку \"{name}\"?",
     cancelled: "загрузка отменена", already_finished: "загрузка уже завершена ({state}) — отменять нечего",
@@ -669,6 +670,7 @@ const I18N = {
     deleted_n: "deleted {n}", dirs_removed: "directories removed {n}",
     active_skipped: "active skipped {n}", not_found: "not found {n}", failed_n: "failed {n}",
     delete_failed: "delete failed: {err}",
+    logout_failed: "could not end the session on the server: {err}",
     cancel_confirm: "Cancel download \"{name}\"?",
     retry_confirm: "Retry download \"{name}\"?",
     cancelled: "download cancelled", already_finished: "download already finished ({state}) — nothing to cancel",
@@ -707,12 +709,12 @@ function t(key, vars) {
   return text;
 }
 
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtBytes = (n) => !Number.isFinite(n) || n <= 0 ? "—" :
   n >= 1073741824 ? (n / 1073741824).toFixed(2) + " GB" :
   n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" :
   n >= 1024 ? (n / 1024).toFixed(0) + " KB" : n + " B";
-const fmtSpeed = (n) => n ? fmtBytes(n) + "/s" : "—";
+const fmtSpeed = (n) => (Number.isFinite(n) && n > 0 ? fmtBytes(n) + "/s" : "—");
 const fmtUptime = (s) => {
   if (!Number.isFinite(s) || s <= 0) return "—";
   const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
@@ -720,7 +722,13 @@ const fmtUptime = (s) => {
 };
 const fmtAgo = (ts) => !ts ? "" : fmtUptime(Math.max(0, (Date.now() / 1000) - ts)) + " " + t("ago");
 const basename = (p) => String(p || "").split(/[\\/]/).pop() || p || "—";
-const statusLabel = (status) => t("status_" + status) || status;
+// ⛔ t() возвращает сам ключ, если перевода нет: `|| status` не срабатывал, и в
+// пилюле появлялось «status_stalled».
+const statusLabel = (status) => {
+  const key = "status_" + status;
+  const text = t(key);
+  return text === key ? status : text;
+};
 const STATUS_LABEL = new Proxy({}, { get: (_, status) => statusLabel(status) });
 
 // ---------- тема и язык ----------
@@ -801,6 +809,9 @@ async function api(path, opts = {}) {
       const body = await r.json();
       err.detail = body.error || null;
       err.code = body.code || null;
+      // ⛔ `retry_after` не переносился: failText всегда показывал 30 секунд,
+      // даже если сервер просил 5 (или 300).
+      if (typeof body.retry_after === "number") err.retry_after = body.retry_after;
     } catch (_) {}
     throw err;
   }
@@ -810,7 +821,7 @@ async function api(path, opts = {}) {
 const failText = (e) => {
   if (e && e.status === 401) return t("err_unauthorized");
   if (e && e.status === 429) {
-    const secs = (e.detail && e.detail.retry_after) || (e.retry_after ?? 30);
+    const secs = e.retry_after ?? 30;
     return t("err_throttled", { secs });
   }
   return (e && e.detail) || (e && e.message) || t("err_unknown");
@@ -920,7 +931,14 @@ document.addEventListener("click", (e) => {
 });
 
 async function logout() {
-  try { await api("/api/logout", { method: "POST" }); } catch (_) {}
+  try {
+    await api("/api/logout", { method: "POST" });
+  } catch (err) {
+    // ⛔ Ошибку нельзя глотать: cookie жива, сервер сессию не отозвал, а UI
+    // показывал форму входа — перезагрузка страницы возвращала в админку.
+    toast(t("logout_failed", { err: failText(err) }), "bad");
+    return;
+  }
   appRunning = false;
   lastStatus = null; lastList = null; lastUploads = null; lastSearchPayload = null;
   authState = { authenticated: false };
@@ -973,13 +991,15 @@ const dlDelSelected = document.getElementById("dl-del-selected");
 const dlPickCount = document.getElementById("dl-pick-count");
 function syncPickUi() {
   const boxes = Array.from(dlRows.querySelectorAll("input.pick"));
-  const selected = boxes.filter((box) => dlPick.has(box.dataset.id)).length;
+  // ⛔ Считался только видимый набор: фильтр скрывал часть выбранного, и кнопка
+  // писала «удалить 1», хотя обработчик передавал три id — удаление шире метки.
+  const selected = dlPick.size;
   // Кнопка всегда на виду (иначе механизм удаления не виден), но без выбора
   // неактивна. Скрывать её в момент выбора — прыжок тулбара под курсором.
   dlDelSelected.disabled = selected === 0;
   dlPickCount.textContent = String(selected);
-  dlPickAll.checked = boxes.length > 0 && selected === boxes.length;
-  dlPickAll.indeterminate = selected > 0 && selected < boxes.length;
+  dlPickAll.checked = boxes.length > 0 && boxes.every((box) => dlPick.has(box.dataset.id));
+  dlPickAll.indeterminate = selected > 0 && !dlPickAll.checked;
 }
 
 dlFilter.addEventListener("change", () => { lastData = ""; });
@@ -1011,9 +1031,20 @@ function rankActiveFirst(d) {
 // в другую строку (делегат теряет кнопку на tbody). Пока указатель занят
 // пользователем таблицей, новые записи ждут его отпускания.
 let dlInteraction = false;
+const releaseInteraction = () => { dlInteraction = false; };
 dlRows.addEventListener("pointerdown", () => { dlInteraction = true; }, { passive: true });
-addEventListener("pointerup", () => { dlInteraction = false; }, { passive: true });
-addEventListener("pointercancel", () => { dlInteraction = false; }, { passive: true });
+addEventListener("pointerup", releaseInteraction, { passive: true });
+addEventListener("pointercancel", releaseInteraction, { passive: true });
+// ⛔ Для мыши нет implicit capture: отпускание вне окна не доходит до страницы,
+// и `dlInteraction` оставался true навсегда — список переставал обновляться
+// структурно (новые строки не появлялись, удалённые не исчезали).
+addEventListener("blur", releaseInteraction, { passive: true });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) releaseInteraction();
+});
+dlRows.addEventListener("pointermove", (event) => {
+  if (event.buttons === 0) releaseInteraction();
+}, { passive: true });
 
 function renderDownloads(items) {
   const fl = dlFilter.value, text = dlText.value.trim().toLowerCase();
@@ -1058,10 +1089,18 @@ function renderDownloads(items) {
       }
       continue;
     } else if (tr.dataset.sig !== contentSig) {
-      tr.innerHTML = rowCells(d);
+      // ⛔ Пересборка меняет КНОПКИ под курсором: у queued-строки «↓» становится
+      // «отменить», и клик приходится в разрушительное действие. Пока указатель
+      // занят таблицей, ячейки не трогаем — сигнатуру не обновляем, следующий
+      // тик пересоберёт строку целиком.
+      if (moving) {
+        tr.innerHTML = rowCells(d);
+      } else {
+        continue;
+      }
     } else if (tr.dataset.prog !== progSig) {
       const total = d.size || 0, done = d.bytes_downloaded || 0;
-      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      const pct = pctOf(done, total);
       const fill = tr.querySelector(".bar > i");
       if (fill) fill.style.width = pct + "%";
       const line = tr.querySelector(".pct-line");
@@ -1085,9 +1124,19 @@ function renderDownloads(items) {
   syncPickUi();
 }
 
+/// Процент выполнения: только конечные числа и диапазон 0..100.
+///
+/// ⛔ Раньше клэмпилось только сверху: отрицательный или строковый
+/// `bytes_downloaded` из API давал «NaN%» и ширину полосы вне диапазона.
+function pctOf(done, total) {
+  const sent = Number(done), size = Number(total);
+  if (!Number.isFinite(sent) || !Number.isFinite(size) || size <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((sent / size) * 100)));
+}
+
 function rowCells(d) {
   const total = d.size || 0, done = d.bytes_downloaded || 0;
-  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const pct = pctOf(done, total);
   const active = d.status === "running" || d.status === "queued";
   const paused = d.status === "paused";
   const terminal = !active && !paused;
@@ -1096,7 +1145,10 @@ function rowCells(d) {
   const pick = terminal
     ? `<td class="pick"><input type="checkbox" class="pick" data-id="${esc(d.id)}"${dlPick.has(String(d.id)) ? " checked" : ""}></td>`
     : `<td class="pick"></td>`;
-  const prio = Math.max(0, Math.min(9, Number(d.priority ?? 5)));
+  // ⛔ `Number(...)` без проверки конечности пропускал NaN в `data-priority`,
+  // и ▲/▼ отправляли на сервер `NaN`.
+  const rawPrio = Number(d.priority ?? 5);
+  const prio = Number.isFinite(rawPrio) ? Math.max(0, Math.min(9, rawPrio)) : 5;
   const prioCell = `<td class="num mono">P${prio}
     <button class="ghost" data-act="prio-up" data-id="${esc(d.id)}" data-priority="${prio}" title="${esc(t("priority_up"))}">▲</button><button class="ghost" data-act="prio-down" data-id="${esc(d.id)}" data-priority="${prio}" title="${esc(t("priority_down"))}">▼</button></td>`;
   const id = esc(d.id), path = esc(d.remote_path || "");
@@ -1137,7 +1189,13 @@ async function deleteRows(ids, title) {
     if ((r.missing || []).length) parts.push(t("not_found", { n: r.missing.length }));
     if ((r.failed || []).length) parts.push(t("failed_n", { n: r.failed.length }));
     toast(t("delete_toast", { title, parts: parts.join(", ") }), (r.failed || []).length ? "bad" : "ok");
-    ids.forEach((id) => dlPick.delete(String(id)));
+    // ⛔ Снимаем выбор только с тех, кого действительно удалили: иначе строка с
+    // ошибкой оставалась с галочкой, а набор уже пуст — повтор требовал
+    // перещёлкать заново.
+    const failedIds = new Set((r.failed || []).map((item) => String(item.id ?? "")));
+    ids.forEach((id) => {
+      if (!failedIds.has(String(id))) dlPick.delete(String(id));
+    });
     lastData = "";
   } catch (err) {
     toast(t("delete_failed", { err: failText(err) }), "bad");
