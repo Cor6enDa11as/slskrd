@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [state_json, outbox_json, destination, base32]
+        target: [state_json, outbox_json, destination, base32, manifest]
 
     steps:
       - name: Check out repository
