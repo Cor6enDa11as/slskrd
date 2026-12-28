@@ -4183,8 +4183,14 @@ fn remove_download_dir(download_root: &str, id: &str) -> Result<bool, String> {
     if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\']) {
         return Err("недопустимый идентификатор загрузки".to_owned());
     }
-    let root = std::fs::canonicalize(download_root)
-        .map_err(|error| format!("каталог загрузок {download_root}: {error}"))?;
+    // ⛔ Корень загрузок мог быть удалён руками (или смонтирован позже): раньше
+    // `canonicalize` падал с ENOENT, `delete` с `files: true` возвращал ошибку, и
+    // запись оставалась в истории навсегда — хотя удалять уже нечего.
+    let root = match std::fs::canonicalize(download_root) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("каталог загрузок {download_root}: {error}")),
+    };
     match std::fs::canonicalize(root.join(id)) {
         Ok(real) if real.starts_with(&root) && real.is_dir() => {
             std::fs::remove_dir_all(&real)

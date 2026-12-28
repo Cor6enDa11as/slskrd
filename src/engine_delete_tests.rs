@@ -55,6 +55,21 @@ fn missing_directory_is_not_an_error_but_nothing_is_removed() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// ⛔ Корень загрузок, которого больше нет: `canonicalize` падал с ENOENT, и
+/// `delete` с `files: true` отвечал ошибкой — запись оставалась в истории,
+/// хотя удалять было нечего.
+#[test]
+fn missing_download_root_is_not_an_error() {
+    let root = scratch("no-root");
+    let gone = root.join("never-existed");
+    let id = "c0ffee00-0000-0000-0000-000000000002";
+    assert!(
+        !remove_download_dir(gone.to_str().unwrap(), id).unwrap(),
+        "отсутствующий корень — «удалять нечего», а не ошибка"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn traversal_and_separators_are_refused() {
     let root = scratch("refuse");
