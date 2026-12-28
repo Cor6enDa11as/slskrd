@@ -1,6 +1,6 @@
 //! Лимит слотов: проверка и занятие должны быть атомарны.
 
-use slskrd::state::{DownloadRecord, State};
+use slskrd::state::{DownloadRecord, SlotOutcome, State};
 
 fn record(id: &str, status: &str) -> DownloadRecord {
     DownloadRecord {
@@ -32,7 +32,7 @@ fn claim_slot_takes_a_free_slot() {
     state.set_max_active(2);
     state.put_download(record("a", "queued"));
 
-    assert_eq!(state.claim_slot("a"), None, "слот свободен");
+    assert_eq!(state.claim_slot("a"), SlotOutcome::Started, "слот свободен");
     assert_eq!(state.download("a").unwrap().status, "running");
     assert_eq!(state.active_count(), 1);
 }
@@ -46,13 +46,13 @@ fn claim_slot_over_limit_queues_instead_of_starting() {
     state.put_download(record("a", "queued"));
     state.put_download(record("b", "queued"));
 
-    assert_eq!(state.claim_slot("a"), None);
+    assert_eq!(state.claim_slot("a"), SlotOutcome::Started);
     // ⛔ Сигнал «слотов нет» теперь называет ДЕРЖАТЕЛЯ слота, а не саму
     // отклонённую запись: прежде сообщение выглядело как «ожидает <этот же id>».
     // Что именно запись ушла в очередь, проверяется строкой ниже.
     assert_eq!(
         state.claim_slot("b"),
-        Some("a".to_owned()),
+        SlotOutcome::Deferred("a".to_owned()),
         "слотов нет — сообщение называет, кто держит слот"
     );
     assert_eq!(state.download("b").unwrap().status, "queued");
@@ -83,8 +83,14 @@ fn a_failed_transfer_frees_its_slot() {
     state.claim_slot("b");
 
     state.update_download("a", |r| r.status = "failed".into());
+    // Стартовать можно только из `queued`: запись должна существовать.
+    state.put_download(record("c", "queued"));
 
-    assert_eq!(state.claim_slot("c"), None, "слот освободился");
+    assert_eq!(
+        state.claim_slot("c"),
+        SlotOutcome::Started,
+        "слот освободился"
+    );
 }
 
 #[test]
@@ -102,6 +108,9 @@ fn slot_holder_is_deterministic() {
     state.put_download(second);
     state.put_download(record("новая", "queued"));
 
-    let holder = state.claim_slot("новая").expect("слотов нет");
+    let holder = match state.claim_slot("новая") {
+        SlotOutcome::Deferred(holder) => holder,
+        other => panic!("слотов нет: {other:?}"),
+    };
     assert_eq!(holder, "ранняя", "держатель — самая ранняя загрузка");
 }

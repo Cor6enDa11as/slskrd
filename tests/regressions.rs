@@ -3,7 +3,9 @@
 //! Все четыре бага жили в «счастливом» расчёте и не ловились тестами,
 //! написанными под уже готовый код.
 
-use slskrd::state::{BeginOutcome, CancelOutcome, DownloadRecord, SlskdDownload, State};
+use slskrd::state::{
+    BeginOutcome, CancelOutcome, DownloadRecord, SlotOutcome, SlskdDownload, State,
+};
 
 fn record(id: &str, user: &str, path: &str, status: &str) -> DownloadRecord {
     DownloadRecord {
@@ -38,8 +40,11 @@ fn a_refused_start_does_not_keep_the_slot() {
     for i in 0..8 {
         state.put_download(record(&format!("r{i}"), "u", "/p", "running"));
     }
+    // Запись обязана существовать и быть `queued`: стартовать теперь можно
+    // только из этого статуса, отсутствующий id получает `NotStartable`.
+    state.put_download(record("новый", "u", "/p", "queued"));
     assert!(
-        state.claim_slot("новый").is_some(),
+        matches!(state.claim_slot("новый"), SlotOutcome::Deferred(_)),
         "при переполнении слот не выдаётся"
     );
 }
@@ -52,7 +57,10 @@ fn slot_holder_message_names_a_real_holder() {
     for _ in 0..8 {
         state.put_download(record(&format!("x{}", uuidish()), "u", "/p", "running"));
     }
-    let holder = state.claim_slot("новый").expect("слотов нет");
+    let holder = match state.claim_slot("новый") {
+        SlotOutcome::Deferred(holder) => holder,
+        other => panic!("слотов нет: {other:?}"),
+    };
     assert_ne!(
         holder, "новый",
         "сообщение не должно ссылаться на саму запись"
@@ -105,8 +113,9 @@ fn cancelled_is_terminal_and_never_resurrects() {
 fn a_cancelled_transfer_does_not_count_as_busy() {
     let state = State::default();
     state.put_download(record("отменённая", "u", "/p", "cancelled"));
+    state.put_download(record("новая", "u", "/p2", "queued"));
     assert!(
-        state.claim_slot("новая").is_none(),
+        matches!(state.claim_slot("новая"), SlotOutcome::Started),
         "отменённая не занимает слот"
     );
 }
@@ -364,7 +373,10 @@ fn taking_a_slot_removes_the_record_from_the_queue() {
     state.push_pending("запись".to_owned(), "u".to_owned(), "/p".to_owned(), 1);
     assert_eq!(state.pending_len(), 1);
 
-    assert!(state.claim_slot("запись").is_none(), "слот свободен");
+    assert!(
+        matches!(state.claim_slot("запись"), SlotOutcome::Started),
+        "слот свободен"
+    );
     assert_eq!(state.download("запись").unwrap().status, "running");
     assert_eq!(
         state.pending_len(),

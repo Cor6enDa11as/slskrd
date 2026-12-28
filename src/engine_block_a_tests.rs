@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::SlotOutcome;
 
 fn config() -> Config {
     toml::from_str("username = 'offline-test'\npassword = 'unused'\nmax_active_downloads = 1")
@@ -59,8 +60,8 @@ fn configured_limit_is_applied_before_any_work() {
     assert_eq!(state.max_active(), 1);
     state.begin_or_reuse("one".into(), "a", "a", 8);
     state.begin_or_reuse("two".into(), "b", "b", 8);
-    assert!(state.claim_slot("one").is_none());
-    assert!(state.claim_slot("two").is_some());
+    assert!(matches!(state.claim_slot("one"), SlotOutcome::Started));
+    assert!(matches!(state.claim_slot("two"), SlotOutcome::Deferred(_)));
     assert_eq!(state.download("two").unwrap().status, "queued");
 }
 
