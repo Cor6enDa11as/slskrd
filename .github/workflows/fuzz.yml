@@ -20,6 +20,12 @@ jobs:
     name: cargo-fuzz
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    # ⛔ `uses:`-шаги запускаются в корне репозитория, где rust-toolchain.toml
+    # закрепляет 1.101.0: бинарник cargo-fuzz ставился в чужой toolchain и
+    # `cargo fuzz` не находился. Принудительно делаем nightly активным для
+    # всей джобы — фаззеру другого и не нужно.
+    env:
+      RUSTUP_TOOLCHAIN: nightly
     strategy:
       fail-fast: false
       matrix:
