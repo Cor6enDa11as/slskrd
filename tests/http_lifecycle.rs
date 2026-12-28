@@ -1676,6 +1676,62 @@ mod engine {
             assert_eq!(state.download("dl-2").unwrap().status, "succeeded");
         }
 
+        /// ⛔ Один `Option` схлопывал «поля нет» и «явный null»: любой батч БЕЗ
+        /// `options` получал 500 («options is required»), то есть заказ без
+        /// каталога был невозможен, хотя по контракту файл ложится в корень v0.
+        /// Явный `null` — ровно случай, на котором падает slskd; он остаётся 500.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn batch_without_options_is_accepted_but_explicit_null_is_500() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("batch-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let send = |body: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v0/transfers/downloads/batches")
+                            .header("x-api-key", "batch-key-0123456789")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            let accepted =
+                send(r#"{"username":"peer","files":[{"filename":"music/a.flac","size":4}]}"#).await;
+            assert_eq!(
+                accepted.status(),
+                201,
+                "заказ без options валиден: файл ложится в корень v0"
+            );
+
+            let nulled = send(
+                r#"{"username":"peer","files":[{"filename":"music/b.flac","size":4}],"options":null}"#,
+            )
+            .await;
+            assert_eq!(
+                nulled.status(),
+                500,
+                "явный null — поведение slskd, клиент должен получить отказ"
+            );
+            engine.shutdown().await.unwrap();
+        }
+
         /// ⛔ `{"all": true}` раньше сносил ФАЙЛЫ всей истории: `files` по
         /// умолчанию был `true`. Клиент просил «почистить записи» и терял файлы.
         /// Теперь для `all` диск не трогается без явного `files: true`.

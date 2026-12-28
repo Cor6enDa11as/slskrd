@@ -3828,7 +3828,8 @@ pub(crate) fn slskd_transfer(record: &DownloadRecord, now: u64) -> SlskdTransfer
         direction: "Download",
         filename: record.remote_path.clone(),
         size: size.min(i64::MAX as u64) as i64,
-        state: slskrd::state::slskd_state_name(&record.status).to_owned(),
+        state: slskrd::state::slskd_state_name(&record.status, record.queue_position.is_some())
+            .to_owned(),
         requested_at: rfc3339(record.created_at),
         enqueued_at: Some(rfc3339(record.created_at)),
         started_at: record.started().then(|| rfc3339(record.created_at)),
@@ -5332,29 +5333,32 @@ async fn v0_batch(
     if !authorized(&state, &headers) {
         return unauthorized();
     }
-    let Some(options) = request.options else {
-        // slskd падает 500 на `"options": null`; клиенту важно не получить
-        // при этом «успешный» ответ.
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!("options is required")),
-        )
-            .into_response();
+    let options = match request.options {
+        // Поля нет — это валидный заказ: файл ложится в корень v0 (как slskd).
+        None => SlskdBatchOptions::default(),
+        // Явный `null` — ровно то, на чём slskd падает 500; клиенту важно
+        // получить отказ, а не «успех» без оформленного заказа.
+        Some(None) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!("options is required")),
+            )
+                .into_response();
+        }
+        Some(Some(options)) => options,
     };
     let destination = options.destination.unwrap_or_default();
-    if destination.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!("options.destination is required")),
-        )
-            .into_response();
-    }
     // ⛔ Нормализованное значение раньше ВЫБРАСЫВАЛОСЬ: в движок и в запись
     // уходил сырой путь (`Artist\Album`), а лендинг создавал `Artist/Album` —
     // клиент искал файл по несуществующему пути. Храним ровно то, что создаём.
-    let destination = match slskrd::slskd_dest::normalize_destination(&destination) {
-        Ok(normalized) => normalized,
-        Err(error) => return (StatusCode::BAD_REQUEST, Json(json!(error))).into_response(),
+    // Пустой `destination` — законный заказ в корень v0: нормализовать нечего.
+    let destination = if destination.trim().is_empty() {
+        String::new()
+    } else {
+        match slskrd::slskd_dest::normalize_destination(&destination) {
+            Ok(normalized) => normalized,
+            Err(error) => return (StatusCode::BAD_REQUEST, Json(json!(error))).into_response(),
+        }
     };
     let user = request.username.trim().to_owned();
     if user.is_empty() || request.files.is_empty() {
@@ -5734,7 +5738,10 @@ mod v0_tests {
             ("succeeded", "Completed, Succeeded"),
             ("failed", "Completed, Errored"),
             ("cancelled", "Completed, Cancelled"),
-            ("queued", "Queued, Remotely"),
+            // ⛔ `queued` — ожидание НАШЕГО слота, а не очереди пира: раньше
+            // отдавалось «Queued, Remotely», и клиент искал несуществующую
+            // очередь у источника.
+            ("queued", "Queued, Locally"),
         ] {
             let value =
                 serde_json::to_value(slskd_transfer(&record("dl", status, 0), 1_700_000_100))
