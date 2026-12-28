@@ -1,0 +1,55 @@
+name: Soak
+
+# Ночная нагрузка на очередь: слоты, подрезка истории, рестарт, память.
+# Тест помечен `#[ignore]` в обычном наборе — здесь запускается явно.
+on:
+  schedule:
+    - cron: "20 3 * * *"
+  workflow_dispatch:
+    inputs:
+      orders:
+        description: "Сколько заказов прогнать"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Queue soak
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust with required components
+        uses: dtolnay/rust-toolchain@1.101.0
+
+      - name: Cache Cargo dependencies and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-soak-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-soak-
+
+      - name: Run soak (queue invariants under load)
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SOAK_ORDERS: ${{ inputs.orders || '300' }}
+        run: cargo test --test http_lifecycle soak_queue -- --ignored --nocapture
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-logs
+          path: |
+            **/soak-*.log
+          if-no-files-found: ignore

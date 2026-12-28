@@ -1756,6 +1756,178 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// Soak: очередь не должна течь. Гоняемся не за минутами, а за
+        /// инвариантами под нагрузкой — слот не привышен, очередь не залипает,
+        /// история подрезается, состояние на диске не растёт бесконечно, а
+        /// после рестарта ничего не «воскресает».
+        ///
+        /// По умолчанию **не запускается** (мешает обычному прогону): ночная
+        /// джоба зовёт `cargo test --test http_lifecycle -- --ignored`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "soak: ночной прогон (SOAK_ORDERS задаёт объём)"]
+        async fn soak_queue_stays_bounded() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            fn rss_mb() -> u64 {
+                // Стандартный /proc/self/statm: второй счётчик — страницы RSS.
+                let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+                let pages: u64 = statm
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                pages * 4 / 1024
+            }
+
+            let orders: usize = std::env::var("SOAK_ORDERS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(400);
+            let limit = 3u32;
+            let f = Fixture::with_slots(limit, false);
+            let engine = f.start(|| Ok(Vec::new()));
+            let key = "soak-key-0123456789";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(key.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let post = |uri: &'static str, body: String| {
+                let app = app.clone();
+                async move {
+                    app.oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("x-api-key", key)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+
+            let rss_before = rss_mb();
+            let mut accepted = 0usize;
+            for i in 0..orders {
+                let body = format!(
+                    r#"{{"user":"soak-peer-{}","remotePath":"music/soak/track-{i:04}.flac","size":{}}}"#,
+                    i % 8,
+                    1_000_000 + i as u64
+                );
+                let response = post("/api/downloads", body).await;
+                assert!(
+                    response.status().is_success() || response.status().as_u16() == 202,
+                    "заказ не принят: {}",
+                    response.status()
+                );
+                accepted += 1;
+                // Слоты не привышены ни в один момент.
+                let active = engine.state.active_count();
+                assert!(
+                    active <= limit as usize,
+                    "слоты привышены: активных {active} при лимите {limit} на заказе {i}"
+                );
+            }
+
+            // История подрезается по ходу дела (например, провалившиеся старты
+            // вычищаются как терминальные), поэтому ждать «все 400 записей»
+            // нельзя. Важно другое: запись не умирает бесследно и не размножается.
+            let total = engine.state.downloads().len();
+            assert!(total > 0, "после {accepted} заказов не осталось записей");
+            assert!(
+                total <= accepted,
+                "записей больше, чем заказов: {total} > {accepted} — дубли"
+            );
+            println!(
+                "soak: принято {accepted}, в истории {total}, активных {}",
+                engine.state.active_count()
+            );
+
+            // Отменяем всё принятое по одному (канонический путь — DELETE по id)
+            // и убеждаемся, что очередь разошлась.
+            let ids: Vec<String> = engine
+                .state
+                .downloads()
+                .into_iter()
+                .filter(|record| matches!(record.status.as_str(), "queued" | "running"))
+                .map(|record| record.id)
+                .collect();
+            for id in &ids {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("DELETE")
+                            .uri(format!("/api/downloads/{id}"))
+                            .header("x-api-key", key)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                // 409 — «уже завершено»: передача успела упасть/завершиться
+                // сама, отменять нечего. Это не ошибка soak-а.
+                assert!(
+                    response.status().is_success() || response.status().as_u16() == 409,
+                    "отмена {id} не прошла: {}",
+                    response.status()
+                );
+            }
+            assert_eq!(
+                engine.state.active_count(),
+                0,
+                "после отмены всех активных быть не должно"
+            );
+            let still_queued = engine
+                .state
+                .downloads()
+                .into_iter()
+                .filter(|record| matches!(record.status.as_str(), "queued" | "running"))
+                .count();
+            assert_eq!(still_queued, 0, "в очереди остались незавершённые записи");
+
+            // Подрезка истории держит потолок: просим удалить завершённые.
+            let trimmed = post(
+                "/api/downloads/delete",
+                serde_json::json!({"all": true}).to_string(),
+            )
+            .await;
+            assert!(trimmed.status().is_success(), "подрезка истории не прошла");
+
+            let left_after_trim = engine.state.downloads().len();
+            assert!(
+                left_after_trim < total,
+                "история не подрезалась: было {total}, осталось {left_after_trim}"
+            );
+
+            // Рестарт: сохраняем и читаем состояние с диска.
+            engine
+                .store
+                .save_state(&engine.state)
+                .expect("состояние не сохранилось");
+            let reloaded = engine.store.load().expect("состояние не читается");
+            assert!(
+                reloaded.len() <= left_after_trim,
+                "после рестарта записей больше, чем было: {} > {left_after_trim}",
+                reloaded.len()
+            );
+
+            let rss_after = rss_mb();
+            assert!(
+                rss_after < rss_before + 200,
+                "память выросла слишком сильно: {rss_before} МБ → {rss_after} МБ"
+            );
+
+            engine.shutdown().await.unwrap();
+        }
+
         /// ⛔ Покрытие `api.rs` было 29.5 %: простые экраны (метрики, очередь,
         /// пиры, вебхуки) не вызывались ни одним тестом, хотя клиенты и Grafana
         /// ходят именно в них.
