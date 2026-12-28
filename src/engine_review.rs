@@ -82,9 +82,14 @@ pub(super) fn finish_completed(
     let outcome = match outcome {
         Ok((file, size)) => match record.destination.as_deref() {
             Some(destination) => {
+                // ⛔ В тексте ошибки не было пути к уже скачанному файлу: запись
+                // становилась `failed` с `local_path: None`, а целый файл
+                // оставался в каталоге передачи, о котором API не знает. Оператор
+                // должен видеть, где он лежит, и не качать заново.
+                let staged = file.display().to_string();
                 crate::slskd_dest::land_in_destination(v0_root, destination, &file)
                     .map(|landed| (landed, size))
-                    .map_err(|error| format!("v0-стейджинг: {error}"))
+                    .map_err(|error| format!("v0-стейджинг: {error} (файл: {staged})"))
             }
             None => Ok((file, size)),
         },
@@ -129,9 +134,62 @@ pub(super) fn finish_completed(
         info!(event = "download.succeeded", download_id = %id, "[library] готово: {id}");
         if record.destination.is_some() {
             // Файл переехал в v0-стейджинг; пустая изолированная папка больше
-            // не нужна. Не пустая (мусор/частичка) — остаётся для разбора.
-            let _ = std::fs::remove_dir(dir);
+            // не нужна.
+            // Файл переехал в стейджинг, в каталоге его уже нет.
+            cleanup_transfer_dir(dir, id, "succeeded", 0);
         }
+    } else if state
+        .download(id)
+        .is_some_and(|record| record.status == "failed")
+    {
+        // ⛔ На провале каталог передачи оставался навсегда: каждый ретрай
+        // создаёт свой каталог, ошибка `remove_dir` глушилась, и `download_dir`
+        // рос без единой записи в журнале. Файл провалившейся передачи никому не
+        // принадлежит — убираем.
+        cleanup_transfer_dir(dir, id, "failed", record.size);
+    }
+}
+
+/// Убрать изолированный каталог передачи. Ошибки не глотаем: молчаливый
+/// ENOTEMPTY — это рост `download_dir`, который никто не заметит.
+fn cleanup_transfer_dir(dir: &str, id: &str, outcome: &str, keep_if_size: u64) {
+    // ⛔ Полный файл не удаляем: провал мог случиться на переезде в стейджинг
+    // (нет места, нет прав), и тогда это единственная копия — путь к ней записан
+    // в текст ошибки. Убираем только мусор и недокачанные обрывки.
+    if keep_if_size > 0 {
+        let full_file_present = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .metadata()
+                    .map(|meta| meta.is_file() && meta.len() == keep_if_size)
+                    .unwrap_or(false)
+            });
+        if full_file_present {
+            warn!(
+                event = "transfer.cleanup_skipped",
+                download_id = %id,
+                outcome = %outcome,
+                dir = %dir,
+                "каталог оставлен: в нём целый файл передачи"
+            );
+            return;
+        }
+    }
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            event = "transfer.cleanup_failed",
+            download_id = %id,
+            outcome = %outcome,
+            dir = %dir,
+            error = %error,
+            "не удалось убрать каталог передачи"
+        ),
     }
 }
 
@@ -165,7 +223,13 @@ pub(super) fn retry_query(record: &DownloadRecord) -> String {
 
 fn retry_track_key(path: &str) -> Vec<String> {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    // ⛔ У дотфайла (`.flac`) `rsplit_once('.')` даёт пустой stem, и identity
+    // схлопывалась в пустой список: кандидаты отсекались, автоподбор не
+    // срабатывал. Пустой левой части не доверяем — берём имя целиком.
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
     // Conservative filename identity: never infer a track from a broad query.
     // Keep numbers, artists, versions and editions; a false negative is safer
     // than silently substituting another track or live/remastered version.
@@ -190,8 +254,11 @@ pub(super) fn retry_candidates(
         .into_iter()
         .filter(|h| h.free_slot && h.user != record.user)
         .filter(|h| !peers.get(&h.user).is_some_and(|stats| stats.banned))
-        .filter(|h| !ext.is_empty() && extension(&h.path) == ext)
-        .filter(|h| !identity.is_empty() && retry_track_key(&h.path) == identity)
+        // ⛔ `!ext.is_empty()` отсекал ВСЕХ: файл без расширения («song») или
+        // дотфайл (`.flac`, у которого stem пуст) не получал ни одного
+        // кандидата, и автоподбор тихо не срабатывал при живых кандидатах.
+        .filter(|h| extension(&h.path) == ext)
+        .filter(|h| retry_track_key(&h.path) == identity)
         // Медианная длительность из записи — фильтр против live/обрезанных
         // версий: неизвестная длительность кандидата не отсеивается.
         .filter(|h| {
@@ -224,8 +291,9 @@ mod tests {
     }
     impl Fixture {
         fn new() -> Self {
-            let dir = std::path::PathBuf::from(std::env::var("TMPDIR").expect("TMPDIR required"))
-                .join(format!("slskrd-review-{}", uuid::Uuid::new_v4()));
+            // ⛔ `env::var("TMPDIR").expect(...)` роняла ВЕСЬ модуль там, где
+            // переменная не выставлена (обычный шелл, минимальный CI-образ).
+            let dir = std::env::temp_dir().join(format!("slskrd-review-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let state = State::default();
             state.begin_or_reuse("id".into(), "old", "Music\\song.flac", 8);
@@ -295,6 +363,29 @@ mod tests {
         assert_eq!(f.record().status, "failed");
         assert!(f.record().local_path.is_none());
     }
+    /// ⛔ Каталог провалившейся передачи оставался навсегда: каждый ретрай
+    /// создаёт свой, а `remove_dir` глушил ошибку. Файл провала никому не нужен.
+    #[test]
+    fn failed_transfer_directory_is_removed() {
+        let f = Fixture::new();
+        let dir = transfer_directory(f.dir.to_str().unwrap(), "id");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Усечённый файл: проверка размера не пройдёт.
+        std::fs::write(dir.join("song.flac"), b"fLaC").unwrap();
+        finish_completed(
+            &f.state,
+            "id",
+            dir.to_str().unwrap(),
+            std::time::Duration::ZERO,
+            "/nonexistent-v0",
+        );
+        assert_eq!(f.record().status, "failed");
+        assert!(
+            !dir.exists(),
+            "каталог провалившейся передачи обязан быть убран"
+        );
+    }
+
     #[test]
     fn missing_file_fails_instead_of_claiming_success() {
         let f = Fixture::new();
