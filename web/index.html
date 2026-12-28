@@ -543,6 +543,9 @@ const I18N = {
     active_skipped: "активных пропущено {n}", not_found: "не найдено {n}", failed_n: "ошибок {n}",
     delete_failed: "удаление не удалось: {err}",
     logout_failed: "не удалось завершить сессию на сервере: {err}",
+    credentials_confirm: "Сменить логин и пароль веб-морды? Текущая сессия может завершиться.",
+    cancel_upload_confirm: "Прервать активную отдачу? Соединение с пиром оборвётся.",
+    err_forbidden: "доступ запрещён для этого ключа — действие не выполнено",
     cancel_confirm: "Отменить загрузку \"{name}\"?",
     retry_confirm: "Повторить загрузку \"{name}\"?",
     cancelled: "загрузка отменена", already_finished: "загрузка уже завершена ({state}) — отменять нечего",
@@ -671,6 +674,9 @@ const I18N = {
     active_skipped: "active skipped {n}", not_found: "not found {n}", failed_n: "failed {n}",
     delete_failed: "delete failed: {err}",
     logout_failed: "could not end the session on the server: {err}",
+    credentials_confirm: "Change the web login and password? The current session may end.",
+    cancel_upload_confirm: "Cancel this active upload? The peer connection will drop.",
+    err_forbidden: "this key is not allowed to do that",
     cancel_confirm: "Cancel download \"{name}\"?",
     retry_confirm: "Retry download \"{name}\"?",
     cancelled: "download cancelled", already_finished: "download already finished ({state}) — nothing to cancel",
@@ -984,6 +990,11 @@ async function logout() {
     return;
   }
   appRunning = false;
+  // Поколение вперёд и таймер долой: иначе «в полёте» остаётся опрос,
+  // который после повторного входа шёл бы параллельно новому.
+  latest += 1;
+  if (tickTimer !== null) clearTimeout(tickTimer);
+  tickTimer = null;
   clearSensitiveDom();
   authState = { authenticated: false };
   showAuth(authState);
@@ -1074,7 +1085,22 @@ function rankActiveFirst(d) {
 // в другую строку (делегат теряет кнопку на tbody). Пока указатель занят
 // пользователем таблицей, новые записи ждут его отпускания.
 let dlInteraction = false;
-const releaseInteraction = () => { dlInteraction = false; };
+// Отложенный результат поиска: применим, как только отпустят указатель.
+let searchPending = null;
+// ⛔ После отпускания нужно заставить список перерисоваться: тик запоминает
+// сигнатуру данных даже когда структурные изменения были отложены, и без
+// инвалидации новая/удалённая строка могла не появиться никогда.
+const releaseInteraction = () => {
+  if (!dlInteraction) return;
+  dlInteraction = false;
+  lastData = "";
+  uploadsLastSig = "";
+  if (searchPending && typeof renderSearchResults === "function") {
+    const pending = searchPending;
+    searchPending = null;
+    renderSearchResults(pending);
+  }
+};
 dlRows.addEventListener("pointerdown", () => { dlInteraction = true; }, { passive: true });
 addEventListener("pointerup", releaseInteraction, { passive: true });
 addEventListener("pointercancel", releaseInteraction, { passive: true });
@@ -1354,9 +1380,16 @@ function splitRemote(p) {
   const m = String(p || "").match(/^(.*)[\\/]([^\\/]*)$/);
   return m ? { folder: m[1], base: m[2] } : { folder: "", base: String(p || "") };
 }
+/// Склеить папку и имя, сохраняя разделитель, которым пользуется ПИР.
+///
+/// ⛔ Раньше всегда вставлялся `\`: у пиров с `Music/Album/Track.flac` заказ
+/// уходил как `Music/Album\Track.flac` — файл не находился, загрузка падала.
 function joinRemote(folder, name) {
-  const f = String(folder || "").replace(/[\\/]+$/, "");
-  return f ? f + "\\" + name : name;
+  const raw = String(folder || "");
+  const f = raw.replace(/[\\/]+$/, "");
+  if (!f) return name;
+  const separator = f.includes("\\") && !f.includes("/") ? "\\" : f.includes("/") && !f.includes("\\") ? "/" : "\\";
+  return f + separator + name;
 }
 function groupKeyOf(user, folder) { return user + "\u0000" + folder; }
 function folderAttribs(f) {
@@ -1403,6 +1436,13 @@ function renderSearchResults(payload) {
   );
   searchBest.disabled = !(complete && (payload.returned ?? 0) > 0);
   const groups = groupSearchHits(payload.results || []);
+  // ⛔ Стриминг пересобирал таблицу на каждое событие: кнопка «скачать папку»
+  // под нажатым указателем исчезала, а после пересборки снова была активна —
+  // повторный клик заказывал папку дважды. Пока указатель занят, откладываем.
+  if (dlInteraction) {
+    searchPending = payload;
+    return;
+  }
   searchRows.innerHTML = groups.map((g) => {
     const st = searchGroupState.get(g.key) || {};
     const open = !!st.open;
@@ -1433,13 +1473,13 @@ function renderSearchResults(payload) {
       <td class="num mono">${fmtBytes(f.size)}</td>
       <td class="num mono">${f.bitrate_kbps != null ? esc(String(f.bitrate_kbps)) + " kbps" : ""}${f.bitrate_kbps != null && f.duration_seconds != null ? " · " : ""}${f.duration_seconds != null ? esc(String(f.duration_seconds)) + " s" : ""}</td>
       <td></td>
-      <td><button class="ghost ok" data-sact="file" data-user="${user}" data-folder="${folder}" data-name="${esc(f.name)}" data-size="${f.size ?? 0}" data-attribs="${esc(JSON.stringify(folderAttribs(f)))}">${esc(t("download"))}</button></td>
+      <td><button class="ghost ok" data-sact="file" data-user="${user}" data-folder="${folder}" data-name="${esc(f.name)}" data-size="${esc(f.size ?? 0)}" data-attribs="${esc(JSON.stringify(folderAttribs(f)))}">${esc(t("download"))}</button></td>
     </tr>`).join("");
     if (audio.length === 0) {
       return out + `<tr class="sub-row"><td colspan="6" class="pct">${esc(t("no_audio"))}</td></tr>`;
     }
     return out + `<tr class="sub-row"><td colspan="6">
-      <label class="check"><input type="checkbox" data-sact="pickall" data-key="${id}"> ${esc(t("select_all_count", { n: audio.length }))}</label>
+      <label class="check"><input type="checkbox" data-sact="pickall" data-key="${id}"${chosen > 0 && chosen === audio.length ? " checked" : ""}> ${esc(t("select_all_count", { n: audio.length }))}</label>
       <button class="ghost ok" data-sact="selected" data-user="${user}" data-folder="${folder}" data-key="${id}">${esc(t("download_selected"))} (<span class="sel-count" data-key="${id}">${chosen}</span>)</button>
     </td></tr>`;
   }).join("");
@@ -1629,7 +1669,13 @@ searchBest.addEventListener("click", async () => {
     toast(t("auto_pick", { id: r.id || r.downloadId || "" }), "ok");
     showTab("downloads");
   } catch (err) { toast(t("auto_pick_failed", { err: failText(err) }), "bad"); }
-  finally { searchBest.disabled = false; }
+  finally {
+    // ⛔ Безусловная разблокировка включала автоподбор по НЕПОЛНЫМ результатам,
+    // если за это время стартовал новый поиск. Состояние — из данных.
+    const complete = lastSearchPayload ? lastSearchPayload.complete !== false : false;
+    const found = lastSearchPayload ? Number(lastSearchPayload.returned ?? 0) : 0;
+    searchBest.disabled = !(complete && found > 0);
+  }
 });
 
 // ---------- отдача (uploads) ----------
@@ -1664,10 +1710,14 @@ function renderUploads(items) {
   const sig = filtered.map((u) => [u.username, u.filename, u.size, u.bytes_sent,
     u.status, u.queue_position, u.error || "", u.speed_bytes_per_sec || 0, LANG].join("\u0001")).join("\n");
   if (sig === uploadsLastSig) return;
+  // ⛔ Пересборка всей таблицы отдачи под нажатой кнопкой уничтожает кнопку
+  // между mousedown и mouseup: клик теряется, а снятый disabled возвращается
+  // на новом узле. Ждём отпускания указателя.
+  if (dlInteraction) return;
   uploadsLastSig = sig;
   upRows.innerHTML = filtered.map((u) => {
     const total = u.size || 0, sent = u.bytes_sent || 0;
-    const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : (u.status === "completed" ? 100 : 0);
+    const pct = total > 0 ? pctOf(sent, total) : (u.status === "completed" ? 100 : 0);
     const active = u.status === "in_progress" || u.status === "queued";
     const barClass = u.status === "completed" ? "bar done" : u.status === "failed" ? "bar err" : "bar";
     const pill = UP_PILL[u.status] || u.status;
@@ -1705,6 +1755,7 @@ upRows.addEventListener("click", async (e) => {
   const params = new URLSearchParams({
     username: btn.dataset.user, filename: btn.dataset.file, remove: String(remove),
   });
+  if (!remove && !confirm(t("cancel_upload_confirm"))) return;
   try {
     await api("/api/uploads?" + params.toString(), { method: "DELETE" });
     toast(remove ? t("upload_record_removed") : t("upload_cancelled"), "ok");
@@ -1718,13 +1769,21 @@ const peersBannedOnly = document.getElementById("peers-banned-only");
 const peersNote = document.getElementById("peers-note");
 const peerRows = document.getElementById("peer-rows");
 
+let peersSeq = 0;
+
 async function loadPeers() {
+  const seq = ++peersSeq;
   try {
     const r = await api("/api/peers?limit=500" + (peersBannedOnly.checked ? "&banned_only=true" : ""));
+    // ⛔ Быстрое переключение «только забаненные» давало гонку: ответ на первый
+    // запрос приходил последним и затирал актуальный список.
+    if (seq !== peersSeq) return;
     peersNote.textContent = t("peers_note", { returned: r.returned, total: r.total, banned: r.banned }) +
       (r.truncated ? t("truncated") : "");
     peerRows.innerHTML = (r.peers || []).map((p) => {
-      const rate = p.success_rate == null ? "—" : Math.round(p.success_rate * 100) + "%";
+      // ⛔ `Math.round(undefined)` давал «NaN%»: проверяем конечность.
+      const rawRate = Number(p.success_rate);
+      const rate = Number.isFinite(rawRate) ? Math.round(Math.max(0, Math.min(1, rawRate)) * 100) + "%" : "—";
       const action = p.banned
         ? `<button class="ghost ok" data-peer-act="unban" data-user="${esc(p.user)}">${esc(t("unban"))}</button>`
         : `<button class="ghost danger" data-peer-act="ban" data-user="${esc(p.user)}">${esc(t("ban"))}</button>`;
@@ -1793,7 +1852,9 @@ async function loadSettings() {
     document.getElementById("s-api-key").textContent =
       (s.api_key_set ? t("api_key_set") : t("api_key_unset")) + keysNote;
     if (!credUser.value) credUser.value = s.web_username || "";
-    apikeyValue.value = "";
+    // ⛔ Поле чистим только если в нём НЕ свежий ключ, который сейчас показан:
+    // иначе ротация стирала собственный результат, а старый ключ уже мёртв.
+    if (!apikeyShownFresh) apikeyValue.value = "";
     showDefaultBanner(!!s.default_password);
     loadTotp();
   } catch (err) {
@@ -1816,7 +1877,12 @@ function renderTotp(enabled, pending) {
   totpOff.hidden = enabled || pending;
   totpSetup.hidden = !pending;
   totpActive.hidden = !enabled;
-  if (!pending) totpBackup.hidden = true;
+  // ⛔ Панель с резервными кодами скрывалась при каждом loadTotp (смена языка,
+  // возврат на вкладку): коды, показанные один раз, терялись навсегда.
+  // Прячем их только когда показывать нечего или второй фактор выключен.
+  const codes = document.getElementById("totp-codes");
+  const hasCodes = codes ? codes.children.length > 0 : false;
+  if (!pending && (!enabled || !hasCodes)) totpBackup.hidden = true;
   totpStatus.textContent = enabled ? t("totp_on") : pending ? t("totp_pending") : t("totp_off");
 }
 
@@ -1841,12 +1907,25 @@ document.getElementById("totp-init").addEventListener("click", async () => {
     // нет. Секрет и otpauth-ссылка — единственный честный путь ввода.
     document.getElementById("totp-secret").textContent = setup.secret;
     const link = document.getElementById("totp-uri");
-    link.href = setup.uri;
-    link.textContent = setup.uri;
+    // ⛔ Ответ сервера подставлялся в href без проверки схемы: `javascript:` из
+    // скомпрометированного ответа выполнился бы по клику в админ-странице.
+    if (typeof setup.uri === "string" && setup.uri.startsWith("otpauth://")) {
+      link.href = setup.uri;
+      link.textContent = setup.uri;
+    } else {
+      link.removeAttribute("href");
+      link.textContent = "";
+    }
     renderTotp(false, true);
     document.getElementById("totp-code").focus();
   } catch (err) {
-    toast(failText(err), "bad");
+    // ⛔ 401 здесь — неверный текущий пароль, а не истёкшая сессия: failText
+    // говорил «сессия истекла» и уводил в неверную сторону.
+    toast(err && err.status === 401 ? t("err_bad_current_password") : failText(err), "bad");
+  } finally {
+    // ⛔ Пароль оставался в input.value после отправки: он читается через
+    // DOM-инспектор и автозаполнение. Стираем сразу, как только ушёл запрос.
+    document.getElementById("totp-current").value = "";
   }
 });
 
@@ -1904,6 +1983,9 @@ credForm.addEventListener("submit", async (e) => {
     credError.textContent = t("err_password_short");
     return;
   }
+  // ⛔ Смена кредов необратима и может разлогинить владельца: подтверждение
+  // обязательно, как у удаления и ротации ключа.
+  if (!confirm(t("credentials_confirm"))) return;
   credSubmit.disabled = true;
   try {
     await api("/api/credentials", {
@@ -1932,6 +2014,9 @@ credForm.addEventListener("submit", async (e) => {
 });
 
 // ---------- API-ключ ----------
+// Признак «в поле лежит ключ, показанный этой сессией»: loadSettings вызывается
+// после ротации и не должен затирать свежее значение.
+let apikeyShownFresh = false;
 const apikeyValue = document.getElementById("apikey-value");
 const apikeyError = document.getElementById("apikey-error");
 
@@ -1939,7 +2024,11 @@ document.getElementById("apikey-reveal").addEventListener("click", async () => {
   apikeyError.hidden = true;
   try {
     const r = await api("/api/apikey");
-    apikeyValue.value = r.apiKey || t("api_key_unset");
+    // ⛔ Раньше при отсутствии ключа в поле писался текст «не задан», и «Копировать»
+    // радостно копировал именно его, рапортуя об успехе.
+    apikeyValue.value = r.apiKey || "";
+    apikeyShownFresh = Boolean(r.apiKey);
+    apikeyValue.placeholder = r.apiKey ? "" : t("api_key_unset");
   } catch (err) {
     apikeyError.hidden = false;
     apikeyError.textContent = failText(err);
@@ -1963,6 +2052,7 @@ document.getElementById("apikey-rotate").addEventListener("click", async () => {
   try {
     const r = await api("/api/apikey/rotate", { method: "POST" });
     apikeyValue.value = r.apiKey || "";
+    apikeyShownFresh = Boolean(r.apiKey);
     toast(t("rotated_warning"), "ok");
     loadSettings();
   } catch (err) {
@@ -2000,6 +2090,19 @@ function renderMeta(status, list) {
       : "");
 }
 
+// ⛔ Две цепочки опроса: выход не отменял таймер, и после повторного входа
+// старый и новый опросы шли параллельно, отбрасывая ответы друг друга.
+let tickTimer = null;
+function scheduleTick() {
+  if (tickTimer !== null) clearTimeout(tickTimer);
+  tickTimer = null;
+  if (!appRunning) return;
+  tickTimer = setTimeout(() => {
+    tickTimer = null;
+    tick();
+  }, 2000);
+}
+
 async function tick() {
   if (!appRunning) return;
   try {
@@ -2021,7 +2124,14 @@ async function tick() {
       const e = failed.reason;
       const meta = document.getElementById("meta");
       meta.classList.add("bad");
-      if (e && e.status === 401) {
+      if (e && e.status === 403) {
+    // ⛔ 403 у нас — «действие запрещено ролью ключа», а не «нужен вход»:
+    // показывать «нет связи с демоном» и продолжать опрос бессмысленно.
+    note(meta, t("err_forbidden"));
+    meta.classList.add("bad");
+    return;
+  }
+  if (e && e.status === 401) {
         // Сессия истекла или демон перезапущен: сессии живут в памяти.
         appRunning = false;
         const state = await api("/api/session").catch(() => ({ authenticated: false }));
@@ -2059,7 +2169,7 @@ async function tick() {
   } finally {
     // Цепочка вместо setInterval: следующий тик только после завершения
     // предыдущего, параллельные опросы невозможны.
-    if (appRunning) setTimeout(tick, 2000);
+    scheduleTick();
   }
 }
 
@@ -2070,6 +2180,7 @@ function startApp(state) {
   if (!appRunning) {
     appRunning = true;
     showTab((location.hash || "#downloads").slice(1));
+    scheduleTick();
     tick();
   }
 }

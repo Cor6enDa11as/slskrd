@@ -25,9 +25,13 @@ mod tests {
             INDEX.contains("e.status === 401"),
             "401 должен показываться отдельным сообщением про токен"
         );
+        // ⛔ Цепочка обёрнута в scheduleTick(): она гасит предыдущий таймер, чтобы
+        // выход и повторный вход не давали две параллельные цепочки опроса.
         assert!(
-            INDEX.contains("setTimeout(tick, 2000)") && !INDEX.contains("setInterval("),
-            "опрос должен идти цепочкой setTimeout, а не наслаивающимся setInterval"
+            INDEX.contains("function scheduleTick(")
+                && INDEX.contains("tickTimer = setTimeout(")
+                && !INDEX.contains("setInterval("),
+            "опрос должен идти одной цепочкой setTimeout через scheduleTick()"
         );
         assert!(
             INDEX.contains("seq !== latest"),
@@ -166,6 +170,41 @@ mod tests {
             INDEX.contains("logout_failed"),
             "ошибка выхода обязана сообщаться, а не глотаться"
         );
+    }
+
+    /// ⛔ Подстрочная проверка не ловила исходный дефект: замена `'` → `&#39;`
+    /// в таблице БЫЛА (и проходила `contains("&#39;")`), а в класс регулярки
+    /// символ не попал — `esc()` апостроф не экранировал. Проверяем поведением:
+    /// исполняем настоящую функцию из страницы в node.
+    #[test]
+    fn esc_escapes_dangerous_characters_behaviourally() {
+        let line = INDEX
+            .lines()
+            .find(|line| line.trim_start().starts_with("const esc ="))
+            .expect("в странице обязан быть esc()");
+        let script = format!("{line}\nprocess.stdout.write(esc(\"<&>\\\"'\"));");
+        match std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+        {
+            Ok(output) => {
+                let out = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success(), "esc() не исполнился в node: {out}");
+                assert_eq!(
+                    out, "&lt;&amp;&gt;&quot;&#39;",
+                    "esc() обязан экранировать & < > \" и апостроф"
+                );
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && std::env::var_os("SLSKRD_SKIP_NODE").is_some() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => panic!(
+                "node не найден: поведенческая проверка esc() не выполнена. \
+                 Поставьте node или соберите с SLSKRD_SKIP_NODE=1."
+            ),
+            Err(error) => panic!("node не смог запуститься: {error}"),
+        }
     }
 
     /// Поиск группирует результаты по «пир + папка», раскрывает содержимое
