@@ -137,7 +137,7 @@ jobs:
           # Тестовые модули из замера исключаем: они исполняются всегда и
           # раздувают процент, не говоря ничего о покрытии продуктового кода.
           cargo llvm-cov --workspace --locked --all-targets \
-            --ignore-filename-regex '(^|/)(tests?/|src/.*_tests\.rs$|src/engine_.*_tests\.rs$)' \
+            --ignore-filename-regex '(^|/)tests/[^/]+\.rs$|src/[^/]*_tests\.rs$' \
             --lcov --output-path lcov.info \
             --fail-under-lines "$COVERAGE_FLOOR"
 
