@@ -120,13 +120,26 @@ pub struct PeerStats {
     pub last_error: Option<String>,
 }
 
+/// Скорость, которая подставляется, когда пир её не объявил и истории нет.
+///
+/// ⛔ Раньше при нулевой скорости (`SearchHit.speed: None` → `0`, либо легаси
+/// запись без `avg_speed_bps`) ранг возвращался как голый `quality` ∈ [0, 1], а у
+/// любого пира с ненулевой заявкой — `speed × quality` (тысячи). Разные шкалы:
+/// надёжный пир с неизвестной скоростью проигрывал любому мусорному пиру с
+/// заявкой («50 успехов из 50» ниже «0 из 19»). Теперь шкала одна: неизвестная
+/// скорость — это не ноль, а консервативная константа ниже типичного канала.
+const UNKNOWN_SPEED_BPS: f64 = 50_000.0;
+
 /// Оценка пира для автоподбора/повтора: выше — лучше.
 ///
 /// Новый пир без истории оценивается по заявленной скорости (прежнее
 /// поведение). История умножает скорость на надёжность и штраф за битые
 /// файлы; вес истории растёт с числом исходов. Забаненные — `-inf`.
 pub fn peer_rank(stats: Option<&PeerStats>, advertised_speed_bps: u64) -> f64 {
-    let advertised = advertised_speed_bps as f64;
+    let mut advertised = advertised_speed_bps as f64;
+    if advertised <= 0.0 {
+        advertised = UNKNOWN_SPEED_BPS;
+    }
     let Some(stats) = stats else {
         return advertised;
     };
@@ -244,7 +257,15 @@ pub fn classify_download_error(error: Option<&str>) -> &'static str {
     {
         return "file_not_shared";
     }
-    if lower.contains("timeout") || lower.contains("таймаут") {
+    // ⛔ `timed out` — не подстрока `timeout`: `io::ErrorKind::TimedOut` пишет
+    // «connection timed out (os error 110)», reqwest — «operation timed out».
+    // Без этой строки все сетевые таймауты падали в «other».
+    if lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("таймаут")
+        || lower.contains("истекло время")
+        || lower.contains("время ожидания")
+    {
         return "timeout";
     }
     if lower.contains("поврежд")
@@ -1125,6 +1146,9 @@ impl State {
             inner.remove_download(&id);
             inner.progress.remove(&id);
             inner.remote_queued.remove(&id);
+            // Терминальный статус и `finalizing` меняются разными захватами
+            // замка: запись могла попасть под подрезку до снятия метки.
+            inner.finalizing.remove(&id);
         }
         // Метки «уведомление отправлено» живут ровно столько же, сколько записи:
         // иначе набор растёт всю жизнь процесса.
@@ -1139,12 +1163,18 @@ impl State {
     /// запись — API по ней решает, что делать с файлами.
     pub fn forget_download(&self, id: &str) -> Option<DownloadRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let record = inner.remove_download(id)?;
+        // ⛔ Служебные множества чистим ДО раннего выхода по отсутствующей записи:
+        // иначе id, чья запись уже удалена подрезкой истории, остаётся в них
+        // навсегда — и через API его тоже не снять.
         inner.progress.remove(id);
         inner.remote_queued.remove(id);
         inner.finalizing.remove(id);
+        // ⛔ `noticed` не чистился вообще: каждая терминальная запись оставляла
+        // метку, `trim_history` подрезал набор только при переполнении истории,
+        // и при стабильной истории набор рос всю жизнь процесса.
+        inner.noticed.remove(id);
         inner.pending.retain(|(pending_id, ..)| pending_id != id);
-        Some(record)
+        inner.remove_download(id)
     }
 
     pub fn downloads(&self) -> Vec<DownloadRecord> {

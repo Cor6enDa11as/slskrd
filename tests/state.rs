@@ -42,6 +42,54 @@ fn put_and_get_a_download() {
     assert!(state.download("missing").is_none());
 }
 
+/// ⛔ Разные шкалы в ранжировании: у пира с известной скоростью ранг — тысячи,
+/// у пира с неизвестной — голый `quality` ∈ [0, 1]. Надёжный пир с неизвестной
+/// скоростью проигрывал любому мусорному с заявкой. Проверяем на числах из ревью.
+#[test]
+fn a_reliable_peer_without_speed_ranks_above_a_junk_peer() {
+    use slskrd::state::peer_rank;
+
+    let reliable = slskrd::state::PeerStats {
+        attempts: 50,
+        succeeded: 50,
+        failed: 0,
+        avg_speed_bps: 0.0,
+        ..Default::default()
+    };
+    let junk = slskrd::state::PeerStats {
+        attempts: 19,
+        succeeded: 0,
+        failed: 19,
+        avg_speed_bps: 0.0,
+        ..Default::default()
+    };
+
+    let reliable_rank = peer_rank(Some(&reliable), 0);
+    let junk_rank = peer_rank(Some(&junk), 1_000);
+    assert!(
+        reliable_rank > junk_rank,
+        "50 успехов из 50 ({reliable_rank}) должны быть выше 0 из 19 ({junk_rank})"
+    );
+    // Пир без истории и без скорости больше не получает ранг 0.
+    assert!(peer_rank(None, 0) > 0.0, "неизвестная скорость — не ноль");
+}
+
+/// ⛔ `timed out` не содержит подстроки `timeout`: os-ошибка 110 и reqwest
+/// описывают таймаут именно так, и раньше весь класс падал в «other».
+#[test]
+fn canonical_timeouts_are_recognised() {
+    use slskrd::state::classify_download_error;
+    assert_eq!(
+        classify_download_error(Some("connection timed out (os error 110)")),
+        "timeout"
+    );
+    assert_eq!(
+        classify_download_error(Some("operation timed out")),
+        "timeout"
+    );
+    assert_eq!(classify_download_error(Some("read timeout")), "timeout");
+}
+
 /// Терминальное уведомление (webhook + событие) должно уходить РОВНО раз:
 /// исход ставят два пути — watcher и сторож зависаний (`cancel_stuck`).
 #[test]
@@ -59,6 +107,16 @@ fn a_terminal_notice_is_claimed_once() {
     );
     // Разные записи независимы.
     assert!(state.claim_terminal_notice("b"));
+
+    // ⛔ `forget_download` не чистил метку: набор `noticed` рос всю жизнь
+    // процесса (trim подрезает его только при переполнении истории), и повтор
+    // с тем же id уже не получил бы терминальное уведомление.
+    state.put_download(record("a", "failed", 1));
+    state.forget_download("a");
+    assert!(
+        state.claim_terminal_notice("a"),
+        "удаление записи должно освобождать метку уведомления"
+    );
 }
 
 /// ⛔ Реконнекту нужен `write`-замок клиента, а живой поиск держит `read` всё
