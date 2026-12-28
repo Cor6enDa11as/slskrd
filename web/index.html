@@ -707,7 +707,7 @@ function t(key, vars) {
   return text;
 }
 
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtBytes = (n) => !Number.isFinite(n) || n <= 0 ? "—" :
   n >= 1073741824 ? (n / 1073741824).toFixed(2) + " GB" :
   n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" :

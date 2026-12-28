@@ -45,8 +45,10 @@ an API key cannot sign into the web UI's admin actions (see below).
   `403 forbidden_for_read_only_key`. Optional `cidr` limits a key to source networks.
   Keys are compared in constant time.
 - **Safe defaults** — `http_bind` defaults to loopback; binding to a non-loopback address
-  without any key is refused at startup; `/healthz` is the only unauthenticated API
-  route besides `/api/session|login|logout`.
+  without any key is refused at startup, and so is a non-loopback bind while the web
+  login still uses the built-in `admin`/`admin` pair (set `web_password` or
+  `SLSKRD_WEB_PASSWORD`); `/healthz` is the only unauthenticated API route besides
+  `/api/session|login|logout`.
 - **Response headers** — `Content-Security-Policy` (no external scripts, `frame-ancestors
   'none'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
   `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on auth and key routes.
@@ -75,7 +77,11 @@ In scope:
 
 - A network peer (Soulseek) — untrusted data only: search results, folder listings,
   transfer metadata. Parsed defensively, bounded by timeouts; nothing from the network is
-  executed or written outside `download_dir`.
+  executed. Files are written in exactly two places: `download_dir` (default delivery, one
+  isolated `<id>/` directory per transfer) and — only for v0 orders that carry
+  `options.destination` — the staging root `v0_download_dir`, under a
+  `land_in_destination`-validated relative path. Both are configured by the operator;
+  a client can never name a path outside the staging root.
 - A client on the same LAN/tailnet without credentials — sees only `/`, `/healthz`,
   `/api/session`, `/api/login`, `/api/logout`; everything else needs a key or session.
 - A leaked `read_only` key — can search and order downloads, cannot delete, reconfigure or
@@ -95,7 +101,8 @@ Out of scope:
 1. `http_bind` stays `127.0.0.1:5030` and access goes through Tailscale or a reverse proxy;
    or set `api_token` and bind TLS with certificates you trust.
 2. First sign-in: change `admin`/`admin` in Settings before the port is reachable by
-   anything else.
+   anything else. The daemon refuses to start on a non-loopback bind while that default
+   pair is still active, so an exposed instance cannot be taken over during the gap.
 3. Give Soulbeet and the MCP server `read_only` keys with a CIDR if they live on a known
    network.
 4. Keep `/etc/slskrd/env` and `<state_dir>/web_auth.json` out of world-readable backups.
