@@ -2379,7 +2379,7 @@ impl State {
     pub fn cancel_if_active(&self, id: &str, error: String) -> bool {
         matches!(
             self.cancel_and_dequeue(id, error).0,
-            CancelOutcome::Cancelled { .. }
+            CancelOutcome::Cancelled
         )
     }
 
