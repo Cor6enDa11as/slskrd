@@ -82,9 +82,14 @@ pub(super) fn finish_completed(
     let outcome = match outcome {
         Ok((file, size)) => match record.destination.as_deref() {
             Some(destination) => {
+                // ⛔ В тексте ошибки не было пути к уже скачанному файлу: запись
+                // становилась `failed` с `local_path: None`, а целый файл
+                // оставался в каталоге передачи, о котором API не знает. Оператор
+                // должен видеть, где он лежит, и не качать заново.
+                let staged = file.display().to_string();
                 crate::slskd_dest::land_in_destination(v0_root, destination, &file)
                     .map(|landed| (landed, size))
-                    .map_err(|error| format!("v0-стейджинг: {error}"))
+                    .map_err(|error| format!("v0-стейджинг: {error} (файл: {staged})"))
             }
             None => Ok((file, size)),
         },
@@ -130,7 +135,8 @@ pub(super) fn finish_completed(
         if record.destination.is_some() {
             // Файл переехал в v0-стейджинг; пустая изолированная папка больше
             // не нужна.
-            cleanup_transfer_dir(dir, id, "succeeded");
+            // Файл переехал в стейджинг, в каталоге его уже нет.
+            cleanup_transfer_dir(dir, id, "succeeded", 0);
         }
     } else if state
         .download(id)
@@ -140,13 +146,39 @@ pub(super) fn finish_completed(
         // создаёт свой каталог, ошибка `remove_dir` глушилась, и `download_dir`
         // рос без единой записи в журнале. Файл провалившейся передачи никому не
         // принадлежит — убираем.
-        cleanup_transfer_dir(dir, id, "failed");
+        cleanup_transfer_dir(dir, id, "failed", record.size);
     }
 }
 
 /// Убрать изолированный каталог передачи. Ошибки не глотаем: молчаливый
 /// ENOTEMPTY — это рост `download_dir`, который никто не заметит.
-fn cleanup_transfer_dir(dir: &str, id: &str, outcome: &str) {
+fn cleanup_transfer_dir(dir: &str, id: &str, outcome: &str, keep_if_size: u64) {
+    // ⛔ Полный файл не удаляем: провал мог случиться на переезде в стейджинг
+    // (нет места, нет прав), и тогда это единственная копия — путь к ней записан
+    // в текст ошибки. Убираем только мусор и недокачанные обрывки.
+    if keep_if_size > 0 {
+        let full_file_present = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                entry
+                    .metadata()
+                    .map(|meta| meta.is_file() && meta.len() == keep_if_size)
+                    .unwrap_or(false)
+            });
+        if full_file_present {
+            warn!(
+                event = "transfer.cleanup_skipped",
+                download_id = %id,
+                outcome = %outcome,
+                dir = %dir,
+                "каталог оставлен: в нём целый файл передачи"
+            );
+            return;
+        }
+    }
     match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

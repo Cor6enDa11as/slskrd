@@ -64,7 +64,6 @@ an API key cannot sign into the web UI's admin actions (see below).
 
 | Not done | Why |
 | --- | --- |
-| 2FA / TOTP | The UI is reachable over a private overlay (Tailscale) or loopback; the marginal gain does not justify a second step on every sign-in. Add it if the UI ever faces the public internet. |
 | Multi-user accounts / roles in the UI | One operator per daemon. Machines get keys with roles instead. |
 | Encrypted config | Encryption without an external KMS key is theatre; 0600 + environment variables is the honest boundary. |
 | Password recovery by e-mail / security questions | No mail server, and recovery questions are weaker than shell access. `slskrd reset-password` over SSH is the recovery path. |
