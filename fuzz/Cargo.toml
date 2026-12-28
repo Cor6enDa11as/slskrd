@@ -1,0 +1,44 @@
+[package]
+name = "slskrd-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Отдельный воркспейс: фаззер тянет libfuzzer-sys и собирается только nightly,
+# в бюджет зависимостей основного крейта он не входит.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+slskrd = { path = ".." }
+
+[[bin]]
+name = "state_json"
+path = "fuzz_targets/state_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outbox_json"
+path = "fuzz_targets/outbox_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "destination"
+path = "fuzz_targets/destination.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "base32"
+path = "fuzz_targets/base32.rs"
+test = false
+doc = false
+bench = false

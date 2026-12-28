@@ -3,6 +3,12 @@
 /vendor/
 **/*.rs.bk
 
+# Fuzz (libFuzzer): собранное, корпус и найденные креши не коммитим
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
+
 # Node (MCP adapter)
 /mcp/node_modules/
 /mcp/dist/
