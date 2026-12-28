@@ -41,6 +41,8 @@ fn result(fd: i32) -> io::Result<File> {
     if fd < 0 {
         Err(io::Error::last_os_error())
     } else {
+        // SAFETY: `fd` получен из `openat` и проверен на `>= 0`; владение
+        // переходит в `File`.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 }
@@ -104,11 +106,15 @@ impl Directory {
             };
             let name = cstr(name)?;
             if create {
+                // SAFETY: `dir.0` — открытый дескриптор, `name` — валидная
+                // CString; вызов не разыменовывает пользовательскую память.
                 let rc = unsafe { libc::mkdirat(dir.0.as_raw_fd(), name.as_ptr(), 0o700) };
                 if rc != 0 && io::Error::last_os_error().kind() != io::ErrorKind::AlreadyExists {
                     return Err(io::Error::last_os_error());
                 }
             }
+            // SAFETY: `dir.0` — открытый дескриптор, `name` — валидная CString,
+            // флаги — константы; результат проверяется помощником `result`.
             let child = result(unsafe {
                 libc::openat(
                     dir.0.as_raw_fd(),
@@ -130,6 +136,8 @@ impl Directory {
             return Err(invalid());
         }
         let name = cstr(std::ffi::OsStr::new(name))?;
+        // SAFETY: `self.0` — открытый дескриптор, `name` — валидная CString,
+        // `flags` приходят из кода движка, а не от клиента; результат проверяется.
         let file = result(unsafe {
             libc::openat(
                 self.0.as_raw_fd(),
@@ -147,6 +155,8 @@ impl Directory {
     pub(crate) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
         let from = cstr(std::ffi::OsStr::new(from))?;
         let to = cstr(std::ffi::OsStr::new(to))?;
+        // SAFETY: `from`/`to` — живые CString, оба имени в одном открытом
+        // каталоге; `renameat` не следует по симлинкам.
         if unsafe {
             libc::renameat(
                 self.0.as_raw_fd(),
@@ -163,6 +173,8 @@ impl Directory {
     }
     pub(crate) fn remove(&self, name: &str) {
         if let Ok(name) = cstr(std::ffi::OsStr::new(name)) {
+            // SAFETY: `self.0` — открытый дескриптор каталога, `name` — валидная
+            // CString; вызов не разыменовывает пользовательскую память.
             unsafe {
                 libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0);
             }
@@ -176,6 +188,7 @@ impl Directory {
             &format!(".soulseek-{}.lock", md5(basename)),
             libc::O_RDWR | libc::O_CREAT,
         )?;
+        // SAFETY: `file` — открытый дескриптор, флаги — константы libc.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }

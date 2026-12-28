@@ -195,6 +195,7 @@ fn lock_creds(path: &Path) -> Result<Option<CredsGuard>, String> {
     {
         use std::os::fd::AsRawFd;
         // Блокирующий LOCK_EX: ждём чужую запись, а не пишем поверх неё.
+        // SAFETY: `file` — открытый дескриптор, флаги — константы libc.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(format!(
                 "flock {}: {}",
