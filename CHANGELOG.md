@@ -3,6 +3,57 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.16
+
+**Security and startup**
+
+- A non-loopback bind with the built-in `admin`/`admin` web login is refused at startup
+  (set `web_password` or `SLSKRD_WEB_PASSWORD`); previously only a warning was logged.
+- SIGTERM is handled like SIGINT, so `systemctl stop` runs the real shutdown instead of
+  killing the process. `axum::serve` errors now exit non-zero, `shutdown` is not called twice.
+- Ports are bound **before** the engine starts: a second instance no longer logs into
+  Soulseek (kicking the first session) and only then dies on a busy port.
+- The `api_token` file is read strictly (only `NotFound` falls back), `api_token` and
+  `[api_keys]` secrets must be 16..255 printable ASCII and are stored trimmed,
+  `webhook_urls` need a real host, `#![deny_unknown_fields]` rejects typos such as
+  `cidrs` that silently dropped a CIDR restriction, and TOML parse errors no longer print
+  the offending line (which could contain a secret).
+- `is_loopback_bind` resolves names and uses `IpAddr::is_loopback`, so `127.0.0.2` is
+  loopback and a `localhost` that resolves elsewhere is not.
+
+**Engine and state**
+
+- Starting a transfer is allowed only from `queued` (`SlotOutcome::Started/Deferred/
+  NotStartable`): a cancelled or paused record no longer comes back to life when a slot
+  frees up. Deletion is refused while finalization holds the record.
+- Retries inherit `destination` and `batch_id`, and the reuse key matches `begin_or_reuse`
+  (trimmed user/path plus destination).
+- `restore_pending` no longer resumes paused downloads after a restart; `queue_position`
+  is cleared on pause and cancel; `PercentComplete` is clamped to 100.
+- `peer_rank` uses one scale (unknown speed is a named constant, not zero), the corrupt
+  penalty is a share rather than a count, and a newcomer now gets the same Laplace prior.
+- `classify_download_error` recognises `timed out` (os error 110, reqwest) and lowercases
+  Cyrillic; a filename containing `state` no longer becomes `persistence`.
+- `noticed`/`finalizing` are cleaned on record removal and trimming; deleting the
+  successful retry allows downloading the track again.
+- `normalize_destination` is idempotent (found by fuzzing): a destination like
+  `.␌␌␌\␌k:-` used to produce `k:-`, which the same function rejected on the next pass.
+
+**v0 API**
+
+- `options: null` answers 500 (as slskd) while a missing `options` is a valid order landing
+  in the v0 root; an empty `destination` is no longer a 400.
+- `Queued, Locally` / `Queued, Remotely` / `InProgress` reflect reality: the local slot
+  wait and the peer's queue were swapped.
+
+**Tooling**
+
+- Coverage gate in CI (`cargo-llvm-cov`, floor 58 %, currently 62.1 % of `src/` lines).
+- `cargo-fuzz` targets for `state.json`, `webhook-outbox.json`, `destination` and base32,
+  run nightly.
+- Nightly queue soak test (slots, history trimming, restart, RSS) and an `unsafe` audit
+  requiring a SAFETY comment on every block (budget 19).
+
 ## 0.12.15
 
 **Webhooks**
