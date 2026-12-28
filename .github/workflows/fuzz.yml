@@ -48,8 +48,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fuzz-
 
+      # ⛔ `taiki-e/install-action` ставил бинарник в bin другого тулчейна, и
+      # `cargo fuzz` не находился ни при nightly в джобе, ни при своём
+      # `rust-toolchain.toml`. Ставим сами, в каталоге `fuzz/`, и кэшируем
+      # готовый бинарник: сборка cargo-fuzz — минута-две на каждый таргет.
+      - name: Cache cargo-fuzz binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-v1
+
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@cargo-fuzz
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          if command -v cargo-fuzz >/dev/null 2>&1; then
+            echo "cargo-fuzz уже установлен: $(cargo fuzz --version)"
+            exit 0
+          fi
+          cargo install cargo-fuzz --locked
 
       - name: Run ${{ matrix.target }}
         working-directory: fuzz
