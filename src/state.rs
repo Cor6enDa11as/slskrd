@@ -1430,7 +1430,9 @@ pub struct SlskdDownload<'a> {
 
 impl<'a> SlskdDownload<'a> {
     pub fn of(record: &'a DownloadRecord) -> Self {
-        let state = slskd_state_name(&record.status);
+        // Пир держит файл в своей очереди — это `queue_position`, который
+        // ставится только для активной передачи.
+        let state = slskd_state_name(&record.status, record.queue_position.is_some());
         let percent = if record.size > 0 {
             // ⛔ Пир может сообщить объём больше заявленного размера: без
             // потолка клиент получал PercentComplete > 100 и ломал прогресс-бар.
@@ -1466,11 +1468,17 @@ impl<'a> SlskdDownload<'a> {
 
 /// Состояние передачи в терминах slskd (`TransferStates` как строка флагов).
 ///
-/// `Queued, Remotely` — пир держит файл в своей очереди (Soulbeet по паре
-/// Queued+Remotely понимает, что очередь у ИСТОЧНИКА, а не у нас).
-pub fn slskd_state_name(status: &str) -> &'static str {
+/// Флаги `Locally`/`Remotely` отвечают на вопрос «ГДЕ ждёт файл», и раньше они
+/// были перепутаны: внутренний `queued` — это ожидание НАШЕГО слота (его ставит
+/// `push_pending` и занятая ветка `claim_slot`), а очередь у пира живёт на
+/// `running` вместе с `queue_position` (`note_remote_queue_position`). Клиент
+/// (Soulbeet) по паре Queued+Remotely решает, что ждём источник, — и получал
+/// ровно наоборот: «чужую» очередь там, где её нет, и «идёт» там, где пир держит
+/// файл в своей очереди и байты не текут.
+pub fn slskd_state_name(status: &str, remotely_queued: bool) -> &'static str {
     match status {
-        "queued" => "Queued, Remotely",
+        "queued" => "Queued, Locally",
+        "running" if remotely_queued => "Queued, Remotely",
         "running" => "InProgress",
         "paused" => "Paused",
         "succeeded" => "Completed, Succeeded",
@@ -1587,8 +1595,23 @@ pub struct SlskdBatchRequest {
     pub files: Vec<SlskdBatchFile>,
     /// ⛔ `"options": null` slskd превращает в 500 — повторяем это поведение,
     /// чтобы клиент не ловил загадочных успехов там, где заказ не оформлен.
-    #[serde(default)]
-    pub options: Option<SlskdBatchOptions>,
+    ///
+    /// Отсутствие поля и явный `null` — РАЗНЫЕ случаи, поэтому двойной `Option`:
+    /// внешний `None` — поля нет (валидно, файл ложится в корень v0),
+    /// `Some(None)` — пришло `null` (500), `Some(Some(…))` — объект опций.
+    /// С одним `Option` оба случая схлопывались в `None`, и любой батч БЕЗ
+    /// `options` получал 500 вместо заказа.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    pub options: Option<Option<SlskdBatchOptions>>,
+}
+
+/// Различить «поля нет» (`serde(default)` → `None`) и «поле `null`» (`Some(None)`).
+fn deserialize_optional_nullable<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1598,7 +1621,7 @@ pub struct SlskdBatchFile {
     pub size: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Default)]
 pub struct SlskdBatchOptions {
     #[serde(default)]
     pub destination: Option<String>,
@@ -2347,7 +2370,21 @@ impl State {
     /// ⛔ Раньше отмена читала статус через `download()`, а писала через
     /// `update_download()`: между вызовами ватчер мог поставить `succeeded`,
     /// и отмена затирала успех. Найдено ревью Gemini.
+    /// Устаревший путь отмены: оставлен обёрткой над каноническим
+    /// `cancel_and_dequeue`, чтобы два публичных пути не расходились.
+    ///
+    /// ⛔ Раньше принимал только `running`/`queued` (паузная загрузка получала
+    /// `false`, то есть «уже завершено»), не снимал запись с очереди и не
+    /// различал «нет записи»/«уже завершено».
     pub fn cancel_if_active(&self, id: &str, error: String) -> bool {
+        matches!(
+            self.cancel_and_dequeue(id, error).0,
+            CancelOutcome::Cancelled
+        )
+    }
+
+    #[allow(dead_code)]
+    fn cancel_if_active_legacy(&self, id: &str, error: String) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if inner.finalizing.contains(id) {
             return false;

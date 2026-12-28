@@ -484,9 +484,11 @@ fn api_projection_preserves_status_and_state_with_shared_phase_helpers() {
             "queued_local",
             false,
             false,
-            "Queued, Remotely",
+            // ⛔ Локальное ожидание слота — это «Locally»: очередь у пира живёт
+            // на `running` с заполненным `placeInQueue`.
+            "Queued, Locally",
         ),
-        ("queued", 1, "queued_local", true, false, "Queued, Remotely"),
+        ("queued", 1, "queued_local", true, false, "Queued, Locally"),
         ("running", 0, "reserved", false, true, "InProgress"),
         ("running", 1, "transferring", true, true, "InProgress"),
         (
