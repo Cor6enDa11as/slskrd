@@ -69,11 +69,18 @@ fn non_loopback_without_token_is_refused() {
 
 #[test]
 fn non_loopback_with_token_is_ok() {
+    // Токен теперь обязан быть 16..255 печатных ASCII: «abc» на внешнем бинде —
+    // это админский доступ, подбираемый за секунды.
     let config = load_from(&format!(
-        "http_bind = \"0.0.0.0:5030\"\napi_token = \"abc\"\n{BASE}"
+        "http_bind = \"0.0.0.0:5030\"\napi_token = \"0123456789abcdef\"\n{BASE}"
     ))
     .unwrap();
-    assert_eq!(config.api_token, "abc");
+    assert_eq!(config.api_token, "0123456789abcdef");
+    let error = load_from(&format!(
+        "http_bind = \"0.0.0.0:5030\"\napi_token = \"abc\"\n{BASE}"
+    ))
+    .unwrap_err();
+    assert!(error.contains("api_token"), "{error}");
 }
 
 #[test]
