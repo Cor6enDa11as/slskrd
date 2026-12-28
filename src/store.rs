@@ -24,6 +24,20 @@ struct Envelope {
     snapshot: Snapshot,
 }
 
+/// Разбор конверта состояния — единственная точка, где JSON из `state.json`
+/// превращается в структуры.
+fn parse_envelope(text: &str) -> Result<Envelope, String> {
+    serde_json::from_str(text).map_err(|error| error.to_string())
+}
+
+/// Разобрать `state.json` без файловых операций.
+///
+/// Нужен фаззеру (`fuzz/fuzz_targets/state_json.rs`): битый файл состояния
+/// обязан давать честную ошибку, а не панику внутри `serde`.
+pub fn parse_state(text: &str) -> Result<Snapshot, String> {
+    parse_envelope(text).map(|envelope| envelope.snapshot)
+}
+
 /// Versioned history and queue, committed together by a durable atomic rename.
 /// Clones serialize writers; independent Store instances must not write the same directory.
 /// Newly created state directories have their parent entries synchronized too.
@@ -102,7 +116,9 @@ impl Store {
     /// No fallback on corrupt/unreadable canonical state, and no writes during load.
     pub fn load_snapshot(&self) -> io::Result<Snapshot> {
         if let Some(text) = read_optional(&self.path)? {
-            let envelope: Envelope = parse(&self.path, &text)?;
+            let envelope = parse_envelope(&text).map_err(|error| {
+                contextual(&self.path, "load", &error, io::ErrorKind::InvalidData)
+            })?;
             if envelope.version != 1 {
                 return Err(contextual(
                     &self.path,

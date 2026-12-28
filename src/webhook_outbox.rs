@@ -39,6 +39,15 @@ struct Envelope {
     entries: Vec<OutboxEntry>,
 }
 
+/// Разобрать очередь вебхуков из текста. Битый файл — пустая очередь: потерять
+/// события из-за одной строки хуже, чем начать заново. Фаззер зовёт эту же
+/// функцию, поэтому «мусор на входе» не должен паниковать.
+pub fn parse_outbox(text: &str) -> Vec<OutboxEntry> {
+    serde_json::from_str::<Envelope>(text)
+        .map(|envelope| envelope.entries)
+        .unwrap_or_default()
+}
+
 pub struct WebhookOutbox {
     path: PathBuf,
     entries: std::sync::Mutex<Vec<OutboxEntry>>,
@@ -56,8 +65,7 @@ impl WebhookOutbox {
         };
         let entries = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|text| serde_json::from_str::<Envelope>(&text).ok())
-            .map(|envelope| envelope.entries)
+            .map(|text| parse_outbox(&text))
             .unwrap_or_default();
         let outbox = Self {
             path,
