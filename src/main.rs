@@ -24,7 +24,7 @@ mod track;
 mod web;
 mod webauth;
 
-use slskrd::config::Config;
+use slskrd::config::{is_loopback_bind, Config};
 use slskrd::engine;
 
 use std::sync::Arc;
@@ -179,21 +179,23 @@ async fn main() {
         config.listen_port
     );
 
-    let engine = match Engine::start(config.clone()).await {
-        Ok(engine) => Arc::new(engine),
-        Err(error) => {
-            error!("движок не стартовал: {error}");
-            std::process::exit(3);
-        }
-    };
-
     // API-ключ: файл `<state_dir>/api_token` (его пишет перегенерация из
     // «Настроек») важнее конфига/окружения — иначе ротация не переживёт рестарт.
     let token_file = std::path::Path::new(&config.state_dir).join("api_token");
-    let file_token = std::fs::read_to_string(&token_file)
-        .ok()
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty());
+    // ⛔ `.ok()` глотал ЛЮБУЮ ошибку: после ротации нечитаемый файл (права,
+    // обрезанная запись) молча возвращал старый токен из конфига или окружения.
+    // Откатываемся только на «файла нет», остальное — отказ старта.
+    let file_token = match std::fs::read_to_string(&token_file) {
+        Ok(text) => {
+            let text = text.trim().to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            error!("файл токена {} не читается: {error}", token_file.display());
+            std::process::exit(6);
+        }
+    };
     let api_token = file_token
         .or_else(|| (!config.api_token.trim().is_empty()).then(|| config.api_token.clone()));
     // Админ веб-морды — отдельная сущность: свой пароль (argon2id) в
@@ -217,12 +219,44 @@ async fn main() {
         };
     info!(event = "web_auth.ready", user = %web_auth.username(), "вход в веб-морду включён");
     if web_auth.is_default_password() {
+        let exposed = !is_loopback_bind(&config.http_bind)
+            || (!config.https_bind.trim().is_empty() && !is_loopback_bind(&config.https_bind));
+        if exposed {
+            // ⛔ Предупреждения мало: на внешнем бинде пара admin/admin — это
+            // вход в веб-морду (и смену настроек) для любого в сети, в обход
+            // API-токена. Отказываем в старте, пока пароль не задан.
+            error!(
+                event = "web_auth.default_password_exposed",
+                "http_bind/https_bind смотрят наружу, а вход — стандартная пара admin/admin: \
+                 задайте web_password (или SLSKRD_WEB_PASSWORD) либо верните бинд на loopback"
+            );
+            std::process::exit(2);
+        }
         // Не молчим: admin/admin — только для первого входа, меняется в «Настройках».
         warn!(
             event = "web_auth.default_password",
             "вход в веб-морду — стандартная пара admin/admin; смените логин и пароль в «Настройках»"
         );
     }
+    // ⛔ Порты занимаем ДО старта движка. Раньше движок поднимался первым: второй
+    // экземпляр успевал залогиниться в Soulseek (выбивая сессию первого) и
+    // прочитать/записать общий state.json, и только потом падал на занятом порту.
+    let bind = config.http_bind.clone();
+    let listener = match tokio::net::TcpListener::bind(&bind).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            error!("не удалось занять {bind}: {error}");
+            std::process::exit(4);
+        }
+    };
+    let engine = match Engine::start(config.clone()).await {
+        Ok(engine) => Arc::new(engine),
+        Err(error) => {
+            error!("движок не стартовал: {error}");
+            std::process::exit(3);
+        }
+    };
+    info!("HTTP API на http://{bind}");
     let settings = Arc::new(api::SettingsInfo {
         soulseek_username: config.username.clone(),
         download_dir: config.download_dir.clone(),
@@ -239,15 +273,6 @@ async fn main() {
         web_auth,
         settings,
     );
-    let bind = config.http_bind.clone();
-    let listener = match tokio::net::TcpListener::bind(&bind).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            error!("не удалось занять {bind}: {error}");
-            std::process::exit(4);
-        }
-    };
-    info!("HTTP API на http://{bind}");
 
     // Необязательный HTTPS-листенер. Нужен там, где TLS не терминирует
     // Tailscale или обратный прокси; сертификат и ключ — PEM из конфига.
@@ -288,12 +313,24 @@ async fn main() {
         // Порт может быть занят: без этой проверки ошибка bind'а уходила бы в
         // залогированный фон, а демон продолжал бы жить на голом HTTP, хотя
         // оператору уже сказали «HTTPS поднят».
-        if let Err(error) = std::net::TcpListener::bind(addr) {
-            error!("не удалось занять https_bind={https_bind}: {error}");
+        // ⛔ Раньше здесь был «пробный» bind, который сразу ронял сокет, а
+        // реальный бинд делал axum_server позже: в окне между ними порт мог
+        // занять кто угодно, а `info!` печатался до фактического listen.
+        // Биндим один раз и отдаём готовый сокет серверу.
+        let listener = match std::net::TcpListener::bind(addr) {
+            Ok(listener) => listener,
+            Err(error) => {
+                error!("не удалось занять https_bind={https_bind}: {error}");
+                std::process::exit(7);
+            }
+        };
+        if let Err(error) = listener.set_nonblocking(true) {
+            error!("https_bind={https_bind}: не удалось перевести сокет в неблокирующий режим: {error}");
             std::process::exit(7);
         }
+        info!("HTTPS API на https://{https_bind}");
         tokio::spawn(async move {
-            if let Err(error) = axum_server::bind_rustls(addr, tls)
+            if let Err(error) = axum_server::from_tcp_rustls(listener, tls)
                 .serve(tls_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
             {
@@ -303,12 +340,33 @@ async fn main() {
                 std::process::exit(7);
             }
         });
-        info!("HTTPS API на https://{https_bind}");
     }
 
     let engine_for_shutdown = engine.clone();
     let shutdown = async move {
-        let _ = tokio::signal::ctrl_c().await;
+        // ⛔ Ждали только Ctrl+C (SIGINT): `systemctl stop` и `docker stop` шлют
+        // SIGTERM, и процесс завершался по умолчанию — без request_shutdown и
+        // без подтверждённой остановки воркеров.
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut terminate = match signal(SignalKind::terminate()) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    error!("SIGTERM не перехвачен: {error}");
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
         info!("получен сигнал остановки");
         engine_for_shutdown.request_shutdown();
         // Do not wait for HTTP draining before monitoring worker exit: an
@@ -319,19 +377,30 @@ async fn main() {
         }
     };
 
-    if let Err(error) = axum::serve(
+    let serve_failed = match axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
     .await
     {
-        error!("HTTP-сервер завершился с ошибкой: {error}");
-    }
+        Ok(()) => false,
+        Err(error) => {
+            error!("HTTP-сервер завершился с ошибкой: {error}");
+            true
+        }
+    };
 
+    // Движок уже остановлен в shutdown-фьюче, если остановка пришла сигналом.
+    // Повторный вызов нужен на пути «сервер умер сам»; `shutdown` идемпотентен.
     if let Err(error) = engine.shutdown().await {
         error!("остановка движка не подтверждена: {error}");
         std::process::exit(5);
+    }
+    if serve_failed {
+        // ⛔ Раньше Err от serve только логировался, и процесс выходил с кодом 0:
+        // systemd с Restart=on-failure не перезапускал упавший сервис.
+        std::process::exit(4);
     }
     info!("slskrd остановлен");
 }

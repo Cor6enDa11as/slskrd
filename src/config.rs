@@ -6,7 +6,11 @@ use std::path::Path;
 /// Роль `read_only` разрешает чтение и заказ загрузок (поиск, `/api/fetch`,
 /// батч `/api/v0`), но не удаление, не управление очередью и не смену
 /// кредов/ключей. `administrator` — полный доступ, как у основного токена.
+// ⛔ Опечатка в имени поля молча теряла ограничение: `cidr` → `cidrs` оставлял
+// ключ открытым для любого адреса, `webhook_event` — фильтр событий. Неизвестное
+// поле — отказ старта, как и неверное значение.
 #[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ApiKeyConfig {
     #[serde(default)]
     pub key: String,
@@ -33,6 +37,7 @@ impl ApiKeyConfig {
 /// лёгким: два потока исполнения, небольшие лимиты, никаких фоновых
 /// пересканирований.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_http_bind")]
     pub http_bind: String,
@@ -188,6 +193,33 @@ impl Config {
     }
 }
 
+/// Секрет, который уходит в HTTP-заголовок: только печатный ASCII и разумная
+/// длина. Пробел/перевод строки внутри — сломанный запрос или инъекция
+/// заголовка, поэтому такой секрет отвергается, а не «чинится».
+fn validate_ascii_secret(what: &str, value: &str) -> Result<(), String> {
+    if !value.is_empty() && !value.chars().all(|ch| ch.is_ascii_graphic()) {
+        return Err(format!(
+            "{what}: только печатные ASCII-символы без пробелов и переводов строк"
+        ));
+    }
+    Ok(())
+}
+
+/// Ключ доступа: к набору символов добавляется длина. Порог не применяется к
+/// токену вебхука — он общий секрет с нашим же приёмником, а не пропуск в API,
+/// и короткие значения там уже используются.
+fn validate_api_secret(what: &str, value: &str) -> Result<(), String> {
+    validate_ascii_secret(what, value)?;
+    if value.is_empty() {
+        return Ok(());
+    }
+    let len = value.chars().count();
+    if !(16..=255).contains(&len) {
+        return Err(format!("{what}: длина 16..255 символов"));
+    }
+    Ok(())
+}
+
 impl Config {
     /// Только `state_dir` — для подкоманд вроде `reset-password`: они не ходят в
     /// сеть, поэтому не должны требовать Soulseek-креды (они могут быть в env
@@ -195,8 +227,18 @@ impl Config {
     pub fn state_dir_from_config(path: &str) -> Result<String, String> {
         let text = std::fs::read_to_string(std::path::Path::new(path))
             .map_err(|error| format!("read {path}: {error}"))?;
-        let config: Config =
-            toml::from_str(&text).map_err(|error| format!("parse {path}: {error}"))?;
+        let config: Config = toml::from_str(&text).map_err(|error| {
+            // ⛔ Display ошибки TOML печатает фрагмент исходника — вместе с
+            // секретом, если ошибка на строке с паролем/токеном.
+            let span = error
+                .span()
+                .map(|span| format!("строка {}", span.start + 1))
+                .unwrap_or_default();
+            format!("parse {path}: {} {span}", error.message())
+        })?;
+        if config.state_dir.trim().is_empty() {
+            return Err("state_dir пуст: укажите каталог состояния".to_owned());
+        }
         Ok(config.state_dir)
     }
 
@@ -212,8 +254,13 @@ impl Config {
     fn load_with(path: &str, getenv: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let text = std::fs::read_to_string(Path::new(path))
             .map_err(|error| format!("read {path}: {error}"))?;
-        let mut config: Config =
-            toml::from_str(&text).map_err(|error| format!("parse {path}: {error}"))?;
+        let mut config: Config = toml::from_str(&text).map_err(|error| {
+            let span = error
+                .span()
+                .map(|span| format!("строка {}", span.start + 1))
+                .unwrap_or_default();
+            format!("parse {path}: {} {span}", error.message())
+        })?;
         // Пароль можно задавать переменной окружения — так он не попадает в файл.
         if config.password.is_empty() {
             if let Some(password) = getenv("SLSKRD_PASSWORD") {
@@ -252,9 +299,10 @@ impl Config {
                 ));
             }
             let key = entry.key.trim();
-            if key.chars().count() < 16 || key.chars().count() > 255 {
-                return Err(format!("api_keys.{name}.key: длина 16..255 символов"));
-            }
+            // ⛔ Длина проверялась, а набор символов — нет: ключ с переводом
+            // строки или не-ASCII попадал в сравнение и в заголовок, и клиент
+            // физически не мог его передать.
+            validate_api_secret(&format!("api_keys.{name}.key"), key)?;
             if !seen_keys.insert(key.to_owned()) {
                 return Err(format!(
                     "api_keys.{name}.key повторяет секрет другого ключа — роль была бы случайной"
@@ -274,10 +322,20 @@ impl Config {
         // известного набора, попытки в разумных пределах. Ошибка конфига — это
         // отказ старта, а не «тихо не отправляем»: иначе событие теряется молча.
         for url in &config.webhook_urls {
-            if !url.starts_with("http://") {
-                return Err(format!(
-                    "webhook_urls: {url}: поддерживается только http://"
-                ));
+            let url = url.trim();
+            // ⛔ Префикса `http://` мало: «http://» и «http:///hook» проходили
+            // проверку и падали уже при доставке — событие терялось молча.
+            let rest = match url.strip_prefix("http://") {
+                Some(rest) => rest,
+                None => {
+                    return Err(format!(
+                        "webhook_urls: {url}: поддерживается только http://"
+                    ))
+                }
+            };
+            let host = rest.split('/').next().unwrap_or_default();
+            if host.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                return Err(format!("webhook_urls: {url}: не найден хост приёмника"));
             }
         }
         for event in &config.webhook_events {
@@ -303,12 +361,27 @@ impl Config {
         }
         // Токен уходит в HTTP-заголовок: перевод строки или пробел внутри —
         // это либо сломанный запрос, либо инъекция заголовка.
-        let token = config.webhook_token.trim();
-        if !token.is_empty() && !token.chars().all(|ch| ch.is_ascii_graphic()) {
-            return Err("webhook_token: только печатные ASCII-символы без пробелов".to_owned());
-        }
+        // ⛔ Проверялось обрезанное значение, а в снимок уходило сырое: токен с
+        // ведущим пробелом/NBSP проходил валидацию и ломал построение заголовка
+        // при каждой доставке.
+        let token = config.webhook_token.trim().to_owned();
+        validate_ascii_secret("webhook_token", &token)?;
+        config.webhook_token = token;
         if config.state_dir.trim().is_empty() {
             return Err("state_dir пуст: укажите каталог состояния".to_owned());
+        }
+        // ⛔ Пустой `download_dir` проходил: `create_dir_all("")` возвращает Ok,
+        // и финализация писала относительными путями (под systemd — в /).
+        // ⛔ `max_active_downloads = 0` — не «без лимита», а вечная очередь:
+        // `claim_slot` не выдаёт слот никогда, и очередь не двигается.
+        if config.max_active_downloads == 0 || config.max_active_downloads > 64 {
+            return Err(format!(
+                "max_active_downloads={}: ожидается 1..64",
+                config.max_active_downloads
+            ));
+        }
+        if config.download_dir.trim().is_empty() {
+            return Err("download_dir пуст: укажите каталог загрузок".to_owned());
         }
         // v0-стейджинг по умолчанию — тот же каталог загрузок: клиент может
         // монтировать его как свой DOWNLOAD_PATH.
@@ -339,6 +412,13 @@ impl Config {
                 }
             }
         }
+        // ⛔ У главного токена не было ни длины, ни проверки набора символов:
+        // `api_token = "a"` на внешнем бинде принимался, а токен с `\r` из
+        // EnvironmentFile делал вход невозможным при формально «закрытом» API.
+        // Нормализуем ЗНАЧЕНИЕ, а не только проверку: иначе сверка идёт по
+        // обрезанной строке, а клиенту отдаётся сырая.
+        config.api_token = config.api_token.trim().to_owned();
+        validate_api_secret("api_token", &config.api_token)?;
         // Основной ключ и машинный не должны совпадать: тогда роль зависела бы
         // от того, кто проверяется первым.
         let primary = config.api_token.trim();
@@ -368,16 +448,28 @@ impl Config {
 
 /// Адрес привязки — только локальный? `127.0.0.1:5030`, `[::1]:5030`,
 /// `localhost:5030` — да; `0.0.0.0`, конкретный IP, пустой хост — нет.
-fn is_loopback_bind(bind: &str) -> bool {
+pub fn is_loopback_bind(bind: &str) -> bool {
+    let bind = bind.trim();
     let host = match bind.rsplit_once(':') {
         Some((host, _port)) => host,
         None => bind,
     };
-    let host = host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    matches!(host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return false;
+    }
+    // ⛔ Сравнение с тремя литералами ложно отвергало `127.0.0.2` (весь 127/8 —
+    // loopback) и принимало `localhost` на веру, даже если резолвер указывает не
+    // на loopback. Разбираем IP, а имя резолвим и требуем loopback у ВСЕХ адресов.
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = bind.to_socket_addrs() else {
+        return false;
+    };
+    let addrs: Vec<_> = addrs.collect();
+    !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback())
 }
 
 /// Публичное представление конфига для `GET /api/config` (без секретов).
@@ -563,6 +655,94 @@ mod webhook_config_tests {
     }
 
     const CREDS: &str = "username = \"u\"\npassword = \"p\"\n";
+
+    /// ⛔ Опечатка в имени поля молча теряла ограничение: ключ с `cidrs`
+    /// вместо `cidr` работал с любого адреса. Неизвестное поле — отказ старта.
+    #[test]
+    fn unknown_field_is_an_error() {
+        let path = write_config(
+            "unknown",
+            &format!("{CREDS}webhook_url = [\"http://a/h\"]\n"),
+        );
+        let error = Config::load(&path).unwrap_err();
+        assert!(
+            error.contains("webhook_url") || error.contains("unknown"),
+            "{error}"
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    /// ⛔ URL проверялся только префиксом: «http://» проходил и падал при
+    /// доставке — событие терялось молча.
+    #[test]
+    fn webhook_url_without_host_is_rejected() {
+        let path = write_config("no-host", &format!("{CREDS}webhook_urls = [\"http://\"]\n"));
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("хост"), "{error}");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// ⛔ У главного токена не было ни длины, ни проверки набора символов.
+    #[test]
+    fn api_token_must_be_long_and_printable() {
+        let short = write_config("token-short", &format!("{CREDS}api_token = \"a\"\n"));
+        let error = Config::load(&short).unwrap_err();
+        assert!(error.contains("api_token"), "{error}");
+        std::fs::remove_file(short).ok();
+
+        // Внутренний управляющий символ: обрезка его не убирает, а в заголовок
+        // такой токен не положить.
+        let control = write_config(
+            "token-control",
+            &format!("{CREDS}api_token = \"0123456789\\tabcdef\"\n"),
+        );
+        let error = Config::load(&control).unwrap_err();
+        assert!(error.contains("api_token"), "{error}");
+        std::fs::remove_file(control).ok();
+    }
+
+    /// ⛔ Раньше значение проверялось обрезанным, а в конфиг уходило сырым.
+    #[test]
+    fn api_token_is_stored_trimmed() {
+        let path = write_config(
+            "token-trim",
+            &format!("{CREDS}api_token = \"  0123456789abcdef  \"\n"),
+        );
+        let config = Config::load(&path).expect("токен валиден");
+        assert_eq!(config.api_token, "0123456789abcdef");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// ⛔ Пустой `download_dir` проходил: `create_dir_all(\"\")` возвращает Ok, и
+    /// файлы писались относительными путями (под systemd — в корень).
+    #[test]
+    fn empty_download_dir_is_rejected() {
+        let path = write_config("dl-empty", &format!("{CREDS}download_dir = \"\"\n"));
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("download_dir"), "{error}");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// ⛔ Ноль одновременных загрузок — не «без лимита», а застывшая очередь.
+    #[test]
+    fn zero_max_active_is_rejected() {
+        let path = write_config("active0", &format!("{CREDS}max_active_downloads = 0\n"));
+        let error = Config::load(&path).unwrap_err();
+        assert!(error.contains("max_active_downloads"), "{error}");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// ⛔ Весь 127/8 — loopback: строковое сравнение требовало ключ на 127.0.0.2.
+    #[test]
+    fn whole_loopback_range_needs_no_token() {
+        let path = write_config(
+            "loopback",
+            &format!("{CREDS}http_bind = \"127.0.0.2:5030\"\n"),
+        );
+        let config = Config::load(&path).expect("loopback без токена");
+        assert_eq!(config.http_bind, "127.0.0.2:5030");
+        std::fs::remove_file(path).ok();
+    }
 
     #[test]
     fn only_http_urls_are_accepted() {
