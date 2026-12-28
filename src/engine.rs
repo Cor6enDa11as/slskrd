@@ -4142,6 +4142,14 @@ impl Engine {
                 status: record.status,
             });
         }
+        // ⛔ Статус терминальный, но финализация ещё идёт (проверка размера и
+        // перенос файла идут после смены статуса): удалять нельзя — файл остался
+        // бы на диске без записи, а повторный заказ пошёл бы параллельно переносу.
+        if self.state.is_finalizing(id) {
+            return Ok(DeleteOutcome::Active {
+                status: record.status,
+            });
+        }
         let mut files_removed = false;
         if remove_files {
             files_removed = remove_download_dir(&self.config.download_dir, id)?;

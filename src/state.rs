@@ -130,6 +130,13 @@ pub struct PeerStats {
 /// скорость — это не ноль, а консервативная константа ниже типичного канала.
 const UNKNOWN_SPEED_BPS: f64 = 50_000.0;
 
+/// Априорный множитель для пира без истории: он не лучше проверенного.
+///
+/// ⛔ Раньше новичок получал множитель 1.0, а пир с историей — меньше единицы
+/// (штраф за провалы). То есть при равной скорости 10 успехов из 10 (≈0.92)
+/// проигрывали новичку (1.0), и автоподбор предпочитал неизвестное проверенному.
+const NEWCOMER_PRIOR: f64 = 0.5;
+
 /// Оценка пира для автоподбора/повтора: выше — лучше.
 ///
 /// Новый пир без истории оценивается по заявленной скорости (прежнее
@@ -141,18 +148,21 @@ pub fn peer_rank(stats: Option<&PeerStats>, advertised_speed_bps: u64) -> f64 {
         advertised = UNKNOWN_SPEED_BPS;
     }
     let Some(stats) = stats else {
-        return advertised;
+        return advertised * NEWCOMER_PRIOR;
     };
     if stats.banned {
         return f64::NEG_INFINITY;
     }
     let attempts = stats.succeeded.saturating_add(stats.failed);
-    let corrupt_penalty = (stats.corrupt as f64 * 0.25).min(0.75);
+    // ⛔ Штраф считался как `corrupt × 0.25` без привязки к объёму истории:
+    // 1000 успехов и 3 битых файла давали множитель 0.25, и надёжный пир
+    // проигрывал почти любому. Штраф должен быть ДОЛЕЙ битых, а не счётчиком.
+    let corrupt_share = (stats.corrupt as f64) / (attempts as f64 + 2.0);
     if attempts == 0 {
-        return advertised * (1.0 - corrupt_penalty).max(0.05);
+        return advertised * NEWCOMER_PRIOR;
     }
     let success_rate = (stats.succeeded as f64 + 1.0) / (attempts as f64 + 2.0);
-    let quality = (success_rate - corrupt_penalty).max(0.0);
+    let quality = (success_rate - corrupt_share).max(0.0);
     let history_speed = if stats.avg_speed_bps.is_finite() && stats.avg_speed_bps > 0.0 {
         stats.avg_speed_bps
     } else {
@@ -164,11 +174,8 @@ pub fn peer_rank(stats: Option<&PeerStats>, advertised_speed_bps: u64) -> f64 {
     } else {
         advertised
     };
-    if speed > 0.0 {
-        speed * quality
-    } else {
-        quality
-    }
+    // Скорость уже не ноль (см. `UNKNOWN_SPEED_BPS`): шкала одна для всех.
+    speed * quality
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,7 +247,8 @@ pub fn classify_download_error(error: Option<&str>) -> &'static str {
     let Some(text) = error.map(str::trim).filter(|text| !text.is_empty()) else {
         return "unknown";
     };
-    let lower = text.to_ascii_lowercase();
+    // ⛔ `to_ascii_lowercase` не понижает кириллицу: «ТАЙМАУТ» не совпадал.
+    let lower = text.to_lowercase();
     if lower.contains("user went offline")
         || lower.contains("went offline")
         || lower.contains("offline")
@@ -275,10 +283,14 @@ pub fn classify_download_error(error: Option<&str>) -> &'static str {
     {
         return "corrupt_file";
     }
+    // ⛔ Голое `state` ловило ИМЯ ФАЙЛА: трек «State of Mind.mp3» в тексте
+    // ошибки давал код `persistence`. Оставляем только однозначные маркеры.
     if lower.contains("durable admission")
         || lower.contains("persist")
         || lower.contains("сохран")
-        || lower.contains("state")
+        || lower.contains("state.json")
+        || lower.contains("state file")
+        || lower.contains("состояни")
     {
         return "persistence";
     }
@@ -1097,6 +1109,12 @@ impl State {
         inner.noticed.insert(id.to_owned())
     }
 
+    /// Идёт ли финализация записи (проверка файла и перенос в стейджинг).
+    pub fn is_finalizing(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.finalizing.contains(id)
+    }
+
     /// Запомнить флаг отмены живого поиска, чтобы реконнект мог его снять.
     pub fn register_live_search(&self, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
         let mut flags = self.live_cancels.lock().unwrap_or_else(|p| p.into_inner());
@@ -1131,10 +1149,13 @@ impl State {
         let mut finished: Vec<(String, u64)> = inner
             .downloads
             .iter()
-            .filter(|(_, record)| {
+            .filter(|(id, record)| {
                 // ⛔ `cancelled` — тоже терминальный. Без него отменённые
                 // записи не подрезались никогда и история росла без предела.
-                matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
+                // Запись в финализации НЕ трогаем: файл ещё проверяется и
+                // переносится, удаление оставило бы его на диске без записи.
+                !inner.finalizing.contains(*id)
+                    && matches!(record.status.as_str(), "succeeded" | "failed" | "cancelled")
             })
             .map(|(id, record)| (id.clone(), record.created_at))
             .collect();
@@ -1163,6 +1184,16 @@ impl State {
     /// запись — API по ней решает, что делать с файлами.
     pub fn forget_download(&self, id: &str) -> Option<DownloadRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // ⛔ Перед удалением фиксируем АКТУАЛЬНОЕ состояние семейства: статус
+        // меняется через `update_download_with`, который семью не нормализует, и
+        // без этого успех «B» терялся бы — повтор от «A» качал бы трек заново.
+        let family_members = normalize_retry_family(&mut inner, id)
+            .map(|(_, members)| members)
+            .unwrap_or_default();
+        let removed_was_success = inner
+            .downloads
+            .get(id)
+            .is_some_and(|record| record.status == "succeeded");
         // ⛔ Служебные множества чистим ДО раннего выхода по отсутствующей записи:
         // иначе id, чья запись уже удалена подрезкой истории, остаётся в них
         // навсегда — и через API его тоже не снять.
@@ -1174,7 +1205,26 @@ impl State {
         // и при стабильной истории набор рос всю жизнь процесса.
         inner.noticed.remove(id);
         inner.pending.retain(|(pending_id, ..)| pending_id != id);
-        inner.remove_download(id)
+        let removed = inner.remove_download(id);
+        if removed_was_success {
+            // Удаляют ИМЕННО успешную запись (и, как правило, файл): трек снова
+            // не «получен». Снимаем указатель с выживших и пересчитываем семьи —
+            // иначе метка ссылалась бы на несуществующую запись и блокировала
+            // повторную загрузку навсегда (FamilySucceeded).
+            for member in family_members.iter().filter(|member| *member != id) {
+                {
+                    if let Some(record) = inner.downloads.get_mut(member) {
+                        if let Some(family) = record.retry_family.as_mut() {
+                            if family.succeeded_id.as_deref() == Some(id) {
+                                family.succeeded_id = None;
+                            }
+                        }
+                    }
+                }
+                normalize_retry_family(&mut inner, member);
+            }
+        }
+        removed
     }
 
     pub fn downloads(&self) -> Vec<DownloadRecord> {

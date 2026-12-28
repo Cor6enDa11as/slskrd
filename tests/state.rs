@@ -42,6 +42,31 @@ fn put_and_get_a_download() {
     assert!(state.download("missing").is_none());
 }
 
+/// ⛔ Успех повтора терялся при удалении: статус меняется через
+/// `update_download_with` (семья не нормализуется), а `forget_download` удалял
+/// запись как есть — и повтор от исходной записи качал трек заново.
+#[test]
+fn deleting_the_successful_retry_allows_downloading_again() {
+    let state = State::default();
+    let mut first = record("a", "failed", 1);
+    first.user = "peer-a".to_owned();
+    state.put_download(first);
+
+    let mut second = record("b", "queued", 2);
+    second.user = "peer-b".to_owned();
+    second.retry_of = Some("a".to_owned());
+    state.put_download(second);
+    // Так статус ставит watcher: без нормализации семьи.
+    state.update_download_with("b", |row| row.status = "succeeded".to_owned());
+
+    state.forget_download("b");
+
+    assert!(
+        matches!(state.retry_family_existing("a"), Ok(None)),
+        "после удаления успешной записи трек снова можно качать"
+    );
+}
+
 /// ⛔ Разные шкалы в ранжировании: у пира с известной скоростью ранг — тысячи,
 /// у пира с неизвестной — голый `quality` ∈ [0, 1]. Надёжный пир с неизвестной
 /// скоростью проигрывал любому мусорному с заявкой. Проверяем на числах из ревью.
@@ -585,10 +610,13 @@ fn peer_reputation_records_outcomes_and_ranks_history() {
         peer_rank(snapshot.get("good"), 500_000) > peer_rank(snapshot.get("bad"), 5_000_000),
         "надёжный пир должен быть выше быстрого, но битого"
     );
+    // ⛔ Новичок оценивается той же формулой Лапласа, что и пир с историей:
+    // при нуле попыток оценка успеха = (0+1)/(0+2) = 0.5, а не 1.0. Раньше он
+    // получал множитель 1.0 и обгонял проверенного пира с 10 успехами из 10.
     assert_eq!(
         peer_rank(None, 1234),
-        1234.0,
-        "новый пир — по заявленной скорости"
+        617.0,
+        "новый пир — заявленная скорость с той же априорной оценкой 0.5"
     );
     assert!(peer_rank(snapshot.get("good"), 0) > 0.0);
 }
