@@ -762,7 +762,12 @@ if (window.matchMedia) {
 
 function applyLang() {
   document.documentElement.lang = LANG;
-  document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
+  // ⛔ Элементы с динамическим текстом (статус, «ищу…», ошибка) не переписываем:
+  // иначе смена языка посреди поиска возвращала «введите запрос» поверх ошибки.
+  // Маркер `data-dynamic` ставит note(): с этого момента элемент живёт своей жизнью.
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    if (!el.dataset.dynamic) el.textContent = t(el.dataset.i18n);
+  });
   document.querySelectorAll("[data-i18n-ph]").forEach((el) => { el.placeholder = t(el.dataset.i18nPh); });
   document.querySelectorAll("[data-i18n-title]").forEach((el) => { el.title = t(el.dataset.i18nTitle); });
   document.querySelectorAll('[data-act="lang"]').forEach((b) => {
@@ -781,6 +786,13 @@ function applyLang() {
   if (activeTab === "settings" && appRunning) loadSettings();
   renderAuthTexts();
 }
+/// Записать динамический текст в элемент, который в разметке имеет data-i18n:
+/// после первого такого текста применение языка его больше не затирает.
+function note(el, text) {
+  el.dataset.dynamic = "1";
+  el.textContent = text;
+}
+
 function setLang(next) {
   if (next !== "ru" && next !== "en") return;
   LANG = next;
@@ -794,7 +806,8 @@ function setLang(next) {
 // ключа и для первичной настройки.
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  if (opts.bearer) headers["Authorization"] = "Bearer " + opts.bearer;
+  // ⛔ Bearer-ветки здесь нет намеренно: сессия — только HttpOnly-cookie, и
+  // оставленный «на всякий случай» заголовок однажды протащил бы токен в JS.
   if (opts.body) headers["Content-Type"] = "application/json";
   const r = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
   if (!r.ok) {
@@ -813,6 +826,11 @@ async function api(path, opts = {}) {
       // даже если сервер просил 5 (или 300).
       if (typeof body.retry_after === "number") err.retry_after = body.retry_after;
     } catch (_) {}
+    // ⛔ Сервер может не класть задержку в тело, а отдать заголовком.
+    const header = Number(r.headers.get("Retry-After"));
+    if (!Number.isFinite(err.retry_after) && Number.isFinite(header)) {
+      err.retry_after = header;
+    }
     throw err;
   }
   if (r.status === 204) return null;
@@ -930,6 +948,32 @@ document.addEventListener("click", (e) => {
   else if (act === "logout") logout();
 });
 
+/// Стереть всё, что могло остаться в DOM: раскрытый API-ключ, секрет и коды
+/// TOTP, списки и набор выбора. Без этого после выхода (или протухшей сессии)
+/// секреты читаются через DevTools на уже «разлогиненной» странице.
+function clearSensitiveDom() {
+  const apikey = document.getElementById("apikey-value");
+  if (apikey) apikey.value = "";
+  const secret = document.getElementById("totp-secret");
+  if (secret) secret.textContent = "";
+  const codes = document.getElementById("totp-codes");
+  if (codes) codes.textContent = "";
+  const current = document.getElementById("totp-current");
+  if (current) current.value = "";
+  const authPassword = document.getElementById("auth-pass");
+  if (authPassword) authPassword.value = "";
+  for (const id of ["dl-rows", "search-rows", "peer-rows"]) {
+    const body = document.getElementById(id);
+    if (body) body.innerHTML = "";
+  }
+  dlPick.clear();
+  lastData = "";
+  lastStatus = null;
+  lastList = null;
+  lastUploads = null;
+  lastSearchPayload = null;
+}
+
 async function logout() {
   try {
     await api("/api/logout", { method: "POST" });
@@ -940,9 +984,8 @@ async function logout() {
     return;
   }
   appRunning = false;
-  lastStatus = null; lastList = null; lastUploads = null; lastSearchPayload = null;
+  clearSensitiveDom();
   authState = { authenticated: false };
-  authPass.value = "";
   showAuth(authState);
 }
 
@@ -1046,8 +1089,11 @@ dlRows.addEventListener("pointermove", (event) => {
   if (event.buttons === 0) releaseInteraction();
 }, { passive: true });
 
+let lastAgeMinute = -1;
+
 function renderDownloads(items) {
   const fl = dlFilter.value, text = dlText.value.trim().toLowerCase();
+  const byId = new Map(items.map((d) => [String(d.id), d]));
   const filtered = items.filter((d) =>
     (fl === "all" || d.status === fl) &&
     (!text || (String(d.remote_path) + " " + String(d.user)).toLowerCase().includes(text)));
@@ -1349,11 +1395,12 @@ function groupSearchHits(hits) {
 function renderSearchResults(payload) {
   lastSearchPayload = payload;
   const complete = payload.complete !== false;
-  searchNote.textContent =
+  note(searchNote,
     t("found", { found: payload.returned ?? 0, total: payload.total_found ?? 0 }) +
     (payload.truncated ? t("showing_best") : "") +
     (complete ? "" : t("still_searching")) +
-    t("grouped");
+    t("grouped"),
+  );
   searchBest.disabled = !(complete && (payload.returned ?? 0) > 0);
   const groups = groupSearchHits(payload.results || []);
   searchRows.innerHTML = groups.map((g) => {
@@ -1436,7 +1483,7 @@ async function runLiveSearch(query) {
     lossless_only: String(searchLoss.checked),
     free_slot_only: "false",
   });
-  searchNote.textContent = t("searching");
+  note(searchNote, t("searching"));
   searchBest.disabled = true;
   try {
     const r = await fetch("/api/searches/stream?" + params.toString(), {
@@ -1472,14 +1519,14 @@ async function runLiveSearch(query) {
         if (name === "results" || name === "done") {
           renderSearchResults(payload);
         } else if (name === "error") {
-          searchNote.textContent = t("search_failed", { err: payload.error || t("err_unknown") });
+          note(searchNote, t("search_failed", { err: payload.error || t("err_unknown") }));
           searchBest.disabled = true;
         }
       }
     }
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    searchNote.textContent = t("search_failed", { err: failText(err) });
+    note(searchNote, t("search_failed", { err: failText(err) }));
   } finally {
     if (searchAbort === controller) {
       searchAbort = null;
@@ -1613,7 +1660,7 @@ function renderUploads(items) {
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   });
   document.getElementById("uploads-empty").hidden = filtered.length > 0;
-  document.getElementById("uploads-note").textContent = t("uploads_count", { n: items.length });
+  note(document.getElementById("uploads-note"), t("uploads_count", { n: items.length }));
   const sig = filtered.map((u) => [u.username, u.filename, u.size, u.bytes_sent,
     u.status, u.queue_position, u.error || "", u.speed_bytes_per_sec || 0, LANG].join("\u0001")).join("\n");
   if (sig === uploadsLastSig) return;
@@ -1645,7 +1692,7 @@ async function loadUploads() {
     const r = await api("/api/uploads");
     renderUploads(r.uploads || []);
   } catch (err) {
-    document.getElementById("uploads-note").textContent = t("uploads_failed", { err: failText(err) });
+    note(document.getElementById("uploads-note"), t("uploads_failed", { err: failText(err) }));
   }
 }
 
@@ -1981,8 +2028,8 @@ async function tick() {
         if (!state.authenticated) { showAuth(state); return; }
         appRunning = true;
       } else {
-        meta.textContent = t("no_connection", { err: failText(e) }) +
-          (lastData ? " · " + t("stale") : "");
+        note(meta, t("no_connection", { err: failText(e) }) +
+          (lastData ? " · " + t("stale") : ""));
       }
       return;
     }
@@ -2001,14 +2048,14 @@ async function tick() {
     const upResult = results[2];
     if (upResult) {
       if (upResult.status === "fulfilled") renderUploads(upResult.value.uploads || []);
-      else document.getElementById("uploads-note").textContent = t("uploads_failed", { err: failText(upResult.reason) });
+      else note(document.getElementById("uploads-note"), t("uploads_failed", { err: failText(upResult.reason) }));
     }
   } catch (e) {
     // Сюда дожимаются только исключения вне запросов (защита рендера).
     const meta = document.getElementById("meta");
     meta.classList.add("bad");
-    meta.textContent = t("no_connection", { err: failText(e) }) +
-      (lastData ? " · " + t("stale") : "");
+    note(meta, t("no_connection", { err: failText(e) }) +
+      (lastData ? " · " + t("stale") : ""));
   } finally {
     // Цепочка вместо setInterval: следующий тик только после завершения
     // предыдущего, параллельные опросы невозможны.
