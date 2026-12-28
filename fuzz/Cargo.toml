@@ -37,6 +37,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "base32"
 path = "fuzz_targets/base32.rs"
 test = false

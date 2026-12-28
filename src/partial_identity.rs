@@ -234,21 +234,38 @@ fn read(dir: &Directory, user: &str, filename: &str) -> io::Result<Option<u64>> 
     };
     let mut bytes = Vec::new();
     file.take((MAX + 1) as u64).read_to_end(&mut bytes)?;
-    // Re-encoding with the requested full strings validates lengths, version,
-    // ownership, and absence of trailing garbage without trusting stored lengths.
+    Ok(Some(validate_manifest(user, filename, &bytes)?))
+}
+/// Проверить манифест допуска по байтам.
+///
+/// Re-encoding with the requested full strings validates lengths, version,
+/// ownership, and absence of trailing garbage without trusting stored lengths.
+/// Отдельная функция — чтобы фаззер (`fuzz/fuzz_targets/manifest.rs`) бил по
+/// тому же пути: файл манифеста может быть обрезан или испорчен.
+fn validate_manifest(user: &str, filename: &str, bytes: &[u8]) -> io::Result<u64> {
     if bytes.len() < 40 || bytes.len() > MAX {
         return Err(invalid());
     }
+    // Границы проверены выше: срез `len-40..len-32` всегда валиден.
     let size = u64::from_le_bytes(
         bytes[bytes.len() - 40..bytes.len() - 32]
             .try_into()
-            .unwrap(),
+            .map_err(|_| invalid())?,
     );
     if bytes != encode(user, filename, size)? {
         return Err(invalid());
     }
-    Ok(Some(size))
+    Ok(size)
 }
+
+/// Разбор манифеста без файловых операций: `Some(size)` — манифест подлинный.
+///
+/// Публичная обёртка для фаззера; прод-путь (`read`) вызывает ту же
+/// `validate_manifest`, так что фаззер проверяет реальный код.
+pub fn parse_manifest(user: &str, filename: &str, bytes: &[u8]) -> Option<u64> {
+    validate_manifest(user, filename, bytes).ok()
+}
+
 /// Reader used at startup; never creates or modifies anything on disk.
 pub fn durable_partial_size(
     user: &str,
