@@ -4835,9 +4835,16 @@ async fn events_stream(
                 // Отставание — не конец потока: ресивер сам перескочил хвост,
                 // следующее чтение отдаёт самую старую ещё буферизованную
                 // запись. Подписчик видит пропуск, но поток жив.
+                // ⛔ Раньше поток молча продолжал: подписчик терял события и
+                // никогда об этом не узнавал. Честнее закрыть — клиент
+                // переподключится с `Last-Event-ID` и доберёт пропущенное.
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "events stream subscriber lagged; continuing");
-                    continue;
+                    tracing::warn!(
+                        event = "events.stream_lagged",
+                        skipped,
+                        "поток отстал: закрываем, клиент переподключится"
+                    );
+                    return None;
                 }
                 // Журнал (и его sender) живёт весь процесс, так что Closed
                 // означает только остановку демона.
@@ -4998,6 +5005,18 @@ async fn v0_create_search(
         return unauthorized();
     }
     let text = request.search_text.trim().to_owned();
+    // ⛔ Лимит тела 2 МиБ позволял прислать строку поиска на мегабайт: она
+    // уходила в сеть и в каждый ответ статуса. 512 символов — с запасом.
+    if text.len() > 512 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "searchText: не длиннее 512 символов",
+                "code": "text_too_long",
+            })),
+        )
+            .into_response();
+    }
     if text.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -5076,7 +5095,24 @@ async fn v0_create_search(
             entry.finish("Completed, Cancelled", Vec::new());
             return;
         }
-        let permit = v0.search_gate.acquire().await;
+        // ⛔ Отмена проверялась только ПОСЛЕ получения пропуска: остановленный
+        // поиск ждал в очереди за всеми предыдущими и всё это время висел
+        // `InProgress`. Ждём пропуск короткими шагами и уходим по отмене.
+        let permit = loop {
+            if entry.cancelled.load(Ordering::Acquire) {
+                entry.finish("Completed, Cancelled", Vec::new());
+                return;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                v0.search_gate.acquire(),
+            )
+            .await
+            {
+                Ok(permit) => break permit,
+                Err(_) => continue,
+            }
+        };
         if entry.cancelled.load(Ordering::Acquire) {
             drop(permit);
             entry.finish("Completed, Cancelled", Vec::new());
@@ -5692,30 +5728,30 @@ async fn v0_user_directory(
         }
     }
 
-    if timed_out {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": format!(
-                    "пир {user} не отдал каталог за {:.0} с",
-                    budget.as_secs_f64()
-                ),
-                "code": "directory_timeout",
-                "retryable": true,
-            })),
-        )
-            .into_response();
-    }
-    // Ответ пришёл, но файлов в нём нет: отдаём пустой каталог (как раньше),
-    // чтобы клиент не принял «папка пуста» за ошибку сети.
+    // ⛔ Прямой ответ пира мог прийти ПУСТЫМ, а запасной `browse` — не
+    // уложиться в бюджет: проверка таймаута стояла раньше, и клиент получал
+    // 503 «не ответил» там, где папка честно пуста. Пустой ответ приоритетнее.
     if let Some(entry) = empty_direct {
         return Json(json!([slskd_directory(&entry)])).into_response();
     }
+    // Причина отказа различается: «не уложился в бюджет» и «ответил ошибкой»
+    // требуют разного поведения клиента (ждать дольше против повторить).
+    let code = if timed_out {
+        "directory_timeout"
+    } else {
+        "directory_unavailable"
+    };
     (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
-            "error": last_error.unwrap_or_else(|| "пир не отдал каталог".to_owned()),
-            "code": "directory_unavailable",
+            "error": last_error.unwrap_or_else(|| {
+                if timed_out {
+                    format!("пир не ответил за {:.0} с", budget.as_secs_f64())
+                } else {
+                    "пир не отдал каталог".to_owned()
+                }
+            }),
+            "code": code,
             "retryable": true,
         })),
     )
@@ -5805,6 +5841,14 @@ fn file_extension(name: &str) -> String {
 
 /// Общая часть батча и per-user enqueue: один `download_to` на файл, отказы
 /// собираются в `failures` (а не роняют весь запрос).
+/// Результат постановки файлов: принятые, отказы и признак того, что хотя бы
+/// один отказ — это сбой записи состояния (а не свойство пира/файла).
+struct EnqueueOutcome {
+    transfers: Vec<(String, String)>,
+    failures: Vec<serde_json::Value>,
+    persistence_failed: bool,
+}
+
 async fn enqueue_files(
     state: &ApiState,
     user: &str,
@@ -5812,18 +5856,35 @@ async fn enqueue_files(
     destination: Option<String>,
     batch_id: &str,
 ) -> (Vec<(String, String)>, Vec<serde_json::Value>) {
-    let mut transfers: Vec<(String, String)> = Vec::new();
-    let mut failures: Vec<serde_json::Value> = Vec::new();
+    let outcome = enqueue_files_with(&state.engine, user, files, destination, batch_id).await;
+    (outcome.transfers, outcome.failures)
+}
+
+/// Ядро постановки: нужен только движок, поэтому задачу можно увести в
+/// `tokio::spawn` и пережить обрыв клиентского соединения.
+async fn enqueue_files_with(
+    engine: &Arc<Engine>,
+    user: &str,
+    files: Vec<SlskdBatchFile>,
+    destination: Option<String>,
+    batch_id: &str,
+) -> EnqueueOutcome {
+    let mut outcome = EnqueueOutcome {
+        transfers: Vec::new(),
+        failures: Vec::new(),
+        persistence_failed: false,
+    };
     for file in files {
         if file.filename.trim().is_empty() {
-            failures.push(json!({
+            outcome.failures.push(json!({
                 "filename": file.filename,
                 "message": "filename is required",
+                "code": "invalid_filename",
+                "retryable": false,
             }));
             continue;
         }
-        match state
-            .engine
+        match engine
             .download_to(
                 user.to_owned(),
                 file.filename.clone(),
@@ -5833,14 +5894,31 @@ async fn enqueue_files(
             )
             .await
         {
-            Ok(id) => transfers.push((file.filename, id)),
-            Err(error) => failures.push(json!({
-                "filename": file.filename,
-                "message": error,
-            })),
+            Ok(id) => outcome.transfers.push((file.filename, id)),
+            Err(error) => {
+                // ⛔ Сбой записи состояния уезжал в `failures[]` голой строкой,
+                // и клиент получал 201 «принято» на неопределённом durable-
+                // состоянии. Такой отказ помечаем и поднимаем наружу как 503.
+                if persistence_failure(&error).is_some() {
+                    outcome.persistence_failed = true;
+                    outcome.failures.push(json!({
+                        "filename": file.filename,
+                        "message": error,
+                        "code": "persist_failed",
+                        "retryable": false,
+                    }));
+                } else {
+                    outcome.failures.push(json!({
+                        "filename": file.filename,
+                        "message": error,
+                        "code": "enqueue_failed",
+                        "retryable": true,
+                    }));
+                }
+            }
         }
     }
-    (transfers, failures)
+    outcome
 }
 
 /// `POST /api/v0/transfers/downloads/{user}` — «устаревший» в slskd маршрут,
@@ -5918,12 +5996,40 @@ async fn v0_enqueue_user(
         )
             .into_response();
     }
+    // ⛔ Работа шла прямо в теле хендлера: клиент, отвалившийся по таймауту
+    // посреди большого заказа, ронял future, `BatchGuard` снимал резерв — и
+    // повтор с тем же id принимался как новый, хотя часть передач уже стоит
+    // в движке. Задача живёт отдельно от соединения и всегда доходит до
+    // `finish_batch`.
+    let work_engine = state.engine.clone();
+    let work_v0 = state.v0.clone();
+    let work_user = user.clone();
+    let work_id = batch_id.clone();
     let mut guard = BatchGuard {
-        state: state.v0.clone(),
-        id: batch_id.clone(),
+        state: work_v0.clone(),
+        id: work_id.clone(),
         armed: true,
     };
-    let (transfers, failures) = enqueue_files(&state, &user, files, destination, &batch_id).await;
+    let outcome =
+        tokio::spawn({
+            let destination = destination.clone();
+            async move {
+                enqueue_files_with(&work_engine, &work_user, files, destination, &work_id).await
+            }
+        })
+        .await
+        .unwrap_or_else(|_| EnqueueOutcome {
+            transfers: Vec::new(),
+            failures: vec![
+                json!({"message": "заказ прерван", "code": "aborted", "retryable": true}),
+            ],
+            persistence_failed: false,
+        });
+    let EnqueueOutcome {
+        transfers,
+        failures,
+        persistence_failed,
+    } = outcome;
     if transfers.is_empty() {
         // ⛔ Ни один файл не принят: id НЕ фиксируем. Иначе клиент, повторивший
         // тот же батч после сетевой ошибки пира, получал 409 до истечения TTL,
@@ -5944,6 +6050,21 @@ async fn v0_enqueue_user(
         .iter()
         .map(|(filename, id)| json!({ "id": id, "filename": filename }))
         .collect();
+    // ⛔ Сбой записи состояния: «принято» было бы ложью. Отдаём 503 с отчётом
+    // о том, что уже создано, — повтор без сверки плодит дубли.
+    if persistence_failed {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": "состояние не сохранено",
+                "code": "persist_failed",
+                "retryable": false,
+                "enqueued": enqueued,
+                "failed": failures,
+            })),
+        )
+            .into_response();
+    }
     (
         StatusCode::CREATED,
         Json(json!({ "enqueued": enqueued, "failed": failures })),
