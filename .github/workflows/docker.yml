@@ -12,6 +12,12 @@ permissions:
   contents: read
   packages: write
 
+# ⛔ Без группы два пуша подряд шли параллельно, и `latest` доставался тому,
+# кто финишировал позже, — не самому новому коммиту.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   image:
     name: Build and push GHCR image
@@ -53,5 +59,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # ⛔ Общий scope кэша с MCP-образом: сборки двух образов вытесняли
+          # кэш друг друга.
+          cache-from: type=gha,scope=slskrd
+          cache-to: type=gha,mode=max,scope=slskrd
