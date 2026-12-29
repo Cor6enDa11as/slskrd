@@ -898,7 +898,6 @@ mod engine {
                 std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough"));
             let settings = std::sync::Arc::new(crate::api::SettingsInfo {
                 state_dir: dir.to_string_lossy().into_owned(),
-                api_key_set: true,
                 ..Default::default()
             });
             let old_key = "old-admin-key-0123456789abcdef";
