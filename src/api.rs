@@ -39,7 +39,8 @@ pub struct SettingsInfo {
     pub listen_port: u16,
     pub http_bind: String,
     pub share_dirs: usize,
-    pub api_key_set: bool,
+    // ⛔ Поля `api_key_set` здесь больше нет: это был снимок на старте, и ключ,
+    // созданный ротацией, в нём не появлялся. Источник правды — `KeyStore::configured()`.
 }
 
 /// Роль машинного ключа. `ReadOnly` — чтение и заказ загрузок; управление

@@ -264,7 +264,6 @@ async fn main() {
         listen_port: config.listen_port,
         http_bind: config.http_bind.clone(),
         share_dirs: config.share_dirs.len(),
-        api_key_set: api_token.is_some(),
     });
     let app = api::router(
         engine.clone(),
