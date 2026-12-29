@@ -63,10 +63,33 @@ impl WebhookOutbox {
         } else {
             Path::new(state_dir).join(OUTBOX_FILE)
         };
-        let entries = std::fs::read_to_string(&path)
-            .ok()
-            .map(|text| parse_outbox(&text))
-            .unwrap_or_default();
+        let mut entries = Vec::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if text.trim().is_empty() {
+                // Пустой файл — не «битый»: очередь просто ничего не накопила.
+            } else if serde_json::from_str::<Envelope>(&text).is_ok() {
+                entries = parse_outbox(&text);
+            } else {
+                // ⛔ Битый файл раньше превращался в пустую очередь, а
+                // `prune()` СРАЗУ перезаписывал его пустым конвертом: все
+                // недоставленные вебхуки терялись навсегда. Откладываем копию
+                // в сторону и говорим об этом — файл остаётся для разбора.
+                let quarantine = path.with_extension(format!("json.corrupt-{}", unix_now()));
+                match std::fs::rename(&path, &quarantine) {
+                    Ok(()) => tracing::error!(
+                        event = "webhook.outbox.corrupt",
+                        path = %quarantine.display(),
+                        "очередь вебхуков не разобралась: файл отложен, а не затёрт"
+                    ),
+                    Err(error) => tracing::error!(
+                        event = "webhook.outbox.corrupt_unmoved",
+                        path = %path.display(),
+                        %error,
+                        "очередь вебхуков не разобралась и не отложилась"
+                    ),
+                }
+            }
+        }
         let outbox = Self {
             path,
             entries: std::sync::Mutex::new(entries),
@@ -165,10 +188,25 @@ impl WebhookOutbox {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = self.path.with_extension("json.tmp");
+        // ⛔ Имя `.tmp` было одно на всех: два параллельных `persist()` (или
+        // оставшийся после жёсткого рестарта файл) писали в один и тот же
+        // временный файл. Плюс после `rename` каталог не синхронизировался —
+        // при потере питания связь каталога могла не сохраниться.
+        let tmp = self.path.with_extension(format!(
+            "json.tmp-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
         let written = std::fs::write(&tmp, &body)
             .and_then(|()| std::fs::File::open(&tmp).and_then(|file| file.sync_all()))
-            .and_then(|()| std::fs::rename(&tmp, &self.path));
+            .and_then(|()| std::fs::rename(&tmp, &self.path))
+            .and_then(|()| {
+                if let Some(parent) = self.path.parent() {
+                    std::fs::File::open(parent).and_then(|dir| dir.sync_all())
+                } else {
+                    Ok(())
+                }
+            });
         if let Err(error) = written {
             let _ = std::fs::remove_file(&tmp);
             tracing::warn!(

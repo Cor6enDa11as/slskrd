@@ -35,7 +35,14 @@ def sources() -> list[pathlib.Path]:
 def main() -> int:
     problems: list[str] = []
     total = 0
-    for path in sources():
+    # ⛔ Раньше гейт был зелёным по умолчанию: не тот cwd, пустой каталог или
+    # переименованный `src/` — ноль проверенных файлов и exit 0. «Проверять
+    # нечего» — это провал проверки, а не успех.
+    files = sources()
+    if not files:
+        print(f"check-unsafe: в {ALLOWED_DIRS} не найдено ни одного .rs — проверять нечего")
+        return 1
+    for path in files:
         lines = path.read_text(encoding="utf-8").splitlines()
         for index, line in enumerate(lines):
             if not UNSAFE_RE.search(line) or NOT_CODE_RE.search(line):

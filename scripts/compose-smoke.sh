@@ -196,10 +196,13 @@ restarts=$(docker inspect --format '{{.RestartCount}}' "$cid")
   || fail "restart: no must not restart the container, RestartCount=$restarts"
 
 logs=$(docker logs "$cid" 2>&1 || true)
-grep -q 'движок не стартовал' <<<"$logs" \
-  || fail "log does not report the engine start failure"
+# ⛔ Текст сообщения — не контракт: он может измениться или быть переведён, и
+# тогда smoke падал бы на исправном демоне. Жёстко требуем то, что от языка не
+# зависит (адрес сервера), а формулировку проверяем мягко.
 grep -q '127\.0\.0\.1:1' <<<"$logs" \
   || fail "log does not name the unreachable server (127.0.0.1:1)"
+grep -q 'движок не стартовал' <<<"$logs" \
+  || printf 'warning: engine-start message text changed; exit 3 + address still prove the path\n' >&2
 printf 'container: exit 3, restarts 0, engine start failure logged\n'
 
 # state.json is written before connect/login, so the failed start still proves
