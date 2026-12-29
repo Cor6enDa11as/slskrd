@@ -422,6 +422,41 @@ async fn healthz() -> Response {
     Json(json!({ "status": "ok" })).into_response()
 }
 
+/// ⛔ Отказы экстракторов axum (`Json`, `Query`, `Path`) отдаются простым
+/// ТЕКСТОМ, а все наши ошибки — JSON. Клиент, который делает `r.json()`,
+/// получал SyntaxError вместо причины: «Failed to parse the request body» не
+/// доезжало ни до морды, ни до slskd-совместимых клиентов. Ошибки 4xx с
+/// текстовым телом переводим в ту же JSON-форму, что и остальные.
+async fn jsonify_client_errors(response: Response) -> Response {
+    if !response.status().is_client_error() {
+        return response;
+    }
+    let is_text = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.starts_with("text/plain"))
+        .unwrap_or(false);
+    if !is_text {
+        return response;
+    }
+    let status = response.status();
+    let (mut parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+    let payload = serde_json::json!({
+        "error": if text.is_empty() { status.canonical_reason().unwrap_or("request rejected").to_owned() } else { text },
+        "code": "invalid_request",
+    });
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, axum::body::Body::from(payload.to_string()))
+}
+
 pub fn router(
     engine: Arc<Engine>,
     config_token: Option<String>,
@@ -592,6 +627,9 @@ pub fn router(
         .merge(public_api)
         .merge(protected)
         .layer(axum::middleware::from_fn(security_headers))
+        // Отказы экстракторов приходят ДО наших хендлеров, поэтому форму тела
+        // правит слой, а не каждый обработчик по отдельности.
+        .layer(axum::middleware::map_response(jsonify_client_errors))
         // ⛔ Без лимита одно тело в сотни мегабайт — это OOM демона: JSON
         // разбирается в память целиком. Лимит больше, чем любой батч загрузок.
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
