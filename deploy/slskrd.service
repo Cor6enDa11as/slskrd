@@ -11,6 +11,11 @@ EnvironmentFile=/etc/slskrd/env
 ExecStart=/usr/local/bin/slskrd /etc/slskrd/slskrd.toml
 Restart=on-failure
 RestartSec=10
+# ⛔ Код 3 — документированный фатальный отказ старта (нет сессии Soulseek,
+# неотредактированные плейсхолдеры): «выходим и не перезапускаемся».
+# Без этой строки systemd считал его обычным сбоем и крутил перезапуск каждые
+# 10 с — бесконечные логины в Soulseek и риск бана аккаунта.
+RestartPreventExitStatus=3
 
 # Guard rails, not tuning.
 #
@@ -31,6 +36,25 @@ MemoryHigh=192M
 MemoryMax=256M
 TasksMax=4096
 LimitNOFILE=65536
+
+# Изоляция: сетевой демон разбирает недоверенные данные пиров, поэтому даже
+# без выделенного пользователя он не должен получать лишних прав.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+# Пустой набор capabilities: порты 5030/2234 выше 1024, привилегии не нужны.
+CapabilityBoundingSet=
+# ⛔ User=slskrd сознательно НЕ выставлен по умолчанию: на живых установках
+# каталог загрузок принадлежит другому владельцу (например, общий с soulbeet
+# uid 10000), и смена пользователя ломает запись. Включайте осознанно:
+#   install.sh --user slskrd   (создаст пользователя и сделает chown)
+# User=slskrd
+# Group=slskrd
 
 [Install]
 WantedBy=multi-user.target

@@ -38,7 +38,11 @@ if [ -z "$BINARY" ] || [ ! -x "$BINARY" ]; then
   exit 1
 fi
 
-install -m 0755 "$BINARY" "$BIN_DEST"
+# Атомарная замена: писать поверх работающего бинарника нельзя — ETXTBSY
+# валит апгрейд на середине (а на некоторых ФС повреждает образ процесса).
+TMP_DEST="$(dirname "$BIN_DEST")/.slskrd.new.$$"
+install -m 0755 "$BINARY" "$TMP_DEST"
+mv -f "$TMP_DEST" "$BIN_DEST"
 install -d -m 0755 "$ETC_DIR" "$STATE_DIR"
 
 if [ ! -f "$ETC_DIR/slskrd.toml" ]; then
