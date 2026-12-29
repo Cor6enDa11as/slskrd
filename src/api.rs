@@ -574,6 +574,8 @@ pub fn router(
             get(v0_position),
         )
         .route("/api/v0/users/:name/status", get(v0_user_status))
+        .route("/api/v0/users/:name/browse", get(v0_user_browse))
+        .route("/api/v0/users/:name/browse/status", get(v0_browse_status))
         .route("/api/v0/users/:user/directory", post(v0_user_directory))
         .with_state(state)
         // Слой СТРОГО на защищённые /api-роуты: морда на "/" и публичные
@@ -3131,6 +3133,69 @@ fn folder_summary(entry: FolderEntry) -> serde_json::Value {
         "file_count": entry.files.len(),
         "total_bytes": entry.files.iter().map(|f| f.size).sum::<u64>(),
     })
+}
+
+/// `GET /api/v0/users/:username/browse` — весь листинг пира в форме slskd.
+///
+/// ⛔ В `docs/compat-matrix.md` стояла измеренная строка про
+/// `/api/v0/users/{name}/folders` — маршрута с таким путём в slskd НЕТ (в
+/// `UsersController` есть `browse`, `browse/status`, `directory`, `info`,
+/// `status`, `endpoint`), а 200 в таблице относился к нашему собственному
+/// `/api/users/:name/folders`. Клиент, который читает листинг по API slskd,
+/// получал 404 — здесь настоящий маршрут с настоящей формой.
+async fn v0_user_browse(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    let user = user.trim().to_owned();
+    if user.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "нужно имя пира"})),
+        )
+            .into_response();
+    }
+    if state
+        .engine
+        .state
+        .peer_stats(&user)
+        .is_some_and(|stats| stats.banned)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state.engine.browse(user).await {
+        Ok(folders) => {
+            let directories: Vec<_> = folders.iter().map(slskd_directory).collect();
+            Json(json!(directories)).into_response()
+        }
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": error,
+                "code": "browse_failed",
+                "retryable": true,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// `GET /api/v0/users/:username/browse/status` — как slskd: `404`, если
+/// просмотра сейчас нет. Прогресс не отслеживаем, поэтому 404 — честный ответ,
+/// а не «0% навсегда».
+async fn v0_browse_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(_user): Path<String>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return unauthorized();
+    }
+    StatusCode::NOT_FOUND.into_response()
 }
 
 /// `GET /api/users/:name/folders` — ВСЕ каталоги расшаренного листинга пира
