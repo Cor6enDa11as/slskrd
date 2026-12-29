@@ -76,7 +76,7 @@ Three ways, same adapter; pick the one that matches how the daemon is deployed.
 ```bash
 docker run -i --rm \
   -e SLSKRD_URL=http://127.0.0.1:5030 \
-  -e SLSKRD_API_TOKEN=*** \
+  -e SLSKRD_API_TOKEN="$(cat /var/lib/slskrd/api_token)" \
   ghcr.io/cor6enda11as/slskrd-mcp:latest
 ```
 

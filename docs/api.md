@@ -1,13 +1,17 @@
 # HTTP API reference
 
 Base URL: `http://127.0.0.1:5030` unless you changed `http_bind` (or the `https_bind`
-with TLS). Every response is JSON; errors carry `{"error": "<human text>", "code":
-"<machine code>"}`. Version: 0.12.x.
+with TLS). Errors carry `{"error": "<human text>", "code": "<machine code>"}`.
+Not every answer is JSON: `GET /metrics` is Prometheus text, the search and event
+streams are `text/event-stream`, and the `204` answers carry the status line alone —
+the body is empty there. Version: 0.12.23.
 
 Machine-readable contract: [`openapi.json`](openapi.json) — OpenAPI 3.1 for every route,
 including the slskd-compatible `/api/v0` layer. CI (`OpenAPI drift`) fails when a route in
-`src/api.rs` has no entry there or when `info.version` diverges from `Cargo.toml`, so the
-spec is never a stale document.
+`src/api.rs` has no entry there, when a `.route(` call cannot be parsed, or when
+`info.version` diverges from `Cargo.toml`. It compares **(path, method) pairs and the version
+only** — request/response *schemas* are not verified, so a body shape can still drift; the
+pair set and the version, however, cannot go stale silently.
 
 ## Authentication
 
@@ -22,10 +26,14 @@ Two kinds of credential, checked in this order:
 | --- | --- |
 | public | `GET /`, `GET /healthz`, `GET /api/session`, `POST /api/login`, `POST /api/logout` |
 | session only (403 to any key) | `POST /api/credentials`, `GET /api/apikey`, `POST /api/apikey/rotate` |
-| `read_only` key | every `GET`, plus `POST /api/searches`, `POST /api/fetch`, `POST /api/v0/searches`, `POST /api/v0/transfers/downloads/batches` |
+| `read_only` key | every `GET` except `GET /api/apikey`, plus `POST /api/searches`, `/api/fetch`, `/api/downloads`, `/api/v0/searches`, `/api/v0/transfers/downloads/batches`, `/api/v0/transfers/downloads/{user}`, `/api/users/{name}/folder-order`, `/api/v0/users/{user}/directory` |
 | administrator | everything else |
 
-A `read_only` key hitting a mutating route gets `403 forbidden_for_read_only_key`.
+A `read_only` key hitting a mutating route gets `403 forbidden_for_read_only_key` **before**
+any session check: the gate decides the role first, the handler only afterwards. So
+`POST /api/credentials` with a `read_only` key answers `forbidden_for_read_only_key`, not
+`session_required` — the session rule applies to administrator keys (and to `GET /api/apikey`,
+which the gate lets through and the handler refuses).
 When no key is configured at all (loopback development), the gate is open — that is the
 documented "local owner" mode, refused for non-loopback binds.
 
@@ -36,7 +44,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | POST | `/api/login` | `{username, password, code?}` → `204` + cookie. `code` is the TOTP step when the second factor is on; without it the answer is `401 totp_required` whatever the password is. No API-key exchange: machine keys cannot mint a session |
 | POST | `/api/logout` | `204`, clears the cookie and drops the session |
 | GET | `/api/session` | `{authenticated, username, suggested_username, default_password, totp_enabled}` |
-| POST | `/api/totp/init` | session only: `{secret, uri}` — base32 secret and `otpauth://` URI for the QR; re-inits while unconfirmed |
+| POST | `/api/totp/init` | session only: `{secret, uri}` — base32 secret and an `otpauth://` URI. The UI shows **no QR picture** (its CSP forbids external images): paste the secret into the authenticator or open the link on the phone |
 | POST | `/api/totp/confirm` | session only: `{code}` → `{ok, backup_codes}` — binds the secret and shows ten one-time codes |
 | POST | `/api/totp/disable` | session only: `{code}` → `204` — a live TOTP or backup code is required |
 | GET | `/api/settings` | version, uptime, Soulseek login (no password), dirs, ports, `api_key_set`, `machine_keys`, `default_password` |
@@ -73,7 +81,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | POST | `/api/downloads/{id}/resume` | — | back to the queue |
 | POST | `/api/downloads/{id}/priority` | `{priority: 0..9}` | higher starts earlier |
 | POST | `/api/downloads/cancel` | `{id}` or `{ids:[…]}` | cancel without the path parameter |
-| POST | `/api/downloads/delete` | `{ids:[…], files:false}` | delete records; `files:true` also removes directories |
+| POST | `/api/downloads/delete` | `{ids:[…], files?}` or `{all:true, status?, files?}` | delete records; `files` **defaults to `true` for `ids` and to `false` for `all`** — `files:true` also removes `download_dir/<id>` (v0 files under `v0_download_dir/<destination>` are NOT touched) |
 | GET | `/api/queue` | — | pending order with priorities |
 | POST | `/api/queue/reorder` | `{ids:[…]}` | full reorder inside the queue |
 
@@ -81,7 +89,7 @@ documented "local owner" mode, refused for non-loopback binds.
 
 | Method | Path | Body / query | Purpose |
 | --- | --- | --- | --- |
-| POST | `/api/searches` | `{query, lossless?, free_slot_only?, timeout_seconds?}` | blocking search |
+| POST | `/api/searches` | `{query, limit?, dedupe?, lossless_only?, free_slot_only?, timeout_seconds?}` | blocking search; `limit` (1..`MAX_SEARCH_LIMIT`) trims and ranks server-side. The answer carries `matched_after_filters` and `truncated` alongside the hits — read them instead of guessing why the list is short |
 | GET | `/api/searches/stream` | `?query=…&limit=…&dedupe=…&lossless_only=…` | SSE: `results` events then `done`; max 4 concurrent |
 | POST | `/api/fetch` | `{query, lossless?, wait_seconds?}` | search and order the best match in one call |
 | GET | `/api/users/{name}/folders` | `?folder=…` | browse a peer's shares |
@@ -172,16 +180,26 @@ spawned tasks to leak).
 
 ## Error codes
 
-`unauthorized`, `session_required`, `forbidden_for_read_only_key`, `bad_credentials`,
-`bad_current_password`, `username_required`, `password_too_short`, `login_throttled`,
-`not_found`, `unknown_id`, `duplicate_id`, `bad_request`, `invalid_priority`,
-`not_pausable`, `not_paused`, `already_paused`, `not_failed`, `cancelled`,
-`invalid_json` (a `/api/v0` body that is not JSON or does not match the schema),
-`search_failed`, `fetch_failed`, `too_many_live_searches`, `browse_failed`,
-`folder_contents_failed`, `folder_order_failed`, `no_audio_files`, `pause_failed`,
-`resume_failed`, `priority_failed`, `reorder_failed`, `transfer_failed`,
-`delete_failed`, `peer_ban_failed`, `peer_unban_failed`, `uploads_unavailable`,
-`queue_mismatch`, `persistence_failed`.
+Generated from `src/api.rs` (53 distinct values, plus the `directory_timeout` /
+`directory_unavailable` / `no_candidates` branches built from a variable):
+
+`aborted`, `already_paused`, `bad_credentials`, `bad_current_password`, `bad_request`,
+`bad_totp_code`, `batch_too_large`, `browse_failed`, `cancelled`, `credentials_required`,
+`delete_failed`, `directory_timeout`, `directory_unavailable`, `duplicate_id`,
+`enqueue_failed`, `folder_contents_failed`, `folder_order_failed`,
+`forbidden_for_read_only_key`, `internal`, `invalid_filename`, `invalid_id`, `invalid_json`,
+`invalid_priority`, `invalid_request`, `listing_failed`, `login_throttled`, `no_audio_files`,
+`no_candidates`, `not_failed`, `not_found`, `not_pausable`, `not_paused`, `password_too_short`,
+`pause_failed`, `peer_ban_failed`, `peer_unban_failed`, `persist_failed`,
+`persistence_failed`, `priority_failed`, `queue_mismatch`, `removed`, `reorder_failed`,
+`resume_failed`, `search_failed`, `session_required`, `text_too_long`,
+`too_many_live_searches`, `totp_required`, `totp_storage`, `totp_throttled`,
+`transfer_failed`, `unauthorized`, `unknown_id`, `unsupported_media_type`,
+`uploads_unavailable`, `username_required`.
+
+There is **no `fetch_failed`**: a failed fetch answers `search_failed`, `transfer_failed` or
+`no_candidates` depending on the stage. `rate_limited`, `timeout` and `daemon_unreachable` are
+**MCP adapter** codes (`mcp/src/index.ts`), not API codes — see `docs/agent-guide.md`.
 
 Statuses: `400` validation, `401` missing/bad credential, `403` role or session rule,
 `404` unknown id/user, `409` conflict, `422` malformed body, `429` throttling or search
@@ -190,7 +208,10 @@ limit, `503` retryable peer/persistence failure.
 ## Examples
 
 ```bash
-KEY=$(cat /root/.slskrd_api_token)
+# After `POST /api/apikey/rotate` the daemon writes the new key to `<state_dir>/api_token`;
+# during install it also lands in /etc/slskrd/env. /root/.slskrd_api_token is NOT a path the
+# daemon reads — it is only a convenience copy some hosts keep.
+KEY=$(cat /var/lib/slskrd/api_token 2>/dev/null || grep -o 'SLSKRD_API_TOKEN=.*' /etc/slskrd/env | cut -d= -f2)
 
 # health, status
 curl -s localhost:5030/healthz

@@ -48,7 +48,7 @@ configured download root, exactly as a v0 client expects.
 
 ## Status after the 0.12.0 run (updated 2026-12-29, slskrd 0.12.18)
 
-The run above is a snapshot of **0.12.0**. Four of the gaps it found are closed; the table is
+The run above is a snapshot of **0.12.0**. Five of the gaps it found are closed; the table is
 kept as-is on purpose, because a compatibility log that gets silently rewritten is worthless.
 
 | Gap from the run | Today | Where |
@@ -56,9 +56,9 @@ kept as-is on purpose, because a compatibility log that gets silently rewritten 
 | `POST /api/v0/transfers/downloads/{user}` → 405 | **201**, per-user enqueue works |  |
 | `GET .../downloads/{user}` returned a bare array | `{username, directories:[…]}` | `v0_user_downloads` |
 | `files[].filename` carried the full path | file name only; the client joins it with the directory | `slskd_user_file` |
-| `GET /api/v0/searches` and `?includeResponses=True` absent | both present (query name is case-sensitive on purpose: `includeResponses`) | `v0_searches` |
+| `GET /api/v0/searches` and `?includeResponses=True` absent | both present; the name is **not** case-sensitive — serde aliases accept `includeResponses`, `includeresponses` and the value `True`/`true`/`1`/`yes`/`on` | `v0_searches` |
 | Browse went through our own `/api/users/{name}/folders` | `GET /api/v0/users/{username}/browse` added — slskd's own route, slskd's own `Directory[]` shape | `v0_user_browse` |
-| — | `POST .../downloads/{user}` answers `201 {enqueued, failed}`, as slskd does. Divergence: slskd throttles this route to one concurrent request with `429`; we do not throttle | `v0_enqueue_user` |
+| — | `POST .../downloads/{user}` answers `201 {enqueued, failed}`, as slskd does. Divergence: slskd throttles this route (two concurrent requests, `429` beyond that — PR #1504); we do not throttle | `v0_enqueue_user` |
 
 Still open, deliberately: `PUT /api/v0/shares` (managed-slskd mode only) and the chat/rooms
 part of the API — see the summary at the bottom of this file.
@@ -76,24 +76,24 @@ self.api_url + "/transfers/downloads/" + quote(username)    # body: {"files": [{
 ```
 
 `soularr.py` line 599: `enqueue = slskd.transfers.enqueue(username=username, files=files)`.
-`slskrd` exposes that path for `GET` only, so the call answers `405 Method Not Allowed`
-(verified by hand: `curl -X POST …/api/v0/transfers/downloads/nobody` → **405**). A consumer
-has two options: switch to `POST /api/v0/transfers/downloads/batches` (what this run used to
-finish the downloads) or rewrite the request — a shim did exactly that for this matrix, which
-is why the enqueue row above is split in two.
 
-Fix path: implement the per-user POST as a thin adapter over the existing batch enqueue (one
-batch id per request, `destination` from the body or the configured default). Until then,
-"drop-in for soularr" is **not** true — only "soularr works after a one-line rewrite".
+**On 0.12.0 this path answered `405 Method Not Allowed`** (verified by hand:
+`curl -X POST …/api/v0/transfers/downloads/nobody` → **405**), so the run had to go through
+`POST /api/v0/transfers/downloads/batches` with a one-line shim — which is why the enqueue row
+above is split in two. **Closed in 0.12.1**: the per-user POST is a thin adapter over the batch
+enqueue and answers `201 {enqueued, failed}`; Run 3 below enqueues natively.
+
+The text that follows is the state of 0.12.0 and is kept verbatim as a log.
 
 ### Response shapes of the per-user listing — needs a spec check
 
 The same client also had to adapt two shapes of `GET /api/v0/transfers/downloads/{user}`:
-`slskd_api` expects one object (`{username, directories}`) while `slskrd` answers with a list
-of groups, and it reads a file's state from `status.state` while `slskrd` sends `state`.
-Both adaptations were small enough to make the run work, but they were written by the harness,
-not verified against slskd's own OpenAPI — so treat them as **suspected** mismatches until
-compared with the real spec (`slskd/docs/openapi`), and fix together with the 405 above.
+`slskd_api` expects one object (`{username, directories}`) while 0.12.0 answered with a list of
+groups, and it reads a file's state from `status.state` while 0.12.0 sent `state`.
+
+**Both were settled against `slskd_api`'s own types, not guessed:** the object shape follows
+`slskd_api/apis/_types.py` (`UserRootDir`, `UserData`), and the `state` field keeps slskd's
+`State` string in the same key. The listing now answers `{username, directories:[…]}` (0.12.2).
 
 
 ## How the run was made

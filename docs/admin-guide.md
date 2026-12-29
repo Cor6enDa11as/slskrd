@@ -38,8 +38,10 @@ ceiling instead of taking the machine down.
 | `LimitNOFILE` | 65536 | one descriptor per peer connection, with head room |
 
 Raise `TasksMax` and `LimitNOFILE` if you run many parallel transfers on a busy share. In
-Docker the same guard rails are `mem_limit`, `memswap_limit` and `pids_limit` (see
-`examples/compose.yaml`). Current values are exposed for monitoring as `slskrd_threads` and
+Docker the memory ceiling maps to `mem_limit`/`memswap_limit` and the thread floor to
+`pids_limit` (see `examples/compose.yaml`) — but `LimitNOFILE` has **no** compose equivalent:
+the container inherits the host's default. On a share with thousands of queued connections
+raise it on the daemon side (`ulimits.nofile` is not set by the example). Current values are exposed for monitoring as `slskrd_threads` and
 `slskrd_rss_bytes` in `GET /api/metrics`.
 
 ## Web sign-in
@@ -62,8 +64,11 @@ database.
 ```bash
 sudo slskrd reset-password /etc/slskrd/slskrd.toml
 # prints: Новый пароль веб-морды: <32 hex characters>
-sudo systemctl restart slskrd
 ```
+
+**No restart.** The daemon re-reads `web_auth.json` on the next login, live sessions die with
+the reset, and a pending TOTP is removed (`tests/http_lifecycle.rs::reset_takes_effect_without_restart`,
+`reset_kills_live_sessions`).
 
 The command reads only `state_dir` from the TOML, writes a one-time argon2id hash for
 `admin` and prints the password **once** to stdout (never to the journal). Sign in with it
@@ -115,8 +120,10 @@ Client sends the key as `X-API-Key: <key>` or `Authorization: Bearer <key>`.
 `read_only` may:
 
 - `GET` anything (status, stats, diagnostics, downloads, peers, settings, `/api/v0` reads);
-- `POST /api/searches`, `POST /api/fetch`, `POST /api/v0/searches`,
-  `POST /api/v0/transfers/downloads/batches`.
+- `POST /api/searches`, `/api/fetch`, `/api/downloads`, `/api/v0/searches`,
+  `/api/v0/transfers/downloads/batches`, `/api/v0/transfers/downloads/{user}`,
+  `/api/users/{name}/folder-order` and `/api/v0/users/{user}/directory` — i.e. reading a peer's
+  listing and ordering a file or a folder is what "read and order" means for this role.
 
 `read_only` may **not** delete files, cancel/retry/pause downloads, reorder the queue, ban
 peers, or touch credentials/keys — those answer `403 forbidden_for_read_only_key`.
@@ -138,6 +145,9 @@ they use the new key. Browsers are unaffected (cookie session).
 
 `POST /api/credentials`, `GET /api/apikey` and `POST /api/apikey/rotate` are
 **session-only**: they answer `403 session_required` to every key, administrator included.
+Order matters: the gate decides the role **before** the handler, so a `read_only` key on such a
+route gets `403 forbidden_for_read_only_key`, while an administrator key gets
+`session_required` — the session rule is what stops a leaked admin key here.
 A leaked key cannot take over the web admin account.
 
 ## HTTPS
@@ -157,7 +167,18 @@ https_key  = "/etc/slskrd/tls/privkey.pem"
 
 The PEM files are read at startup; `https_bind` without `https_cert`/`https_key` is a
 config validation error (exit code 2), and unreadable PEM files exit with code 7 — never a
-silent fallback to HTTP. Both listeners run side by
+silent fallback to HTTP.
+
+Exit codes, all of them from `src/main.rs`:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | clean exit (`reset-password` succeeded, or a one-shot subcommand finished) |
+| 2 | configuration refused: bad TOML, non-loopback bind without a key, default `admin/admin` on an exposed bind |
+| 3 | engine could not start (no Soulseek session, placeholders not edited) — the unit does **not** restart on it |
+| 4 | `http_bind` could not be taken (address in use or permission) |
+| 6 | `reset-password` failed, or the rotated-token file is unreadable at startup |
+| 7 | `https_bind` trouble: unreadable PEM material or the TLS listener could not be bound | Both listeners run side by
 side — plain HTTP on `http_bind`, TLS on `https_bind`; there is no automatic redirect, so
 bind HTTP to loopback if you want HTTPS only.
 
@@ -219,7 +240,9 @@ deliveries and per-endpoint counters are in `GET /api/webhooks`; Prometheus seri
 | Settings view | `…/api/settings` | paths, ports, `api_key_set`, `machine_keys`, `default_password` |
 | Logs | `journalctl -u slskrd -n 200` | JSON events: `web_auth.*`, `api_key.rotated`, engine search/transfer events |
 
-`/api/*` requires a key or a session cookie; `/healthz` and `/` do not.
+`/api/*` requires a key or a session cookie; four routes are public on purpose and need
+neither: `/`, `/healthz`, `GET /api/session`, `POST /api/login` and `POST /api/logout` (the
+last two are how the cookie is obtained and dropped).
 
 ### Common errors
 

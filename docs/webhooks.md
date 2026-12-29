@@ -6,7 +6,8 @@ have to poll at all — one HTTP POST per outcome instead of a loop.
 
 ## When an event fires
 
-Exactly once per terminal outcome, for every configured endpoint:
+At least once per terminal outcome, for every configured endpoint — the queue retries until an
+endpoint accepts the event, so a receiver that answers slowly can see the same `id` twice:
 
 | `status` | Meaning |
 | --- | --- |
@@ -32,7 +33,7 @@ Intermediate states (`queued`, `running`, `paused`) do not fire events.
   "remote_path": "music\\Artist\\Album\\01 Track.flac",
   "bytes_downloaded": 34117244,
   "size": 34117244,
-  "local_path": "/var/lib/slskrd/downloads/01 Track.flac",
+  "local_path": "/var/lib/slskrd/downloads/<download id>/01 Track.flac",
   "error": null,
   "timestamp": 1767000000
 }
