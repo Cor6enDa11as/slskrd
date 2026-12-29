@@ -3,6 +3,20 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.20
+
+- `minimumPeerUploadSpeed` never reached the speed filter: the field had no camelCase alias, so
+  the threshold was silently ignored — the fix that claimed to honour it was dead on the wire.
+- `searchTimeout` is capped at 60 s and a panicking search task now finishes as
+  `Completed, Errored` instead of staying `Running` forever (one permit, 64 such records, and
+  every search answers 429 until a restart).
+- Client-supplied search and batch ids are validated (≤128, `[A-Za-z0-9._-]`): an id of almost a
+  megabyte was cloned into every response and persisted in every history record.
+- `DELETE .../transfers/downloads/{user}/{id}?remove=true` cancels a paused transfer and reports a
+  persistence failure as 503 instead of answering 204 over a live record.
+- Directory listing runs in `spawn_blocking` and stops at 5000 entries; `/api/events` clamps
+  `limit` to 1000.
+
 ## 0.12.19
 
 - `GET /api/v0/users/{username}/browse` and `/api/users/{name}/folders` used the admin
