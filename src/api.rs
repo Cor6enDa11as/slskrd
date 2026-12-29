@@ -102,6 +102,16 @@ impl KeyStore {
 
     /// Устанавливает основной ключ. Ошибка (отравленный lock) не должна
     /// выглядеть как успешная ротация.
+    /// Снять основной ключ (откат неудачной ротации, когда ключа до неё не было).
+    fn clear_primary(&self) -> Result<(), String> {
+        let mut token = self
+            .primary
+            .write()
+            .map_err(|_| "api key lock poisoned".to_owned())?;
+        *token = None;
+        Ok(())
+    }
+
     fn set_primary(&self, key: String) -> Result<(), String> {
         let mut token = self
             .primary
@@ -477,11 +487,23 @@ pub fn router(
     // конфига; здесь только разбор.
     let mut extra = Vec::new();
     for (name, entry) in &api_keys {
+        // ⛔ Пустой ключ из конфига превращался в «пароль пустой строкой»:
+        // `X-Api-Key:` без значения совпадал с ним и получал роль записи.
+        // Основной ключ пустоту отфильтровывал, дополнительные — нет.
+        if entry.key.trim().is_empty() {
+            tracing::error!(
+                event = "api_key.rejected_empty",
+                key = %name,
+                "ключ не загружен: пустое значение"
+            );
+            continue;
+        }
         let role = match entry.role_or_default() {
             "administrator" => ApiRole::Administrator,
             _ => ApiRole::ReadOnly,
         };
         let mut nets = Vec::new();
+        let mut bad_cidr = false;
         for part in entry
             .cidr
             .split(',')
@@ -490,13 +512,27 @@ pub fn router(
         {
             match part.parse::<IpNet>() {
                 Ok(net) => nets.push(net),
-                Err(error) => tracing::warn!(
-                    event = "api_key.bad_cidr",
-                    key = %name,
-                    cidr = %part,
-                    error = %error
-                ),
+                Err(error) => {
+                    bad_cidr = true;
+                    tracing::warn!(
+                        event = "api_key.bad_cidr",
+                        key = %name,
+                        cidr = %part,
+                        error = %error
+                    );
+                }
             }
+        }
+        // ⛔ Неразобранный CIDR раньше просто пропускался, а пустой список сетей
+        // означает «отовсюду»: опечатка в конфиге расширяла доступ ключа вместо
+        // сужения. Теперь такой ключ не грузится вовсе — отказ в сторону запрета.
+        if bad_cidr {
+            tracing::error!(
+                event = "api_key.rejected_bad_cidr",
+                key = %name,
+                "ключ не загружен: CIDR не разобран"
+            );
+            continue;
         }
         extra.push(ApiKey {
             key: entry.key.trim().to_owned(),
@@ -651,6 +687,9 @@ fn presented_secret(headers: &HeaderMap) -> Option<&str> {
                 .get("x-api-key")
                 .and_then(|value| value.to_str().ok())
         })
+        // Пустой заголовок — не предъявленный секрет: иначе `X-Api-Key:`
+        // совпадал с пустым ключом из конфига.
+        .filter(|value| !value.is_empty())
 }
 
 /// Что разрешено ключу с ролью `read_only`: чтение и заказ загрузок. Всё
@@ -682,6 +721,12 @@ fn readonly_allows(method: &Method, path: &str) -> bool {
                 || path
                     .strip_prefix("/api/users/")
                     .is_some_and(|rest| rest.ends_with("/folder-order"))
+                // ⛔ Чтение каталога пира через v0 — это ЧТЕНИЕ, но маршрут
+                // POST: роль read_only получала 403 там, где v1-GET разрешён,
+                // и slskd-клиент не мог открыть папку перед заказом.
+                || path
+                    .strip_prefix("/api/v0/users/")
+                    .is_some_and(|rest| rest.ends_with("/directory"))
         }
         _ => false,
     }
@@ -823,6 +868,40 @@ pub(crate) struct WebLoginRequest {
     code: String,
 }
 
+/// argon2id — намеренно дорогая проверка: десятки миллисекунд CPU и мегабайты
+/// памяти на каждый пароль. Вызванная прямо в async-хендлере, она занимает
+/// поток рантайма, и на слабом хосте встают ВСЕ запросы и SSE — включая
+/// анонимный `/api/login`, который доступен без ключа.
+///
+/// Работа уходит в blocking-пул, но с семафором: без него десяток параллельных
+/// входов съедает память воркеров и делает отказ обслуживания сам по себе.
+static PASSWORD_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+fn internal_error() -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error": "внутренняя ошибка", "code": "internal"})),
+    )
+        .into_response()
+}
+
+async fn password_work<T, F>(work: F) -> Result<T, Response>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = PASSWORD_CHECKS
+        .acquire()
+        .await
+        .map_err(|_| internal_error())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| internal_error())
+}
+
 /// Состояние входа для UI: авторизован ли этот браузер и каким логином.
 async fn web_session(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     let authenticated = session_cookie_ok(&state.web, &headers);
@@ -865,12 +944,19 @@ async fn change_credentials(
         return forbidden_session_only();
     }
     let keep = session_cookie_id(&state.web, &headers);
-    match state.web.change_credentials(
-        &body.current_password,
-        &body.username,
-        &body.password,
-        keep.as_deref(),
-    ) {
+    let web = state.web.clone();
+    let current = body.current_password.clone();
+    let username = body.username.clone();
+    let password = body.password.clone();
+    let outcome = match password_work(move || {
+        web.change_credentials(&current, &username, &password, keep.as_deref())
+    })
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
+    match outcome {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(CredentialsError::BadCurrent) => (
             StatusCode::UNAUTHORIZED,
@@ -918,29 +1004,49 @@ async fn get_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Respo
 /// Перегенерация API-ключа: новый 32-символьный токен пишется в
 /// `<state_dir>/api_token` (0600) и действует сразу; старый умирает. Soulbeet и
 /// MCP после этого нужно обновить — им вернётся 401.
+/// ⛔ Две одновременные ротации (двойной клик, две вкладки) перекрещивались:
+/// диск получал один ключ, память — другой, и после рестарта оживал ключ,
+/// которого клиент не видел. Ротация целиком — под одним замком.
+static ROTATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn rotate_api_key(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
+    let _rotation = ROTATE_LOCK.lock().await;
     let key = uuid::Uuid::new_v4().simple().to_string();
     let path = std::path::Path::new(&state.settings.state_dir).join("api_token");
-    if let Err(error) = crate::webauth::write_private_file(&path, &key) {
-        tracing::error!(event = "api_key.persist_failed", error = %error);
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": "не удалось сохранить ключ",
-                "code": "persist_failed",
-            })),
-        )
-            .into_response();
-    }
+    // ⛔ Диск и память менялись по очереди: при отказе ВТОРОГО шага они
+    // расходились (на диске новый ключ, в памяти старый — и после рестарта
+    // оживал никакой). Сначала память, потом диск, при отказе — откат памяти.
+    let previous = state.keys.snapshot_primary();
     if let Err(error) = state.keys.set_primary(key.clone()) {
         tracing::error!(event = "api_key.memory_swap_failed", error = %error);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
-                "error": "ключ записан на диск, но не применён — перезапустите демон",
+                "error": "не удалось применить ключ",
+                "code": "persist_failed",
+            })),
+        )
+            .into_response();
+    }
+    if let Err(error) = crate::webauth::write_private_file(&path, &key) {
+        tracing::error!(event = "api_key.persist_failed", error = %error);
+        // Память уже переключена — возвращаем прежний ключ, иначе старые клиенты
+        // отвалятся, а новый ключ нигде не сохранён и умрёт с рестартом.
+        match previous {
+            Some(old) => {
+                let _ = state.keys.set_primary(old);
+            }
+            None => {
+                let _ = state.keys.clear_primary();
+            }
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "не удалось сохранить ключ — прежний оставлен в силе",
                 "code": "persist_failed",
             })),
         )
@@ -977,7 +1083,9 @@ async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         "listen_port": state.settings.listen_port,
         "http_bind": state.settings.http_bind,
         "share_dirs": state.settings.share_dirs,
-        "api_key_set": state.settings.api_key_set,
+        // ⛔ Снимок настроек делается на старте: ключ, созданный ротацией,
+        // в нём не появлялся, и «Настройки» показывали «ключа нет».
+        "api_key_set": state.keys.configured(),
         "machine_keys": state.keys.extra_count(),
     }))
     .into_response()
@@ -985,7 +1093,11 @@ async fn api_settings(State(state): State<ApiState>, headers: HeaderMap) -> Resp
 
 async fn web_login(
     State(state): State<ApiState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    // ⛔ Обязательный `ConnectInfo` ломал весь вход там, где роутер собран без
+    // `into_make_service_with_connect_info` (тесты, нестандартный адаптер):
+    // экстрактор отвечал ошибкой вместо JSON-ответа. Здесь адрес нужен только
+    // для счётчика попыток, поэтому он необязателен.
+    peer: Option<ConnectInfo<SocketAddr>>,
     secure: Option<axum::Extension<SecureTransport>>,
     _headers: HeaderMap,
     Json(body): Json<WebLoginRequest>,
@@ -993,12 +1105,16 @@ async fn web_login(
     // Вход — только по паролю. Обмена API-ключа на сессию нет: иначе утечка
     // администраторского ключа давала бы cookie, проходящую session-only
     // проверки (смена кредов, показ/ротация ключа).
-    let session = state.web.login(
-        Some(peer.ip()),
-        &body.username,
-        &body.password,
-        Some(&body.code),
-    );
+    let ip = peer.map(|ConnectInfo(peer)| peer.ip());
+    let web = state.web.clone();
+    let username = body.username.clone();
+    let password = body.password.clone();
+    let code = body.code.clone();
+    let session =
+        match password_work(move || web.login(ip, &username, &password, Some(&code))).await {
+            Ok(result) => result,
+            Err(response) => return response,
+        };
     match session {
         Ok(id) => session_created(id.as_str(), secure.is_some()),
         Err(LoginError::TooManyAttempts(seconds)) => (
@@ -1134,7 +1250,7 @@ async fn totp_init(
 /// Резервные коды показываются здесь и ОДИН раз (на диске — argon2id-хеши).
 async fn totp_confirm(
     State(state): State<ApiState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(body): Json<TotpCodeRequest>,
 ) -> Response {
@@ -1142,16 +1258,24 @@ async fn totp_confirm(
         return forbidden_session_only();
     }
     // Перебор кода считается тем же счётчиком и паузой, что перебор пароля.
-    if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
+    let ip = peer.map(|ConnectInfo(peer)| peer.ip());
+    if let Some(seconds) = state.web.totp_blocked_for(ip) {
         return totp_throttled(seconds);
     }
     let keep = session_cookie_id(&state.web, &headers);
-    match state
-        .web
-        .confirm_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
+    let web = state.web.clone();
+    let code = body.code.clone();
+    let outcome = match password_work(move || {
+        web.confirm_totp(&code, crate::webauth::now_seconds(), keep.as_deref())
+    })
+    .await
     {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
+    match outcome {
         Ok(codes) => {
-            state.web.totp_succeeded(Some(peer.ip()));
+            state.web.totp_succeeded(ip);
             Json(json!({"ok": true, "backup_codes": codes})).into_response()
         }
         Err(TotpError::CredentialsRequired) => (
@@ -1169,7 +1293,7 @@ async fn totp_confirm(
             totp_conflict("секрет не выдан: начните включение", "totp_not_enabled")
         }
         Err(TotpError::BadCode) => {
-            state.web.totp_failed(Some(peer.ip()));
+            state.web.totp_failed(ip);
             totp_bad_code()
         }
         Err(TotpError::BadPassword) => totp_bad_current_password(),
@@ -1181,23 +1305,31 @@ async fn totp_confirm(
 /// (TOTP или резервный): одной украденной cookie снятие 2FA недоступно.
 async fn totp_disable(
     State(state): State<ApiState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(body): Json<TotpCodeRequest>,
 ) -> Response {
     if !session_only(&state, &headers) {
         return forbidden_session_only();
     }
-    if let Some(seconds) = state.web.totp_blocked_for(Some(peer.ip())) {
+    let ip = peer.map(|ConnectInfo(peer)| peer.ip());
+    if let Some(seconds) = state.web.totp_blocked_for(ip) {
         return totp_throttled(seconds);
     }
     let keep = session_cookie_id(&state.web, &headers);
-    match state
-        .web
-        .disable_totp(&body.code, crate::webauth::now_seconds(), keep.as_deref())
+    let web = state.web.clone();
+    let code = body.code.clone();
+    let outcome = match password_work(move || {
+        web.disable_totp(&code, crate::webauth::now_seconds(), keep.as_deref())
+    })
+    .await
     {
+        Ok(outcome) => outcome,
+        Err(response) => return response,
+    };
+    match outcome {
         Ok(()) => {
-            state.web.totp_succeeded(Some(peer.ip()));
+            state.web.totp_succeeded(ip);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(TotpError::CredentialsRequired) => (
@@ -1214,7 +1346,7 @@ async fn totp_disable(
         ),
         Err(TotpError::NotEnabled) => totp_conflict("второй фактор не включён", "totp_not_enabled"),
         Err(TotpError::BadCode) => {
-            state.web.totp_failed(Some(peer.ip()));
+            state.web.totp_failed(ip);
             totp_bad_code()
         }
         Err(TotpError::BadPassword) => totp_bad_current_password(),
@@ -1248,7 +1380,16 @@ async fn token_gate(
     next: Next,
 ) -> Response {
     if !keys.configured() {
-        // Loopback без ключей: поведение как раньше — открыто локальному владельцу.
+        // ⛔ Комментарий обещал «открыто локальному владельцу», но адрес никто
+        // не проверял: контейнер с `http_bind = 0.0.0.0` и без токена отдавал
+        // весь API в сеть. Конфиг такой bind отвергает, но вторая линия должна
+        // держаться сама. Неизвестный адрес (тесты, нестандартный адаптер) не
+        // наказываем — иначе ломается подключение роутера без ConnectInfo.
+        if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
+            if !peer.ip().is_loopback() {
+                return unauthorized();
+            }
+        }
         return next.run(req).await;
     }
     let peer = req
@@ -1313,10 +1454,13 @@ async fn security_headers(req: Request, next: Next) -> Response {
     headers.insert("x-frame-options", "DENY".parse().unwrap());
     headers.insert("x-content-type-options", "nosniff".parse().unwrap());
     headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+    // ⛔ `/api/totp/*` отдаёт секрет и резервные коды — это тот же класс, что
+    // пароль и ключ: без явного `no-store` ответ мог осесть в кэше прокси.
     if path.starts_with("/api/session")
         || path.starts_with("/api/login")
         || path.starts_with("/api/credentials")
         || path.starts_with("/api/apikey")
+        || path.starts_with("/api/totp")
     {
         headers.insert(
             axum::http::header::CACHE_CONTROL,
@@ -1420,6 +1564,24 @@ async fn uploads_cancel(
 }
 
 /// `GET /api/metrics` — минимальный Prometheus text экспозишн без зависимостей.
+/// Экранирование значения метки Prometheus: `\`, `"` и перевод строки.
+///
+/// ⛔ `tool` приходит из счётчиков MCP, `reason` — из кода ошибки: кавычка или
+/// перевод строки в них ломает exposition-формат, и скрапер отвергает ВЕСЬ
+/// ответ, а не одну серию.
+fn prometheus_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response {
     if !authorized(&state, &headers) {
         return unauthorized();
@@ -1499,6 +1661,7 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
         text.push_str("# TYPE slskrd_mcp_tool_calls_total counter\n");
         text.push_str("# TYPE slskrd_mcp_tool_errors_total counter\n");
         for (tool, total, errors, _last) in calls {
+            let tool = prometheus_label(&tool);
             text.push_str(&format!(
                 "slskrd_mcp_tool_calls_total{{tool=\"{tool}\"}} {total}\n"
             ));
@@ -1512,25 +1675,27 @@ async fn metrics(State(state): State<ApiState>, headers: HeaderMap) -> Response 
     // держит `&mut text`, а после блока MCP с прямыми push_str оно уже не
     // компилируется (двойное заимствование).
     let (webhook_deliveries, webhook_failures) = state.engine.state.webhooks.counters();
-    text.push_str("# TYPE slskrd_webhook_deliveries_total gauge\n");
+    text.push_str("# TYPE slskrd_webhook_deliveries_total counter\n");
     text.push_str(&format!(
         "slskrd_webhook_deliveries_total {webhook_deliveries}\n"
     ));
-    text.push_str("# TYPE slskrd_webhook_failures_total gauge\n");
+    text.push_str("# TYPE slskrd_webhook_failures_total counter\n");
     text.push_str(&format!(
         "slskrd_webhook_failures_total {webhook_failures}\n"
     ));
     text.push_str("# TYPE slskrd_downloads_by_status gauge\n");
     for (status, n) in counts {
         text.push_str(&format!(
-            "slskrd_downloads_by_status{{status=\"{status}\"}} {n}\n"
+            "slskrd_downloads_by_status{{status=\"{}\"}} {n}\n",
+            prometheus_label(&status)
         ));
     }
     if let Some(failures) = diagnostics["downloads"]["failures_by_code"].as_object() {
         text.push_str("# TYPE slskrd_download_failures_total counter\n");
         for (reason, n) in failures {
             text.push_str(&format!(
-                "slskrd_download_failures_total{{reason=\"{reason}\"}} {}\n",
+                "slskrd_download_failures_total{{reason=\"{}\"}} {}\n",
+                prometheus_label(reason),
                 n.as_u64().unwrap_or(0)
             ));
         }
@@ -1770,6 +1935,7 @@ async fn delete_downloads_batch(
     let mut missing = Vec::new();
     let mut failed = Vec::new();
     let mut files_removed = 0usize;
+    let mut persistence_failed = false;
     for id in &ids {
         match state.engine.delete(id, files).await {
             Ok(engine::DeleteOutcome::Deleted {
@@ -1786,14 +1952,21 @@ async fn delete_downloads_batch(
             }
             Ok(engine::DeleteOutcome::Missing) => missing.push(id.clone()),
             Err(error) => {
-                if let Some(response) = persistence_failure(&error) {
-                    return response;
+                // ⛔ Раньше отказ записи на диск обрывал цикл общим 503, и клиент
+                // не узнавал, что первые N записей уже удалены вместе с файлами.
+                // Теперь состояние сохранения помечается в ОТЧЁТЕ, а цикл идёт до
+                // конца: «сколько сделано» важнее «всё или ничего» — откатить
+                // удалённые файлы всё равно нельзя.
+                if persistence_failure(&error).is_some() {
+                    persistence_failed = true;
                 }
+                failed.push(json!({"id": id, "error": error}));
                 failed.push(json!({"id": id, "error": error}));
             }
         }
     }
     Json(json!({
+        "persistence_failed": persistence_failed,
         "deleted": deleted,
         "files_removed": files_removed,
         "skipped_active": skipped,
@@ -1852,16 +2025,32 @@ async fn cancel_active(state: &ApiState, id: &str) -> Response {
             // ⛔ Движок отвечает `Ok` и на гонку с финалом («отмена, когда
             // файл уже готов»), поэтому исход подтверждаем ПО СОСТОЯНИЮ после
             // команды, а не по её успешности. Найдено ревью Qwen.
-            let status = state
-                .engine
-                .state
-                .download(id)
-                .map(|record| record.status)
-                .unwrap_or_else(|| "unknown".to_owned());
-            let cancelled = status == "cancelled";
+            let Some(status) = state.engine.state.download(id).map(|record| record.status) else {
+                // ⛔ `state: "unknown"` + `outcome: "already_finished"` с кодом 200
+                // говорили клиенту «всё хорошо» про запись, которой нет.
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "error": "запись не найдена",
+                        "cancelled": id,
+                        "code": "not_found",
+                        "retryable": false,
+                    })),
+                )
+                    .into_response();
+            };
+            // ⛔ Исход «всё, кроме cancelled, — уже завершено» врал про идущую
+            // загрузку: команда принята, но статус ещё не сменился (переход
+            // асинхронный), и клиент получал 200 «already_finished» вместо
+            // «отмена запрошена». Терминальные статусы перечислены явно.
+            let outcome = match status.as_str() {
+                "cancelled" => "cancelled",
+                "succeeded" | "failed" => "already_finished",
+                _ => "cancel_requested",
+            };
             Json(json!({
                 "cancelled": id,
-                "outcome": if cancelled { "cancelled" } else { "already_finished" },
+                "outcome": outcome,
                 "state": status,
                 "retryable": false,
             }))
@@ -1949,8 +2138,15 @@ async fn add_download(
             // ревью MCP-обвязки. Вердикт определяет сам движок по тексту
             // причины — ровно потому, что типизированной причины у него нет.
             let (code, retryable) = classify_download_error(&error);
+            // ⛔ «Кандидатов нет» — постоянный отказ: код 503 с `retryable:false`
+            // клиенты, которые смотрят только на код, повторяли бесконечно.
+            let status = if code == "no_candidates" {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             (
-                StatusCode::SERVICE_UNAVAILABLE,
+                status,
                 Json(json!({ "error": error, "code": code, "retryable": retryable })),
             )
                 .into_response()
@@ -2116,7 +2312,10 @@ fn format_search_response(
     // группами равных ключей: ранжируем группу и берём лучшего.
     let mut sorted = hits;
     if dedupe {
-        sorted.sort_by_key(|a| track_key(&a.path));
+        // ⛔ `sort_by_key` пересчитывает ключ на каждом сравнении: нормализация
+        // пути (разбор имени, регистр) шла O(n log n) раз. Кэшированный вариант
+        // считает её один раз на элемент.
+        sorted.sort_by_cached_key(|a| track_key(&a.path));
     }
     let mut groups: Vec<Vec<SearchHit>> = Vec::new();
     if dedupe {
@@ -3393,6 +3592,36 @@ pub(crate) fn folder_order_response(user: String, order: FolderOrder) -> Respons
         "next": "/api/downloads",
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod review_part1_tests {
+    use super::*;
+
+    /// ⛔ `tool` и `reason` подставлялись в метку как есть: кавычка или перевод
+    /// строки ломают exposition-формат, и Prometheus отвергает ВЕСЬ ответ.
+    #[test]
+    fn prometheus_labels_are_escaped() {
+        assert_eq!(prometheus_label("plain"), "plain");
+        assert_eq!(prometheus_label(r#"a"b"#), r#"a\"b"#);
+        assert_eq!(prometheus_label(r"a\b"), r"a\\b");
+        assert_eq!(prometheus_label("a\nb"), r"a\nb");
+    }
+
+    /// ⛔ Роль `read_only` не могла открыть каталог пира через v0: маршрут POST,
+    /// и таблица разрешений его не знала — 403 там, где v1-GET разрешён.
+    #[test]
+    fn readonly_may_read_peer_directory_through_v0() {
+        assert!(readonly_allows(
+            &Method::POST,
+            "/api/v0/users/someone/directory"
+        ));
+        assert!(!readonly_allows(&Method::POST, "/api/v0/users/someone/ban"));
+        assert!(!readonly_allows(
+            &Method::POST,
+            "/api/v0/transfers/downloads/all/completed"
+        ));
+    }
 }
 
 #[cfg(test)]
