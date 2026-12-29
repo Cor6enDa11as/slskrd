@@ -1306,6 +1306,13 @@ impl State {
     /// Учитывает вызов MCP-инструмента. Имя уже провалидировано API.
     pub fn record_mcp_call(&self, tool: &str, ok: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        // ⛔ Алфавит имени ограничен, но число РАЗНЫХ имён — нет: 62^64 ключей
+        // раздували `state.json` и память. Потолок как у реестра батчей:
+        // новый инструмент при заполненной карте не учитывается.
+        const MAX_MCP_TOOLS: usize = 256;
+        if !inner.mcp_calls.contains_key(tool) && inner.mcp_calls.len() >= MAX_MCP_TOOLS {
+            return;
+        }
         let entry = inner.mcp_calls.entry(tool.to_owned()).or_default();
         entry.calls = entry.calls.saturating_add(1);
         if !ok {

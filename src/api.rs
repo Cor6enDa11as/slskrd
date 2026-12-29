@@ -2238,15 +2238,19 @@ fn quality_rank(hit: &SearchHit) -> (u8, u64) {
 /// Отсортировать подряд идущую группу одного трека по качеству.
 /// Держать `Vec` — вставка дешёвая: групп в ответе на порядок меньше, чем строк.
 fn rank_dedupe_group(group: &mut Vec<SearchHit>, peers: &BTreeMap<String, PeerStats>) {
-    group.sort_by(|a, b| {
-        quality_rank(b)
-            .cmp(&quality_rank(a))
-            .then(b.free_slot.cmp(&a.free_slot))
-            .then(
-                peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
-                    .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
-            )
+    // ⛔ `quality_rank` зовёт `is_lossless` по пути — в компараторе это разбор
+    // имени O(n log n) раз. Считаем ключ один раз на элемент.
+    let mut keyed: Vec<((u8, u64), SearchHit)> = group
+        .drain(..)
+        .map(|hit| (quality_rank(&hit), hit))
+        .collect();
+    keyed.sort_by(|a, b| {
+        b.0.cmp(&a.0).then(b.1.free_slot.cmp(&a.1.free_slot)).then(
+            peer_rank(peers.get(&b.1.user), b.1.speed.unwrap_or(0))
+                .total_cmp(&peer_rank(peers.get(&a.1.user), a.1.speed.unwrap_or(0))),
+        )
     });
+    group.extend(keyed.into_iter().map(|(_, hit)| hit));
 }
 
 async fn search(
@@ -2461,7 +2465,13 @@ async fn stream_search(
         )
             .into_response();
     }
-    let timeout = query.timeout_seconds.map(std::time::Duration::from_secs);
+    // ⛔ `timeout_seconds` брался как есть: `10^18` делал дедлайн недостижимым,
+    // и слот живого поиска (их лимит) оставался занят, пока клиент держал
+    // соединение — остальные получали 429. Потолок в 10 минут, как у slskd
+    // по умолчанию для поиска.
+    let timeout = query
+        .timeout_seconds
+        .map(|seconds| std::time::Duration::from_secs(seconds.min(600)));
     match state.engine.start_live_search(query.query.clone(), timeout) {
         Ok(live) => {
             let params = query.params();
@@ -2947,8 +2957,16 @@ async fn retry_download(
             } else {
                 ("retry_failed", true)
             };
+            // ⛔ 409 значит «конфликт с текущим состоянием», а сюда попадали и
+            // транспортные отказы движка с `retryable: true`. Клиент, который
+            // смотрит на статус, получал противоречивый сигнал.
+            let status = if retryable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            };
             (
-                StatusCode::CONFLICT,
+                status,
                 Json(json!({ "error": error, "code": code, "retryable": retryable })),
             )
                 .into_response()
@@ -3428,7 +3446,12 @@ fn folder_summary(entry: FolderEntry) -> serde_json::Value {
     json!({
         "name": entry.name,
         "file_count": entry.files.len(),
-        "total_bytes": entry.files.iter().map(|f| f.size).sum::<u64>(),
+        // ⛔ Размеры объявляет пир: два файла по 2^63 давали переполнение —
+        // паника в debug-сборке на внешнем входе.
+        "total_bytes": entry
+            .files
+            .iter()
+            .fold(0u64, |acc, file| acc.saturating_add(file.size)),
     })
 }
 
@@ -3620,11 +3643,18 @@ pub(crate) async fn user_folder_order(
     }
     match state.engine.download_folder(user.clone(), folder).await {
         Ok(order) => folder_order_response(user, order),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"error": error, "code": "folder_order_failed", "retryable": true})),
-        )
-            .into_response(),
+        Err(error) => {
+            // ⛔ Сбой записи состояния — не «повтори»: повтор создаёт дубли
+            // загрузок при неопределённом durable-состоянии.
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": error, "code": "folder_order_failed", "retryable": true})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -3646,13 +3676,36 @@ pub(crate) fn folder_order_response(user: String, order: FolderOrder) -> Respons
     // и НЕ folder_order_failed: это неповторяемый исход, повтор тем же
     // запросом снова даст нули. Раньше уезжал 200 с ok:false без кода, а
     // MCP обещал folder_order_failed (ревью Qwen/Gemini/ChatGPT).
-    if ordered == 0 && already_active == 0 {
+    // ⛔ Условие было «оба нуля»: пир, отказавший по ВСЕМ файлам (failed ==
+    // audio_files), получал 400 `no_audio_files` с `retryable: false`, и агент
+    // навсегда отказывался от папки, хотя повтор через минуту мог сработать.
+    // «Нет аудио» и «всё отказало» — разные исходы.
+    if ordered == 0 && already_active == 0 && audio_files == 0 {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": format!("в папке «{folder}» нет аудиофайлов — заказывать нечего"),
                 "code": "no_audio_files",
                 "retryable": false,
+                "user": user,
+                "folder": folder,
+                "total_files": total_files,
+                "audio_files": audio_files,
+                "failed": failed,
+                "last_error": last_error,
+            })),
+        )
+            .into_response();
+    }
+    // ⛔ Аудио есть, но ни одна передача не встала: это ПОВТОРИМЫЙ отказ (пир
+    // отказал, сеть моргнула), а не «папка пуста». Отдельный код и 503.
+    if ordered == 0 && already_active == 0 && audio_files > 0 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "error": format!("пир не принял ни одного файла из «{folder}»"),
+                "code": "folder_order_failed",
+                "retryable": true,
                 "user": user,
                 "folder": folder,
                 "total_files": total_files,
@@ -3775,10 +3828,19 @@ mod folder_order_response_tests {
     use super::*;
 
     fn order(ordered: usize, already_active: usize, failed: usize) -> FolderOrder {
+        order_with_audio(ordered, already_active, failed, 2)
+    }
+
+    fn order_with_audio(
+        ordered: usize,
+        already_active: usize,
+        failed: usize,
+        audio_files: usize,
+    ) -> FolderOrder {
         FolderOrder {
             folder: "music\\\\Korn".into(),
             total_files: 4,
-            audio_files: 2,
+            audio_files,
             ordered,
             already_active,
             failed,
@@ -3794,17 +3856,29 @@ mod folder_order_response_tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// Раньше эта ветка возвращала 200 с ok:false и без кода, а MCP обещал
-    /// folder_order_failed — агент крутил «retryable» повтор, которому помощи
-    /// нет (ревью Qwen/Gemini/ChatGPT). Теперь — неповторяемый 400 с кодом.
+    /// Папка без аудио — постоянный отказ: повтора не будет.
     #[tokio::test]
-    async fn no_started_downloads_is_non_retryable_no_audio_files() {
-        let response = folder_order_response("peer".into(), order(0, 0, 0));
+    async fn empty_folder_is_non_retryable_no_audio_files() {
+        let response = folder_order_response("peer".into(), order_with_audio(0, 0, 0, 0));
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = body(response).await;
         assert_eq!(body["code"], "no_audio_files");
         assert_eq!(body["retryable"], false);
-        assert_eq!(body["audio_files"], 2, "папка была, аудио в ней не было");
+    }
+
+    /// ⛔ Здесь была ошибка, закреплённая тестом: папка С аудио, по которому пир
+    /// отказал всем файлам, классифицировалась как «нет аудиофайлов» с
+    /// `retryable: false` — агент навсегда отказывался от папки, хотя повтор
+    /// через минуту мог сработать. Теперь это повторимый 503.
+    #[tokio::test]
+    async fn all_files_refused_is_retryable_folder_order_failed() {
+        let response = folder_order_response("peer".into(), order(0, 0, 2));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = body(response).await;
+        assert_eq!(body["code"], "folder_order_failed");
+        assert_eq!(body["retryable"], true);
+        assert_eq!(body["audio_files"], 2);
+        assert_eq!(body["failed"], 2);
     }
 
     /// Частичный успех не изменился: созданные — ok:true, переиспользованные
