@@ -182,6 +182,7 @@ async function api<T = Json>(
 async function streamSearch(path: string, timeoutMs = SEARCH_CALL_TIMEOUT_MS): Promise<Json> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
     const headers = new Headers();
     if (TOKEN) headers.set("Authorization", `Bearer ${TOKEN}`);
@@ -203,7 +204,7 @@ async function streamSearch(path: string, timeoutMs = SEARCH_CALL_TIMEOUT_MS): P
       });
     }
     if (!response.body) throw new Error("поток SSE не поддерживается");
-    const reader = response.body.getReader();
+    reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
     let updates = 0;
@@ -233,16 +234,28 @@ async function streamSearch(path: string, timeoutMs = SEARCH_CALL_TIMEOUT_MS): P
       const { value, done } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
+      // ⛔ CRLF — легальное окончание блока по SSE-спеке, а искали ровно
+      // «\n\n»: посредник, нормализующий переводы строк, превращал живой поиск
+      // в вечное ожидание до таймаута. Нормализуем перед разбором.
+      buf = buf.replace(/\r\n/g, "\n");
       let idx;
       while ((idx = buf.indexOf("\n\n")) >= 0) {
         consume(buf.slice(0, idx));
         buf = buf.slice(idx + 2);
+        // Событие `done` — конец работы: держать соединение дальше (keep-alive,
+        // комментарии-пинги) незачем, иначе успешный поиск «падал по таймауту».
+        if (finalBody) break;
       }
+      if (finalBody) break;
     }
     if (!finalBody) throw new Error("SSE-поток завершился без события done");
     return { ...finalBody, updates };
   } finally {
     clearTimeout(timer);
+    // ⛔ На выходе по ошибке поток оставался открытым: сокет и задача поиска
+    // в демоне переживали отказ, и каждый повтор агента добавлял ещё один.
+    await reader?.cancel().catch(() => {});
+    controller.abort();
   }
 }
 
@@ -317,11 +330,34 @@ function failure(error: unknown) {
     ...(e.detail ?? {}),
     ...(hint ? { hint } : {}),
   });
-  return { content: [{ type: "text" as const, text }], isError: true };
+  return {
+    content: [{ type: "text" as const, text: clampJson(JSON.parse(text), false) }],
+    isError: true,
+  };
+}
+
+/// Потолок ответа инструмента.
+///
+/// ⛔ Контракт 4 («ответ ограничен») не был реализован вовсе: `limit: 5000`
+/// — легальный аргумент, и 5000 строк с атрибутами уезжали в контекст агента
+/// целиком, а `detail` ошибки spread-ился без предела. 48 КБ — примерно 12k
+/// токенов: дальше агент уже не читает, а платит.
+const MAX_RESPONSE_BYTES = 48_000;
+
+function clampJson(payload: unknown, ok: boolean): string {
+  const text = JSON.stringify(payload);
+  if (Buffer.byteLength(text, "utf8") <= MAX_RESPONSE_BYTES) return text;
+  return JSON.stringify({
+    ok,
+    truncated: true,
+    bytes: Buffer.byteLength(text, "utf8"),
+    hint: "ответ обрезан: сузьте запрос (limit/query) или читайте по одному id",
+    preview: text.slice(0, MAX_RESPONSE_BYTES - 512),
+  });
 }
 
 function success(payload: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+  return { content: [{ type: "text" as const, text: clampJson(payload, true) }] };
 }
 
 const server = new McpServer({ name: "slskrd-mcp", version: pkg.version });
@@ -333,11 +369,14 @@ const server = new McpServer({ name: "slskrd-mcp", version: pkg.version });
 function noteCall(tool: string, ok: boolean): void {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
+  // ⛔ Единственный вызов без таймаута: молчащий демон оставлял запрос
+  // навсегда, и сервер не выходил после закрытия stdin.
   void fetch(`${BASE}/api/mcp/calls`, {
     method: "POST",
     headers,
     body: JSON.stringify({ tool, ok }),
     keepalive: true,
+    signal: AbortSignal.timeout(3000),
   }).catch(() => {});
 }
 
@@ -346,8 +385,23 @@ function noteCall(tool: string, ok: boolean): void {
 // Поверхность инструментов: `core` — восемь для обычного агентского цикла,
 // `all` — весь набор (по умолчанию, как было). Разрушающие инструменты можно
 // выключить отдельно: SLSKRD_MCP_ALLOW_DESTRUCTIVE=0.
-const surface = (process.env.SLSKRD_MCP_SURFACE ?? "all").toLowerCase();
-const allowDestructive = (process.env.SLSKRD_MCP_ALLOW_DESTRUCTIVE ?? "1") !== "0";
+// ⛔ Опечатка в `SLSKRD_MCP_SURFACE` молча включала полную поверхность, а
+// `ALLOW_DESTRUCTIVE=false` её НЕ выключал (сравнение было только с "0"):
+// оператор ставил защиту и не получал её.
+const RAW_SURFACE = (process.env.SLSKRD_MCP_SURFACE ?? "all").trim().toLowerCase();
+const surface = RAW_SURFACE === "core" ? "core" : "all";
+if (RAW_SURFACE !== "all" && RAW_SURFACE !== "core") {
+  console.error(`slskrd-mcp: неизвестное SLSKRD_MCP_SURFACE="${RAW_SURFACE}", используется all`);
+}
+
+const FALSY = new Set(["0", "false", "no", "off"]);
+const RAW_DESTRUCTIVE = (process.env.SLSKRD_MCP_ALLOW_DESTRUCTIVE ?? "1").trim().toLowerCase();
+const allowDestructive = !FALSY.has(RAW_DESTRUCTIVE);
+if (RAW_DESTRUCTIVE !== "1" && !FALSY.has(RAW_DESTRUCTIVE) && RAW_DESTRUCTIVE !== "true") {
+  console.error(
+    `slskrd-mcp: неизвестное SLSKRD_MCP_ALLOW_DESTRUCTIVE="${RAW_DESTRUCTIVE}", разрушающие инструменты включены`,
+  );
+}
 function toolAllowed(name: string): boolean {
   if (surface === "core" && !registry.core.includes(name)) return false;
   if (!allowDestructive && registry.destructive.includes(name)) return false;
@@ -838,12 +892,16 @@ server.registerTool(
         Math.min(timeout_seconds ?? DEFAULT_WAIT_TIMEOUT_S, MAX_WAIT_TIMEOUT_S) * 1000;
       const intervalMs = Math.max(poll_interval_ms ?? DEFAULT_POLL_INTERVAL_MS, 500);
       const startedAt = Date.now();
+      let transient = 0;
 
       /** Один снимок: запрошенные записи в порядке `wanted`. */
       const snapshot = async () => {
         // Демон отдаёт историю страницей (limit ≤ 10_000): маленькая страница
         // потеряла бы старый id, и ожидание молча висело бы до таймаута.
-        const body = (await api(`/api/downloads?limit=${ACTIVE_SCAN_LIMIT}`)) as {
+        // Бюджет вызова зажимаем остатком ожидания: иначе один снимок на
+        // медленном демоне съедал весь заявленный таймаут.
+        const left = Math.max(1000, timeoutMs - (Date.now() - startedAt));
+        const body = (await api(`/api/downloads?limit=${ACTIVE_SCAN_LIMIT}`, {}, left)) as {
           downloads?: Json[];
         };
         const byId = new Map<string, Json>();
@@ -869,11 +927,18 @@ server.registerTool(
       // висела до самого таймаута (300 с, максимум 900). Ошибка, видимая в
       // первом же снимке, должна закрывать вызов сразу.
       if (downloads.every((row) => row.state === "not_found")) {
-        throw Object.assign(new Error("download ids not found — check the id (or the record was deleted)"), {
-          code: "not_found",
-          retryable: false,
-          detail: { downloads },
-        });
+        // ⛔ Один снимок не доказывает отсутствие: при истории больше окна
+        // (`limit=10_000`) или при гонке с только что созданной записью живой
+        // id объявлялся удалённым. Перепроверяем через интервал.
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+        downloads = await snapshot();
+        if (downloads.every((row) => row.state === "not_found")) {
+          throw Object.assign(new Error("download ids not found — check the id (or the record was deleted)"), {
+            code: "not_found",
+            retryable: false,
+            detail: { downloads },
+          });
+        }
       }
       // Неизвестный id в батче не должен блокировать ожидание остальных:
       // окончание — терминальное состояние ИЛИ `not_found`.
@@ -886,7 +951,16 @@ server.registerTool(
         if (remaining <= 0) break;
         await new Promise((resolve) => setTimeout(resolve, Math.min(intervalMs, remaining)));
         if (Date.now() - startedAt >= timeoutMs) break;
-        downloads = await snapshot();
+        // ⛔ Любой транзиентный сбой одного опроса (рестарт демона, ECONNRESET)
+        // выбрасывал весь инструмент — прогресс ожидания терялся. Терпим
+        // несколько подряд в пределах бюджета, как и обещает описание.
+        try {
+          downloads = await snapshot();
+          transient = 0;
+        } catch (pollError) {
+          transient += 1;
+          if (transient > 3) throw pollError;
+        }
       }
       const missing = downloads.filter((row) => row.state === "not_found").map((row) => row.id);
       const completed = downloads.every((row) => isTerminalState(row.state));
@@ -1259,8 +1333,11 @@ server.registerTool(
       "Queued/running transfers are never deleted: cancel them first with slskrd_cancel. " +
       "Irreversible — a deleted record cannot be retried or polled afterwards.",
     inputSchema: {
+      // ⛔ Пустая строка проходила схему: `DELETE /api/downloads/` с пустым
+      // сегментом — это путь СПИСКА, а не записи. Для разрушающего вызова
+      // такая опечатка недопустима.
       ids: z
-        .array(z.string())
+        .array(z.string().trim().min(1))
         .optional()
         .describe("Download ids to delete (from slskrd_downloads)"),
       all: z.boolean().optional().describe("Delete every finished record"),
