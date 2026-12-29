@@ -3232,6 +3232,114 @@
           }
         }
       }
+    },
+    "/api/v0/users/{name}/browse": {
+      "get": {
+        "operationId": "get_api_v0_users_name_browse",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: весь листинг пира",
+        "description": "Массив каталогов в форме slskd `Directory` (`name`, `fileCount`, `files`). `404` для забаненного пира, `503` если пир не ответил (`retryable`).",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Каталоги пира",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Directory"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "description": "Пир не отдал листинг",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    },
+                    "code": {
+                      "type": "string"
+                    },
+                    "retryable": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v0/users/{name}/browse/status": {
+      "get": {
+        "operationId": "get_api_v0_users_name_browse_status",
+        "tags": [
+          "v0"
+        ],
+        "summary": "slskd: прогресс просмотра пира",
+        "description": "Как в slskd: `404`, если просмотр сейчас не идёт. Прогресс не отслеживается.",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Имя пира"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Прогресс в процентах",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        }
+      }
     }
   },
   "components": {

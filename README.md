@@ -38,8 +38,9 @@ Unix only.
   of the directory); unfinished downloads return to the queue via a peer/path/size manifest
   rather than by file name, and downloads continue **from the byte offset** they reached.
   Verified against a real `SIGKILL`.
-- **slskd-compatible `/api/v0` — 58 paths / 68 operations**, held in place by an
-  `OpenAPI drift` CI gate. Asynchronous searches and responses, idempotent batches,
+- **slskd-compatible `/api/v0` — 19 paths / 24 operations** (the daemon as a whole serves
+  60 paths / 70 operations), held in place by an `OpenAPI drift` CI gate. The count is the
+  surface actually implemented, not the size of slskd's own API. Asynchronous searches and responses, idempotent batches,
   transfers, queue position, presence, event log.
 - **Event log and live stream.** `GET /api/v0/events` serves a paged log (`offset`/`limit`,
   `X-Total-Count`); `GET /api/events/stream` pushes the same events as SSE.

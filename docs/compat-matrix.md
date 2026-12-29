@@ -18,7 +18,7 @@ proxy on `127.0.0.1:5031` recorded every request the client made.
 | soularr | read results | `GET /api/v0/searches/{id}/responses` | **200**, list of responses: **84 responses / 816 files** |
 | soularr | drop the search | `DELETE /api/v0/searches/{id}` | **204** |
 | soularr | peer presence | `GET /api/v0/users/{name}/status` | **200**, `{"presence":"Away"}` |
-| soularr | browse a peer | `GET /api/v0/users/{name}/folders` | **200**, 10 files in the album folder |
+| soularr | browse a peer | `GET /api/users/{name}/folders` (our own route) | **200**, 10 files in the album folder |
 | soularr | **enqueue files (native route)** | `POST /api/v0/transfers/downloads/{user}` | ❌ **405 Method Not Allowed** |
 | soularr | enqueue files (batch route) | `POST /api/v0/transfers/downloads/batches` | **201**, body `{batch, failures}`, 10 transfers |
 | soularr | poll transfers | `GET /api/v0/transfers/downloads` | **200**, 46 groups; `batchId`, `state`, `size` all present |
@@ -46,7 +46,24 @@ succeeded   8282410 B  …/compat-test/Bola/Soup/07 - Pendulus.mp3
 Staging was honoured: files landed under the requested destination `compat-test/…` inside the
 configured download root, exactly as a v0 client expects.
 
-## Gaps
+## Status after the 0.12.0 run (updated 2026-12-29, slskrd 0.12.18)
+
+The run above is a snapshot of **0.12.0**. Four of the gaps it found are closed; the table is
+kept as-is on purpose, because a compatibility log that gets silently rewritten is worthless.
+
+| Gap from the run | Today | Where |
+| --- | --- | --- |
+| `POST /api/v0/transfers/downloads/{user}` → 405 | **201**, per-user enqueue works |  |
+| `GET .../downloads/{user}` returned a bare array | `{username, directories:[…]}` | `v0_user_downloads` |
+| `files[].filename` carried the full path | file name only; the client joins it with the directory | `slskd_user_file` |
+| `GET /api/v0/searches` and `?includeResponses=True` absent | both present (query name is case-sensitive on purpose: `includeResponses`) | `v0_searches` |
+| Browse went through our own `/api/users/{name}/folders` | `GET /api/v0/users/{username}/browse` added — slskd's own route, slskd's own `Directory[]` shape | `v0_user_browse` |
+| — | `POST .../downloads/{user}` answers `201 {enqueued, failed}`, as slskd does. Divergence: slskd throttles this route to one concurrent request with `429`; we do not throttle | `v0_enqueue_user` |
+
+Still open, deliberately: `PUT /api/v0/shares` (managed-slskd mode only) and the chat/rooms
+part of the API — see the summary at the bottom of this file.
+
+## Gaps (as measured on 0.12.0)
 
 ### `POST /api/v0/transfers/downloads/{username}` is not implemented (405)
 
