@@ -3,6 +3,21 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.21
+
+- A batch order now survives the client disconnecting mid-way: the work runs in its own task and
+  always reaches `finish_batch`, so retrying the same id gets `409` instead of starting a second
+  copy of transfers that already exist.
+- A persistence failure inside a batch answers `503 persist_failed` with the report of what was
+  created, instead of `201`; per-file failures carry `code`/`retryable` instead of a bare string.
+- A cancelled `POST /api/v0/searches` leaves the permit queue immediately instead of staying
+  `InProgress` behind every pending search.
+- The event stream closes on subscriber lag (the client reconnects with `Last-Event-ID`) rather
+  than silently skipping records.
+- An empty direct directory listing outranks the browse timeout: a genuinely empty folder is no
+  longer reported as `directory_timeout`.
+- `searchText` is capped at 512 characters.
+
 ## 0.12.20
 
 - `minimumPeerUploadSpeed` never reached the speed filter: the field had no camelCase alias, so
