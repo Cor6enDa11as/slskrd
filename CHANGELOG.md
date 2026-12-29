@@ -3,6 +3,57 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.18
+
+The first pass of an independent review over the whole HTTP layer (`src/api.rs`, 6.9k lines, three
+packages, three reviewers each). Two authentication holes and a compatibility regression were
+among the findings.
+
+**Security**
+
+- An empty key in `[api_keys.*]` was accepted as a valid key: `X-Api-Key:` with no value matched
+  it. Such keys are no longer loaded, and an empty header is not a presented secret.
+- A CIDR that failed to parse silently widened access: unparseable parts were skipped and an
+  empty network list means "from anywhere". The key is now rejected instead.
+- The no-keys mode (loopback convenience) did not check the peer address; requests from outside
+  are refused now.
+- Webhook URLs leak their channel secret (Discord/Slack) to a `read_only` key; the secret part is
+  masked unless the caller has full access.
+- `text/plain` was parsed as JSON by the v0 extractor, so a cross-site simple request could post
+  commands; `application/json` is required now (415 otherwise).
+- argon2 ran on the runtime thread: parallel logins (the endpoint is unauthenticated) blocked the
+  whole HTTP layer. Moved to `spawn_blocking` behind a semaphore; also for credential and TOTP
+  changes.
+- Key rotation wrote the file and swapped memory as two unrelated steps, so a failure left disk
+  and memory disagreeing. It is serialised and rolled back now.
+- `/api/totp/*` answered without `no-store`.
+
+**Compatibility (`/api/v0`)**
+
+- `GET /api/v0/users/{username}/browse` was missing entirely; it now returns slskd's
+  `UserRootDir` object (`directories`, `directoryCount`, `lockedDirectories`,
+  `lockedDirectoryCount`) — a bare array would break `slskd_api.users.browse()`.
+- `loggedIn`/`isConnected`/`isLoggedIn` were hardcoded `true`; they follow the session state
+  now, `isAdmin` follows the key role, and the reported version is the v0 one.
+- Batch ids older than the TTL still answered `409 batch_exists`; the TTL is applied first.
+- `minUploadSpeed` filtered after the 20k file cap, so slow peers answering first could crowd
+  out every fast one.
+- `folder-order` reported "no audio files" for a folder where the peer refused every file; that
+  is a retryable `503 folder_order_failed` now.
+- Search timeouts and `/api/fetch` waits are clamped (600 s) instead of accepting `u64::MAX`.
+
+**Correctness**
+
+- Batch delete kept failing whole requests on a single persistence error; the report is now
+  partial and carries `persistence_failed`.
+- `fetch` and `retry` classified every failure as permanent; both use the shared classifier now.
+- Peers in the ban list were still reachable through the v1 folder routes.
+- `esc()` in the UI escapes the apostrophe, deferred row updates are applied on release, TOTP
+  backup codes survive a reload, and a rotated API key is no longer erased by the settings load.
+- Prometheus label values are escaped; `_total` series are declared `counter`.
+- The `isComplete` assertion in the v0 contract test no longer assumes a search is still running
+  when the POST returns (it can finish first).
+
 ## 0.12.17
 
 **Web interface**
