@@ -25,6 +25,11 @@ permissions:
   contents: write
   packages: write
 
+# Та же группа, что у release.yml: оба пишут в релиз одного тега.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   image:
     name: Build and push MCP image
@@ -35,16 +40,16 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.6.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.11.0
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
@@ -58,7 +63,7 @@ jobs:
           npm prune --omit=dev
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -66,7 +71,7 @@ jobs:
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.8.0
         with:
           images: ghcr.io/cor6enda11as/slskrd-mcp
           tags: |
@@ -78,7 +83,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
 
       - name: Build and push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.18.0
         with:
           context: mcp
           platforms: linux/amd64,linux/arm64
@@ -99,17 +104,19 @@ jobs:
       id-token: write
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
 
       # OIDC trusted publishing требует npm >= 11.5.1; Node 22 приносит 10.x.
       # Обновляем всегда — даже когда публикуем по токену.
       - name: Update npm for OIDC publishing
-        run: npm install -g npm@latest && npm --version
+        # ⛔ `npm@latest` — исполняемый код с registry прямо в джобе с
+        # id-token: write. Версия зафиксирована: OIDC требует >= 11.5.1.
+        run: npm install -g npm@11.6.0 && npm --version
 
       # ⛔ Версия ставится ДО сборки: она вшивается в бандл (serverInfo), и
       # сборка после `npm version` оставляла в клиенте версию с прошлого раза.
@@ -142,23 +149,31 @@ jobs:
         working-directory: mcp
         run: npm pack
 
+      - name: Write tarball checksum
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: mcp
+        run: sha256sum slskrd-mcp-*.tgz > slskrd-mcp.tgz.sha256 && cat slskrd-mcp.tgz.sha256
+
       - name: Attach tarball to the release (after pack)
         # ⛔ Без guard'а ручной прогон с `publish_npm=true` создавал релиз с
         # именем ветки и без ассетов.
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.4.1
         with:
           tag_name: ${{ github.ref_name }}
           files: |
             mcp/slskrd-mcp-*.tgz
-          fail_on_unmatched_files: false
+            mcp/slskrd-mcp.tgz.sha256
+          fail_on_unmatched_files: true
 
       # .npmrc не пишем в setup-node: при OIDC токена быть не должно, иначе
       # npm уходит в токен-путь. Токен добавляем вручную и только когда он есть
       # и тест OIDC не запрошен.
       - name: Configure npm auth
         env:
-          TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
+          # ⛔ Fallback `|| secrets.MCP` мог подставить токен ДРУГОГО
+          # назначения в .npmrc и отправить его в registry.
+          TOKEN: ${{ secrets.NPM_TOKEN }}
           OIDC_ONLY: ${{ inputs.oidc_only }}
         run: |
           NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
