@@ -51,6 +51,13 @@ const SEARCH_CALL_TIMEOUT_MS = Math.max(
  * (`SEARCH_WINDOW_S`) + до трёх кандидатов по 15 с ожидания старта передачи.
  * При заводских 15 с выходит 60 — прежняя константа. */
 const WORST_CASE_PICK_SECONDS = SEARCH_WINDOW_S + 45;
+
+/// Потолок одного HTTP-вызова адаптера.
+///
+/// ⛔ Встроенный `fetch` (undici) обрывает ожидание заголовков на 300 с:
+/// бюджет, который его превышал, превращал долгий `slskrd_fetch` в ложное
+/// «демон недоступен» и терял выданный id. 240 с оставляют запас.
+const MAX_SINGLE_CALL_MS = 240_000;
 /** Сколько кандидатов отдавать, если агент не просил иначе. */
 const DEFAULT_SEARCH_LIMIT = 10;
 /** Потолок демона: `MAX_SEARCH_LIMIT` в его коде. */
@@ -260,6 +267,17 @@ async function streamSearch(path: string, timeoutMs = SEARCH_CALL_TIMEOUT_MS): P
 }
 
 /** Сетевые причины отказа соединения, которые `undici` кладёт в `error.cause.code`. */
+/** Имя пира: `encodeURIComponent` не кодирует точки, а разбор URL схлопывает
+ * `.` и `..` — `user: ".."` уводил запрос на другой путь. */
+const peerName = () =>
+  z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => value !== "." && value !== "..", {
+      message: "имя пира не может быть '.' или '..'",
+    });
+
 const UNREACHABLE_CODES = new Set([
   "ECONNREFUSED",
   "ENOTFOUND",
@@ -619,7 +637,14 @@ server.registerTool(
         // старта. При `wait_seconds = 0` прежние 30 с рвали соединение ровно на
         // 30-й секунде, и агент терял уже выданный id. Теперь бюджет покрывает
         // худший подбор + ожидание пользователя.
-        (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 30)) * 1000 + 15_000,
+        // ⛔ Встроенный fetch в Node рвёт ожидание заголовков на 300 с. При
+        // `wait_seconds = 300` бюджет получался ~375 с: соединение обрывалось
+        // «демон недоступен», и агент терял уже заказанный id — повтор давал
+        // вторую передачу того же файла. Держим вызов строго ниже потолка.
+        Math.min(
+          (WORST_CASE_PICK_SECONDS + (wait_seconds ?? 30)) * 1000 + 15_000,
+          MAX_SINGLE_CALL_MS,
+        ),
       );
       return success({ ok: true, ...(body as Json) });
     } catch (error) {
@@ -799,6 +824,7 @@ server.registerTool(
           return state.startsWith("InProgress") || state.startsWith("Queued");
         });
       }
+      const beforeSlice = rows.length;
       rows = rows.slice(-wanted);
       // `total` и `truncated` едут наружу: молчаливый срез агент принимает
       // за полную историю и ищет в ней загрузку, которой там нет.
@@ -810,7 +836,10 @@ server.registerTool(
         // `total`: при `only_active` из 200 записей активных может быть 2, и
         // сравнение с `total` врало бы «всё показано», хотя окно заведомо
         // шире не станет. Найдено на живом прогоне.
-        truncated: only_active ? false : rows.length < total,
+        // ⛔ При `only_active` флаг всегда был `false`, хотя после фильтра
+        // список ещё и срезался до `limit`: 50 активных при limit=20 выглядели
+        // как «их всего 20».
+        truncated: beforeSlice > rows.length || (!only_active && total > beforeSlice),
         downloads: rows,
       });
     } catch (error) {
@@ -990,7 +1019,7 @@ server.registerTool(
       "with slskrd_folder_contents. The call blocks until the peer answers or the daemon's " +
       "browse timeout expires (offline peers therefore cost the full wait, tens of seconds).",
     inputSchema: {
-      user: z.string().trim().min(1).describe("Peer username"),
+      user: peerName().describe("Peer username"),
     },
     annotations: { readOnlyHint: true },
   },
@@ -1022,7 +1051,7 @@ server.registerTool(
       "before ordering the whole album with slskrd_download_folder. Same long blocking " +
       "wait as slskrd_user_folders.",
     inputSchema: {
-      user: z.string().trim().min(1).describe("Peer username"),
+      user: peerName().describe("Peer username"),
       folder: z
         .string()
         .describe("Folder name from slskrd_user_folders — exact spelling, including slashes"),
@@ -1060,7 +1089,7 @@ server.registerTool(
       "the same order will not help. Nothing started because every start failed is code " +
       "folder_order_failed, retryable.",
     inputSchema: {
-      user: z.string().trim().min(1).describe("Peer username"),
+      user: peerName().describe("Peer username"),
       folder: z
         .string()
         .describe("Folder name from slskrd_user_folders — exact spelling, including slashes"),
@@ -1263,7 +1292,7 @@ server.registerTool(
   {
     title: "One peer's reputation",
     description: "Statistics and ban status of one peer by username.",
-    inputSchema: { user: z.string().trim().min(1).describe("Peer username") },
+    inputSchema: { user: peerName().describe("Peer username") },
     annotations: { readOnlyHint: true },
   },
   async ({ user }) => {
@@ -1284,7 +1313,7 @@ server.registerTool(
       "Ban a peer: autopick and retry will never choose them again and slskrd_search hides their files " +
       "(an explicit slskrd_download with their username is still possible). Existing statistics are kept.",
     inputSchema: {
-      user: z.string().trim().min(1).describe("Peer username"),
+      user: peerName().describe("Peer username"),
       reason: z.string().optional().describe("Why the peer is banned"),
     },
   },
@@ -1306,7 +1335,7 @@ server.registerTool(
   {
     title: "Unban a peer",
     description: "Remove a peer from the ban-list; their history stays in the reputation book.",
-    inputSchema: { user: z.string().trim().min(1).describe("Banned peer username") },
+    inputSchema: { user: peerName().describe("Banned peer username") },
   },
   async ({ user }) => {
     try {
@@ -1355,6 +1384,17 @@ server.registerTool(
     try {
       if (!all && !(ids && ids.length)) {
         return failure(new Error("give ids or all:true"));
+      }
+      // ⛔ `all:true` вместе с `ids` демон трактует как «всё»: агент,
+      // передавший список и флаг «на всякий случай», сносил всю историю —
+      // а с `files:true` ещё и каталоги на диске.
+      if (all && ids && ids.length) {
+        return failure(
+          Object.assign(new Error("ids и all:true взаимоисключающие — выберите одно"), {
+            code: "invalid_arguments",
+            retryable: false,
+          }),
+        );
       }
       const body = await api("/api/downloads/delete", {
         method: "POST",
