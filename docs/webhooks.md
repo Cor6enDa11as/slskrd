@@ -35,7 +35,7 @@ Intermediate states (`queued`, `running`, `paused`) do not fire events.
   "size": 34117244,
   "local_path": "/var/lib/slskrd/downloads/<download id>/01 Track.flac",
   "error": null,
-  "timestamp": 1767000000
+  "timestamp": 1798535700
 }
 ```
 
