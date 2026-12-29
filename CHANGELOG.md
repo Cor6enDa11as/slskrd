@@ -3,6 +3,13 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.19
+
+- `GET /api/v0/users/{username}/browse` and `/api/users/{name}/folders` used the admin
+  `browse_timeout_seconds`, which is measured in minutes: a peer that never answered kept the
+  HTTP request open past any client timeout. Both use the 20 s listing budget now, the same one
+  `POST .../directory` has always used.
+
 ## 0.12.18
 
 The first pass of an independent review over the whole HTTP layer (`src/api.rs`, 6.9k lines, three
