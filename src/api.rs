@@ -886,21 +886,18 @@ fn internal_error() -> Response {
         .into_response()
 }
 
-async fn password_work<T, F>(work: F) -> Result<T, Response>
+async fn password_work<T, F>(work: F) -> Option<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let permit = PASSWORD_CHECKS
-        .acquire()
-        .await
-        .map_err(|_| internal_error())?;
+    let permit = PASSWORD_CHECKS.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         work()
     })
     .await
-    .map_err(|_| internal_error())
+    .ok()
 }
 
 /// Состояние входа для UI: авторизован ли этот браузер и каким логином.
@@ -949,13 +946,12 @@ async fn change_credentials(
     let current = body.current_password.clone();
     let username = body.username.clone();
     let password = body.password.clone();
-    let outcome = match password_work(move || {
+    let Some(outcome) = password_work(move || {
         web.change_credentials(&current, &username, &password, keep.as_deref())
     })
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(response) => return response,
+    else {
+        return internal_error();
     };
     match outcome {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1111,11 +1107,11 @@ async fn web_login(
     let username = body.username.clone();
     let password = body.password.clone();
     let code = body.code.clone();
-    let session =
-        match password_work(move || web.login(ip, &username, &password, Some(&code))).await {
-            Ok(result) => result,
-            Err(response) => return response,
-        };
+    let Some(session) =
+        password_work(move || web.login(ip, &username, &password, Some(&code))).await
+    else {
+        return internal_error();
+    };
     match session {
         Ok(id) => session_created(id.as_str(), secure.is_some()),
         Err(LoginError::TooManyAttempts(seconds)) => (
@@ -1266,13 +1262,12 @@ async fn totp_confirm(
     let keep = session_cookie_id(&state.web, &headers);
     let web = state.web.clone();
     let code = body.code.clone();
-    let outcome = match password_work(move || {
+    let Some(outcome) = password_work(move || {
         web.confirm_totp(&code, crate::webauth::now_seconds(), keep.as_deref())
     })
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(response) => return response,
+    else {
+        return internal_error();
     };
     match outcome {
         Ok(codes) => {
@@ -1320,13 +1315,12 @@ async fn totp_disable(
     let keep = session_cookie_id(&state.web, &headers);
     let web = state.web.clone();
     let code = body.code.clone();
-    let outcome = match password_work(move || {
+    let Some(outcome) = password_work(move || {
         web.disable_totp(&code, crate::webauth::now_seconds(), keep.as_deref())
     })
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(response) => return response,
+    else {
+        return internal_error();
     };
     match outcome {
         Ok(()) => {
