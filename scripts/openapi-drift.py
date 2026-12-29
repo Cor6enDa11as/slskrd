@@ -92,13 +92,27 @@ def strip_test_modules(source):
 
 
 def normalize(path):
-    """axum `:param` → OpenAPI `{param}`."""
-    return PARAM_RE.sub(r"{\1}", path)
+    """axum `:param` и OpenAPI `{param}` → единая форма `{}`.
+
+    ⛔ Сравнивать имена параметров буквально нельзя: переименование `:id` в
+    `:user_id` не меняет API, а гейт краснел. Форма пути важнее имени.
+    """
+    path = PARAM_RE.sub(r"{\1}", path)
+    return re.sub(r"\{[^/}]+\}", "{}", path)
 
 
 def code_routes(source):
     source = strip_test_modules(source)
     matches = list(ROUTE_RE.finditer(source))
+    # ⛔ `.route(P, get(h))` с путём-константой ROUTE_RE не видит вовсе, и
+    # маршрут молча исчезал из сравнения — гейт оставался зелёным при
+    # незадокументированном эндпоинте. Считаем вызовы и падаем на неразобранных.
+    calls = len(re.findall(r"\.route\s*\(", source))
+    if calls > len(matches):
+        raise ValueError(
+            f"{calls - len(matches)} из {calls} вызовов .route( не разобраны: "
+            "путь должен быть строковым литералом — иначе маршрут не проверяется"
+        )
     routes = set()
     for position, match in enumerate(matches):
         path = normalize(match.group(1))

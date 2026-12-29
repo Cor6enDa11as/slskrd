@@ -42,6 +42,37 @@ fn versions_in_one_folder_keep_different_keys() {
 }
 
 #[test]
+fn numeric_titles_are_not_swallowed_as_track_numbers() {
+    // Живой класс коллизий из ревью: «01 - 1979» и «02 - 505» давали один
+    // ключ «album/», потому что номер снимался без якоря и добирал название.
+    let a = track_key("Album\\01 - 1979.flac");
+    let b = track_key("Album\\02 - 505.flac");
+    assert_ne!(a, b, "цифровые НАЗВАНИЯ треков не должны схлопываться");
+    assert!(a.ends_with("1979") && b.ends_with("505"));
+}
+
+#[test]
+fn bare_number_title_is_not_a_track_number() {
+    // «99 Luftballons» — название, а не трек №99.
+    assert!(track_key("Album\\99 Luftballons.flac").contains("99 luftballons"));
+}
+
+#[test]
+fn key_is_never_empty() {
+    assert!(!track_key(".flac").is_empty());
+    assert!(!track_key("Album\\.flac").is_empty());
+}
+
+#[test]
+fn cyrillic_case_is_folded() {
+    assert_eq!(
+        track_key("Кино\\Группа Крови.flac"),
+        track_key("Кино\\группа крови.flac"),
+        "регистр кириллицы не должен порождать дубли"
+    );
+}
+
+#[test]
 fn different_tracks_keep_different_keys() {
     assert_ne!(
         track_key("01 - Blind.flac"),

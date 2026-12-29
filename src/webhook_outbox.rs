@@ -5,11 +5,13 @@
 //! не узнавал никогда. Здесь событие сначала ложится на диск, потом отправляется,
 //! а после успеха вычёркивается.
 //!
-//! Формат — один JSON на строку, файл перезаписывается целиком (tmp + fsync +
-//! rename) при каждом изменении: записей мало (по одной на завершённую загрузку),
-//! зато при сбое питания не бывает «половины строки».
+//! Формат — ОДИН JSON-объект `{"entries":[…]}` на весь файл, который
+//! перезаписывается целиком (уникальный tmp + fsync файла + rename + fsync
+//! каталога). Раньше шапка обещала «один JSON на строку» — этого в коде не
+//! было: битая запись теряла не себя, а весь файл (см. карантин в `load`).
 
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Имя файла очереди в `state_dir`.
@@ -22,7 +24,7 @@ pub const OUTBOX_MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const OUTBOX_MAX_ENTRIES: usize = 5000;
 
 /// Одно недоставленное событие.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub id: String,
     pub url: String,
@@ -32,6 +34,32 @@ pub struct OutboxEntry {
     /// Сколько попыток потрачено в этой жизни файла.
     pub attempts: u32,
     pub created_at: u64,
+}
+
+/// ⛔ Производный `Debug` печатал `url` целиком, а в URL вебхука обычно лежит
+/// токен (Slack, Discord, Telegram bot). Один `{:?}` в логе — и секрет в
+/// журнале. Печатаем только хост.
+impl std::fmt::Debug for OutboxEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboxEntry")
+            .field("id", &self.id)
+            .field("url", &redacted_url(&self.url))
+            .field("attempts", &self.attempts)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+/// `scheme://host/…` — без пути, query и userinfo, где и живут секреты.
+fn redacted_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            let host = host.rsplit('@').next().unwrap_or(host);
+            format!("{scheme}://{host}/…")
+        }
+        None => "<url>".to_owned(),
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -51,6 +79,19 @@ pub fn parse_outbox(text: &str) -> Vec<OutboxEntry> {
 pub struct WebhookOutbox {
     path: PathBuf,
     entries: std::sync::Mutex<Vec<OutboxEntry>>,
+    /// Сериализация записи на диск.
+    ///
+    /// ⛔ Лока на `entries` мало: снимок клонировался под ним, а сам IO шёл
+    /// уже без лока. Два потока (две загрузки завершились одновременно) брали
+    /// разные снимки и писали их в произвольном порядке — на диске мог остаться
+    /// СТАРЫЙ снимок, и новое событие исчезало. Порядок теперь обратный:
+    /// сначала io-лок, потом снимок.
+    io: std::sync::Mutex<()>,
+    /// Файл очереди есть, но прочитать его не удалось (права, EIO).
+    ///
+    /// ⛔ В таком состоянии писать нельзя: пустая очередь в памяти затрёт
+    /// настоящую на диске — чинимая ошибка станет необратимой.
+    degraded: std::sync::atomic::AtomicBool,
 }
 
 impl WebhookOutbox {
@@ -64,7 +105,23 @@ impl WebhookOutbox {
             Path::new(state_dir).join(OUTBOX_FILE)
         };
         let mut entries = Vec::new();
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        let mut degraded = false;
+        // ⛔ `.ok()` склеивал «файла ещё нет» и «файл есть, но не читается»
+        // (права после смены uid, EIO): во втором случае очередь в памяти
+        // пустая, и первый же persist() затирал накопленные события.
+        let read = std::fs::read_to_string(&path);
+        if let Err(error) = &read {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                degraded = true;
+                tracing::error!(
+                    event = "webhook.outbox.unreadable",
+                    path = %path.display(),
+                    %error,
+                    "очередь вебхуков не читается: запись на диск заблокирована, чтобы не затереть файл"
+                );
+            }
+        }
+        if let Ok(text) = read {
             if text.trim().is_empty() {
                 // Пустой файл — не «битый»: очередь просто ничего не накопила.
             } else if serde_json::from_str::<Envelope>(&text).is_ok() {
@@ -93,6 +150,8 @@ impl WebhookOutbox {
         let outbox = Self {
             path,
             entries: std::sync::Mutex::new(entries),
+            io: std::sync::Mutex::new(()),
+            degraded: std::sync::atomic::AtomicBool::new(degraded),
         };
         outbox.prune();
         outbox
@@ -156,6 +215,7 @@ impl WebhookOutbox {
             let excess = entries.len() - OUTBOX_MAX_ENTRIES;
             entries.drain(..excess);
         }
+        let changed = entries.len() != before;
         if entries.len() != before {
             tracing::warn!(
                 "webhook-очередь: выброшено {} записей (возраст > {} сут или больше {} записей)",
@@ -165,12 +225,27 @@ impl WebhookOutbox {
             );
         }
         drop(entries);
-        self.persist();
+        // ⛔ `persist()` вызывался всегда, даже когда ничего не протухло: на
+        // старте файл перезаписывался без нужды, а при недоступном на запись
+        // state_dir это давало ложные ошибки.
+        if changed {
+            self.persist();
+        }
     }
 
     /// Переписать файл целиком: tmp + fsync + rename. Ошибка записи не валит
     /// движок — событие всё равно уйдёт в этой жизни процесса.
     fn persist(&self) {
+        if self.degraded.load(std::sync::atomic::Ordering::Relaxed) {
+            // Файл на диске есть и не читается — писать поверх нельзя.
+            return;
+        }
+        // ⛔ Сначала io-лок, потом снимок: иначе сериализация записи не
+        // гарантирует порядок снимков и на диск может лечь старый.
+        let _io = match self.io.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         let entries = match self.entries.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -197,8 +272,19 @@ impl WebhookOutbox {
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
-        let written = std::fs::write(&tmp, &body)
-            .and_then(|()| std::fs::File::open(&tmp).and_then(|file| file.sync_all()))
+        // ⛔ `std::fs::write` создаёт файл с 0644 и umask: в очереди лежит URL
+        // вебхука, а в нём часто и токен (Slack, Discord, Telegram bot). Пишем
+        // 0600 — как web_auth.json.
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut file| {
+                use std::io::Write as _;
+                file.write_all(&body)?;
+                file.sync_all()
+            })
             .and_then(|()| std::fs::rename(&tmp, &self.path))
             .and_then(|()| {
                 if let Some(parent) = self.path.parent() {
