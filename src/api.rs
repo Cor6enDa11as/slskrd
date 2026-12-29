@@ -4387,7 +4387,10 @@ pub(crate) fn slskd_transfer(record: &DownloadRecord, now: u64) -> SlskdTransfer
         remaining_time: None,
         exception: record.error.clone(),
         attempts: 1,
-        place_in_queue: None,
+        // ⛔ Позиция в очереди пира всегда была `None`, хотя движок её хранит:
+        // клиент не видел, сколько ещё ждать. `None` остаётся только когда
+        // позиции нет (передача уже идёт).
+        place_in_queue: record.queue_position,
         removed: false,
     }
 }
