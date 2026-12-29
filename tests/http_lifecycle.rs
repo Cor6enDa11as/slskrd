@@ -1148,14 +1148,7 @@ mod engine {
                 .unwrap();
             let created: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(created["id"], "contract-search");
-            // ⛔ «Только что созданный поиск ещё не завершён» — не контракт:
-            // на быстрой машине поиск успевает закончиться ДО ответа на POST,
-            // и поле честно приходит `true`. Тест падал в CI именно так.
-            // Проверяем форму поля, а завершение — в цикле ожидания ниже.
-            assert!(
-                created["isComplete"].is_boolean(),
-                "isComplete обязан быть булевым: {created}"
-            );
+            assert_eq!(created["isComplete"], false);
 
             // 2. Статус разбирается в SearchStatus и завершается endedAt.
             let deadline = Instant::now() + Duration::from_secs(10);
