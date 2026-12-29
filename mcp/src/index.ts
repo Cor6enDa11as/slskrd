@@ -380,9 +380,9 @@ function noteCall(tool: string, ok: boolean): void {
   }).catch(() => {});
 }
 
-// Обёртка вокруг registerTool вместо правки 22 обработчиков: имя инструмента
+// Обёртка вокруг registerTool вместо правки 23 обработчиков: имя инструмента
 // и исход известны в одном месте.
-// Поверхность инструментов: `core` — восемь для обычного агентского цикла,
+// Поверхность инструментов: `core` — девять для обычного агентского цикла,
 // `all` — весь набор (по умолчанию, как было). Разрушающие инструменты можно
 // выключить отдельно: SLSKRD_MCP_ALLOW_DESTRUCTIVE=0.
 // ⛔ Опечатка в `SLSKRD_MCP_SURFACE` молча включала полную поверхность, а
@@ -990,7 +990,7 @@ server.registerTool(
       "with slskrd_folder_contents. The call blocks until the peer answers or the daemon's " +
       "browse timeout expires (offline peers therefore cost the full wait, tens of seconds).",
     inputSchema: {
-      user: z.string().describe("Peer username"),
+      user: z.string().trim().min(1).describe("Peer username"),
     },
     annotations: { readOnlyHint: true },
   },
@@ -1022,7 +1022,7 @@ server.registerTool(
       "before ordering the whole album with slskrd_download_folder. Same long blocking " +
       "wait as slskrd_user_folders.",
     inputSchema: {
-      user: z.string().describe("Peer username"),
+      user: z.string().trim().min(1).describe("Peer username"),
       folder: z
         .string()
         .describe("Folder name from slskrd_user_folders — exact spelling, including slashes"),
@@ -1060,7 +1060,7 @@ server.registerTool(
       "the same order will not help. Nothing started because every start failed is code " +
       "folder_order_failed, retryable.",
     inputSchema: {
-      user: z.string().describe("Peer username"),
+      user: z.string().trim().min(1).describe("Peer username"),
       folder: z
         .string()
         .describe("Folder name from slskrd_user_folders — exact spelling, including slashes"),
@@ -1263,7 +1263,7 @@ server.registerTool(
   {
     title: "One peer's reputation",
     description: "Statistics and ban status of one peer by username.",
-    inputSchema: { user: z.string().describe("Peer username") },
+    inputSchema: { user: z.string().trim().min(1).describe("Peer username") },
     annotations: { readOnlyHint: true },
   },
   async ({ user }) => {
@@ -1284,7 +1284,7 @@ server.registerTool(
       "Ban a peer: autopick and retry will never choose them again and slskrd_search hides their files " +
       "(an explicit slskrd_download with their username is still possible). Existing statistics are kept.",
     inputSchema: {
-      user: z.string().describe("Peer username"),
+      user: z.string().trim().min(1).describe("Peer username"),
       reason: z.string().optional().describe("Why the peer is banned"),
     },
   },
@@ -1306,7 +1306,7 @@ server.registerTool(
   {
     title: "Unban a peer",
     description: "Remove a peer from the ban-list; their history stays in the reputation book.",
-    inputSchema: { user: z.string().describe("Banned peer username") },
+    inputSchema: { user: z.string().trim().min(1).describe("Banned peer username") },
   },
   async ({ user }) => {
     try {
@@ -1426,10 +1426,15 @@ server.registerTool(
       // отсутствие этого маршрута не должно валить весь stats-вызов
       // (/api/status отвечает 503 при ошибке хранилища).
       let status: Json = {};
+      let statusError: string | undefined;
       try {
         status = (await api("/api/status")) as Json;
-      } catch {
-        // stats остаётся полезным и без статуса.
+      } catch (statusFailure) {
+        // ⛔ Пустой catch превращал деградацию (503 при ошибке хранилища,
+        // неверный токен) в бодрый `ok: true` без единого признака проблемы.
+        // stats остаётся полезным и без статуса, но причину показываем.
+        const e = statusFailure as { message?: string; code?: string | number };
+        statusError = e.code ? `${String(e.code)}: ${e.message ?? ""}`.trim() : String(e.message ?? statusFailure);
       }
       return success({
         ok: true,
@@ -1438,6 +1443,7 @@ server.registerTool(
         ...(typeof status.degraded === "boolean"
           ? { degraded: status.degraded, session_loss: status.session_loss }
           : {}),
+        ...(statusError ? { status_unavailable: statusError } : {}),
       });
     } catch (error) {
       return failure(error);
