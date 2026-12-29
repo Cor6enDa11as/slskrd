@@ -3,6 +3,17 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.22
+
+- `placeInQueue` in the v0 transfer projection is the real queue position instead of always `null`.
+- MCP adapter: responses are capped at 48 KB with `truncated`/`hint`; the event stream normalises CRLF,
+  stops at `done` and always releases the socket; `noteCall` has a timeout; `wait_for_download` survives
+  transient poll failures and no longer calls a live id "not found" from a single snapshot; a single call
+  is capped below the 300 s fetch header limit so a long `slskrd_fetch` cannot lose its download id;
+  `all: true` with `ids` is rejected; peer names `.`/`..` are rejected.
+- CI: actions pinned by commit SHA, release gated on version/tests before publishing, per-job token
+  permissions, `persist-credentials: false` on build checkouts, split GHA cache scopes.
+
 ## 0.12.21
 
 - A batch order now survives the client disconnecting mid-way: the work runs in its own task and
