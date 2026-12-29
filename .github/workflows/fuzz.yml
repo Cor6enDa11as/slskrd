@@ -33,13 +33,15 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
 
       - name: Install nightly toolchain (libFuzzer)
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # rust-toolchain: nightly
+        with:
+          toolchain: nightly
 
       - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -48,15 +50,22 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fuzz-
 
+      - name: Resolve nightly revision
+        id: nightly
+        run: echo "sha=$(rustc -vV | awk '/commit-hash/{print $2}')" >> "$GITHUB_OUTPUT"
+
       # ⛔ `taiki-e/install-action` ставил бинарник в bin другого тулчейна, и
       # `cargo fuzz` не находился ни при nightly в джобе, ни при своём
       # `rust-toolchain.toml`. Ставим сами, в каталоге `fuzz/`, и кэшируем
       # готовый бинарник: сборка cargo-fuzz — минута-две на каждый таргет.
       - name: Cache cargo-fuzz binary
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/cargo-fuzz
-          key: cargo-fuzz-${{ runner.os }}-v1
+          # ⛔ Статический ключ держал бинарник, собранный под старый nightly:
+          # после обновления тулчейна фаззер либо не собирался, либо падал на
+          # несовместимом libfuzzer. Ключ зависит от ревизии nightly.
+          key: cargo-fuzz-${{ runner.os }}-${{ steps.nightly.outputs.sha }}-v1
 
       - name: Install cargo-fuzz
         working-directory: fuzz
@@ -83,7 +92,7 @@ jobs:
 
       - name: Upload crash artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: fuzz-crash-${{ matrix.target }}
           path: |
