@@ -21,9 +21,11 @@ on:
         type: string
         default: ""
 
+# ⛔ Права на весь workflow означали, что `npm ci` с postinstall-скриптами
+# исполняется с contents: write (релизы) и packages: write (GHCR). Пишем их
+# только там, где публикуем.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 # Та же группа, что у release.yml: оба пишут в релиз одного тега.
 concurrency:
@@ -38,9 +40,15 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || inputs.publish_npm
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          # ⛔ Токен в .git/config доступен `npm ci` с postinstall-скриптами.
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.6.0
@@ -90,21 +98,24 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=mcp
+          cache-to: type=gha,mode=max,scope=mcp
 
   package:
     name: Package release asset and publish to npm
     needs: image
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          # ⛔ Токен в .git/config доступен `npm ci` с postinstall-скриптами.
+          persist-credentials: false
 
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

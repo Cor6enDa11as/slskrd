@@ -1,6 +1,8 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.91-slim AS build
+# ⛔ `rust:1.91-slim` следует за текущим Debian (trixie), а рантайм ниже —
+# bookworm: бинарь собирался против более новой glibc, чем есть в образе.
+FROM rust:1.91-slim-bookworm AS build
 WORKDIR /src
 
 # Cache dependency compilation: build against a stub crate first, so source
