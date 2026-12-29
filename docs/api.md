@@ -131,7 +131,7 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 | GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |
-| GET | `/api/v0/users/{name}/browse` | the peer's whole listing as slskd `Directory[]` (`name`, `fileCount`, `files`); `404` if blacklisted, `503 browse_failed` (`retryable`) if the peer does not answer |
+| GET | `/api/v0/users/{name}/browse` | the peer's whole listing as slskd's `UserRootDir`: `{directories:[{name, fileCount, files}], directoryCount, lockedDirectories, lockedDirectoryCount}` — an object, not a bare array, because `slskd_api.users.browse()` parses it that way; `404` if blacklisted, `503 browse_failed` (`retryable`) if the peer does not answer |
 | GET | `/api/v0/users/{name}/browse/status` | as in slskd: `404` when no browse is in progress (progress is not tracked) |
 | POST | `/api/v0/users/{user}/directory` | `{directory}` → `[{name, fileCount, files:[{filename, size, code, extension, attributes}]}]` as `slskd_api.users.directory()` expects; `404` if the peer is blacklisted, `503 directory_unavailable` if the peer returns no listing, `503 directory_timeout` (`retryable`) if the peer does not answer within the budget (`browse_timeout_seconds`, capped at 20 s — below the 60 s `slskd_api` client timeout) |
 

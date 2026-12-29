@@ -3240,7 +3240,7 @@
           "v0"
         ],
         "summary": "slskd: весь листинг пира",
-        "description": "Массив каталогов в форме slskd `Directory` (`name`, `fileCount`, `files`). `404` для забаненного пира, `503` если пир не ответил (`retryable`).",
+        "description": "Объект `UserRootDir` как в slskd: `directories` (массив `Directory`), `directoryCount`, `lockedDirectories`, `lockedDirectoryCount`. `404` для забаненного пира, `503` если пир не ответил (`retryable`).",
         "parameters": [
           {
             "name": "name",
@@ -3258,9 +3258,30 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/Directory"
+                  "type": "object",
+                  "required": [
+                    "directories",
+                    "directoryCount"
+                  ],
+                  "properties": {
+                    "directories": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Directory"
+                      }
+                    },
+                    "directoryCount": {
+                      "type": "integer"
+                    },
+                    "lockedDirectories": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Directory"
+                      }
+                    },
+                    "lockedDirectoryCount": {
+                      "type": "integer"
+                    }
                   }
                 }
               }

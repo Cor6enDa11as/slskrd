@@ -771,6 +771,15 @@ fn authorized(state: &ApiState, headers: &HeaderMap) -> bool {
 /// Только владелец за браузером: смена кредов и управление ключами не должны
 /// быть доступны даже администраторскому API-ключу (иначе утечка токена =
 /// захват админки).
+/// Полный доступ: администраторский ключ, веб-сессия или открытый режим без
+/// ключей. Нужен там, где ответ содержит секрет (URL вебхука с токеном канала).
+fn admin_access(state: &ApiState, headers: &HeaderMap) -> bool {
+    !state.keys.configured()
+        || session_cookie_ok(&state.web, headers)
+        || presented_secret(headers)
+            .is_some_and(|given| state.keys.known_role(given) == Some(ApiRole::Administrator))
+}
+
 fn session_only(state: &ApiState, headers: &HeaderMap) -> bool {
     session_cookie_ok(&state.web, headers)
 }
@@ -2336,11 +2345,17 @@ fn format_search_response(
         .into_iter()
         .map(|mut group| group.swap_remove(0))
         .collect();
+    // ⛔ Комментарий обещал «свободный слот и скорость, затем качество», а
+    // качества в компараторе не было: при равных рангах отсечение хвоста
+    // могло оставить mp3 вместо FLAC.
     best.sort_by(|a, b| {
-        b.free_slot.cmp(&a.free_slot).then(
-            peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
-                .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
-        )
+        b.free_slot
+            .cmp(&a.free_slot)
+            .then(
+                peer_rank(peers.get(&b.user), b.speed.unwrap_or(0))
+                    .total_cmp(&peer_rank(peers.get(&a.user), a.speed.unwrap_or(0))),
+            )
+            .then(quality_rank(b).cmp(&quality_rank(a)))
     });
     if best.len() > limit {
         best.truncate(limit);
@@ -2596,9 +2611,20 @@ async fn fetch(
             if let Some(response) = persistence_failure(&error) {
                 return response;
             }
+            // ⛔ Любой отказ уходил как 409 `retryable: false`: агент бросал
+            // задачу, которую стоило повторить (оборвалась сессия, движок
+            // занят). Причины различаем той же функцией, что и в add_download.
+            let (code, retryable) = classify_download_error(&error);
+            let status = if code == "no_candidates" {
+                StatusCode::NOT_FOUND
+            } else if retryable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            };
             return (
-                StatusCode::CONFLICT,
-                Json(json!({"error": error, "code": "fetch_failed", "retryable": false})),
+                status,
+                Json(json!({ "error": error, "code": code, "retryable": retryable })),
             )
                 .into_response();
         }
@@ -2610,12 +2636,31 @@ async fn fetch(
     let transfer_started = tokio::time::Instant::now();
     // An unrepresentable waiting budget becomes polling-only, never a panic
     // after acceptance that would hide the already created download id.
+    // ⛔ `wait_seconds` приходил как есть: полчаса ожидания держали HTTP-запрос
+    // (и соединение) открытым, а при переполнении checked_add бюджет молча
+    // становился нулевым. Потолок — 10 минут, как у самого slskd по умолчанию.
+    let wait_seconds = request.wait_seconds.min(600);
     let deadline = transfer_started
-        .checked_add(std::time::Duration::from_secs(request.wait_seconds))
+        .checked_add(std::time::Duration::from_secs(wait_seconds))
         .unwrap_or(transfer_started);
     loop {
         // One snapshot: terminal handling and the waiting response must agree.
         let record = state.engine.state.download(&id);
+        // ⛔ Запись исчезла (удалена во время ожидания) — это финал, а не
+        // «продолжаем ждать»: раньше запрос висел до дедлайна и отвечал
+        // `downloading` про загрузку, которой уже нет.
+        if record.is_none() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "state": "removed",
+                    "id": id,
+                    "code": "removed",
+                    "retryable": false,
+                })),
+            )
+                .into_response();
+        }
         if let Some(record) = record.as_ref() {
             match record.status.as_str() {
                 "succeeded" => {
@@ -2809,8 +2854,16 @@ async fn api_webhooks(State(state): State<ApiState>, headers: HeaderMap) -> Resp
             value
         })
         .collect();
+    // ⛔ В URL вебхука обычно зашит секрет канала (Discord, Slack): ключ
+    // `read_only` видел полный адрес и мог писать в чужой канал, хотя ему
+    // разрешено только читать. Секрет отдаём лишь полному доступу.
+    let urls: Vec<String> = if admin_access(&state, &headers) {
+        hooks.urls.clone()
+    } else {
+        hooks.urls.iter().map(|url| mask_webhook_url(url)).collect()
+    };
     Json(json!({
-        "urls": hooks.urls,
+        "urls": urls,
         "events": events,
         "attempts": hooks.attempts,
         "token_set": !hooks.token.trim().is_empty(),
@@ -2819,6 +2872,18 @@ async fn api_webhooks(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         "deliveries": rows,
     }))
     .into_response()
+}
+
+/// Скрыть секретную часть адреса вебхука: остаётся схема и хост, путь и query
+/// вырезаются. `https://discord.com/api/webhooks/123/TOKEN` → `https://discord.com/***`.
+fn mask_webhook_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.split('/').next().unwrap_or(rest);
+            format!("{scheme}://{host}/***")
+        }
+        None => "***".to_owned(),
+    }
 }
 
 /// Detailed diagnostics for development: failure codes, peers, retries, search/session state.
@@ -3391,18 +3456,23 @@ async fn v0_user_browse(
         )
             .into_response();
     }
-    if state
-        .engine
-        .state
-        .peer_stats(&user)
-        .is_some_and(|stats| stats.banned)
-    {
+    if peer_is_banned(&state, &user) {
         return StatusCode::NOT_FOUND.into_response();
     }
     match state.engine.browse(user).await {
         Ok(folders) => {
             let directories: Vec<_> = folders.iter().map(slskd_directory).collect();
-            Json(json!(directories)).into_response()
+            // ⛔ slskd отвечает не массивом: `slskd_api.users.browse()`
+            // разбирает `UserRootDir` — объект с `directories`, `directoryCount`,
+            // `lockedDirectories`, `lockedDirectoryCount`. Голый массив ронял
+            // клиента на чтении `response["directories"]`.
+            Json(json!({
+                "directories": directories,
+                "directoryCount": folders.len(),
+                "lockedDirectories": [],
+                "lockedDirectoryCount": 0,
+            }))
+            .into_response()
         }
         Err(error) => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3433,6 +3503,17 @@ async fn v0_browse_status(
 /// `GET /api/users/:name/folders` — ВСЕ каталоги расшаренного листинга пира
 /// (полное дерево, которое возвращает browse, а не только верхний уровень):
 /// имена папок, число файлов и суммарный объём, без файлов.
+/// Забанен ли пир: у slskd чёрный список означает `404` на любой запрос пира.
+/// Проверка живёт в одном месте, иначе v1-маршруты её забывают (так и было:
+/// `/api/users/:name/folders` шёл в сеть к забаненному пиру).
+fn peer_is_banned(state: &ApiState, user: &str) -> bool {
+    state
+        .engine
+        .state
+        .peer_stats(user)
+        .is_some_and(|stats| stats.banned)
+}
+
 pub(crate) async fn user_folders(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -3448,6 +3529,9 @@ pub(crate) async fn user_folders(
             Json(json!({"error": "нужно имя пира"})),
         )
             .into_response();
+    }
+    if peer_is_banned(&state, &user) {
+        return StatusCode::NOT_FOUND.into_response();
     }
     match state.engine.browse(user.clone()).await {
         Ok(folders) => {
@@ -3490,6 +3574,9 @@ pub(crate) async fn user_folder_contents(
             .into_response();
     }
     let folder = query.folder;
+    if peer_is_banned(&state, &user) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match state
         .engine
         .folder_contents(user.clone(), folder.clone())
@@ -3528,6 +3615,9 @@ pub(crate) async fn user_folder_order(
             .into_response();
     }
     let folder = request.folder;
+    if peer_is_banned(&state, &user) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match state.engine.download_folder(user.clone(), folder).await {
         Ok(order) => folder_order_response(user, order),
         Err(error) => (
@@ -3771,6 +3861,26 @@ where
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        // ⛔ Тело разбиралось как JSON при ЛЮБОМ типе содержимого: `text/plain`
+        // — простой запрос, он проходит без CORS-preflight, и чужая страница
+        // могла слать демону JSON-команды. Требуем `application/json`, как
+        // настоящий slskd: иначе 415 с JSON-телом.
+        let content_type = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !content_type.starts_with("application/json") {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(json!({
+                    "error": "нужен Content-Type: application/json",
+                    "code": "unsupported_media_type",
+                })),
+            )
+                .into_response());
+        }
         // ⛔ `Bytes` (как и `Json`) применяет `DefaultBodyLimit` (2 МиБ).
         // Чтение тела без лимита было бы OOM демона на одном запросе.
         let bytes = axum::body::Bytes::from_request(req, state)
@@ -4047,12 +4157,28 @@ pub(crate) fn group_search_responses(
     locked_peers: Vec<SearchLockedPeer>,
     min_upload_speed: u32,
 ) -> Vec<SlskdSearchResponse> {
+    // ⛔ Потолок в 20k файлов заполнялся ДО фильтра по скорости: медленные
+    // пиры, ответившие первыми, съедали лимит, и быстрые в ответ не попадали
+    // вовсе. Скорость пира считаем один раз, до группировки.
+    let peer_speed: HashMap<String, u64> = {
+        let mut map: HashMap<String, u64> = HashMap::new();
+        for hit in &hits {
+            let entry = map.entry(hit.user.clone()).or_insert(0);
+            *entry = (*entry).max(hit.speed.unwrap_or(0));
+        }
+        map
+    };
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<SearchHit>> = HashMap::new();
     let mut total = 0usize;
     for hit in hits {
         if total >= MAX_SEARCH_FILES {
             break;
+        }
+        if min_upload_speed > 0
+            && peer_speed.get(&hit.user).copied().unwrap_or(0) < u64::from(min_upload_speed)
+        {
+            continue;
         }
         if !grouped.contains_key(&hit.user) {
             order.push(hit.user.clone());
@@ -4233,12 +4359,14 @@ const BATCH_RETENTION: u64 = 24 * 60 * 60;
 /// ревью Qwen и ChatGPT независимо).
 fn reserve_batch(state: &V0State, id: &str) -> Result<(), &'static str> {
     let mut batches = state.batches.lock().unwrap_or_else(|p| p.into_inner());
+    let now = unix_now();
+    // ⛔ TTL чистился ПОСЛЕ проверки на дубль: id старше BATCH_RETENTION
+    // продолжал отвечать 409 «batch already exists», хотя контракт обещает,
+    // что брошенный батч освобождает id через сутки.
+    batches.retain(|_, slot| now.saturating_sub(slot.created) < BATCH_RETENTION);
     if batches.contains_key(id) {
         return Err("batch_exists");
     }
-    let now = unix_now();
-    // TTL: брошенный клиентом батч не держит id вечно.
-    batches.retain(|_, slot| now.saturating_sub(slot.created) < BATCH_RETENTION);
     while batches.len() >= MAX_BATCHES {
         let oldest_done = batches
             .iter()
@@ -4315,7 +4443,11 @@ pub(crate) fn restore_batches(state: &V0State, records: &[DownloadRecord]) {
         let slot = batches
             .entry(batch_id.to_owned())
             .or_insert_with(|| BatchSlot {
-                created: record.created_at,
+                // ⛔ `created` из истории: после TTL-проверки (она теперь идёт
+                // ДО проверки на дубль) восстановленный суточный id вычищался
+                // сразу же, и повтор батча после рестарта проходил как новый
+                // заказ. Для восстановленных отсчёт начинается с загрузки.
+                created: unix_now(),
                 done: Some(Vec::new()),
             });
         if let Some(done) = slot.done.as_mut() {
@@ -4323,7 +4455,7 @@ pub(crate) fn restore_batches(state: &V0State, records: &[DownloadRecord]) {
                 done.push((record.remote_path.clone(), record.id.clone()));
             }
         }
-        slot.created = slot.created.min(record.created_at);
+        let _ = record.created_at;
     }
 }
 
@@ -4332,16 +4464,21 @@ async fn v0_session(State(state): State<ApiState>, headers: HeaderMap) -> Respon
         return unauthorized();
     }
     let config = state.engine.config();
+    // ⛔ `loggedIn` был зашит в `true`: при оборванной сессии клиент считал
+    // бэкенд живым и продолжал слать заказы. Источник правды — движок.
+    let connected = state.engine.session_loss().is_none();
     Json(json!({
         "id": state.v0.session_id,
-        "loggedIn": true,
-        "isLoggedIn": true,
+        "loggedIn": connected,
+        "isLoggedIn": connected,
         "username": config.username,
         "address": config.server_address,
         "port": config.listen_port,
         "avatar": null,
-        "isAdmin": true,
-        "version": env!("CARGO_PKG_VERSION"),
+        // `read_only` — не админ: клиент по этому полю показывает управление.
+        "isAdmin": admin_access(&state, &headers),
+        // Версия — та, что заявлена для v0 (SLSKD_ROUTE_SHAPE_FLOOR), а не наша.
+        "version": v0_reported_version(),
     }))
     .into_response()
 }
@@ -4353,19 +4490,21 @@ async fn v0_application(State(state): State<ApiState>, headers: HeaderMap) -> Re
         return unauthorized();
     }
     let config = state.engine.config();
+    let connected = state.engine.session_loss().is_none();
+    let version = v0_reported_version();
     Json(json!({
-        "application": { "version": env!("CARGO_PKG_VERSION") },
+        "application": { "version": version },
         "server": {
             "address": config.server_address,
             "ipEndPoint": null,
-            "state": "Connected, LoggedIn",
+            "state": if connected { "Connected, LoggedIn" } else { "Disconnected" },
             "username": config.username,
-            "isConnected": true,
-            "isLoggedIn": true,
+            "isConnected": connected,
+            "isLoggedIn": connected,
             "isTransitioning": false,
         },
         "shares": {},
-        "system": { "version": env!("CARGO_PKG_VERSION") },
+        "system": { "version": version },
     }))
     .into_response()
 }

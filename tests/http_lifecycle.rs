@@ -1984,6 +1984,58 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// ⛔ `text/plain` — «простой» тип: такой POST не требует CORS-preflight,
+        /// и чужая страница могла отправить демону JSON-команду, если он
+        /// разбирает тело при любом Content-Type. Требуем application/json.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn plain_text_body_is_rejected_with_415() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let key = "ctype-key-0123456789";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(key.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/downloads")
+                        .header("x-api-key", key)
+                        .header("content-type", "text/plain")
+                        .body(Body::from(r#"{"user":"peer","remotePath":"a"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                415,
+                "текстовое тело обязано получить 415"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            // Тело обязано быть JSON-объектом: код у axum и у нашего
+            // экстрактора разный, но клиент должен получить машиночитаемую
+            // ошибку, а не `text/plain`.
+            let value: serde_json::Value = serde_json::from_slice(&body).expect("тело 415 — JSON");
+            assert!(
+                value.get("code").is_some(),
+                "у 415 обязан быть code: {value}"
+            );
+            engine.shutdown().await.unwrap();
+        }
+
         /// ⛔ Ветки отказа HTTP-слоя не покрывал ни один тест: `http_lifecycle`
         /// бил по happy path, и `api.rs` держал 29.5 % строк. Здесь пачка
         /// заведомо неверных запросов с одним правилом: ни один не отвечает 5xx
