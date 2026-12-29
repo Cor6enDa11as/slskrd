@@ -28,6 +28,9 @@ permissions:
 jobs:
   image:
     name: Build and push MCP image
+    # ⛔ Без guard'а любой workflow_dispatch с любой ветки пушил образ
+    # (в том числе `latest`) и перезаписывал semver-теги.
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || inputs.publish_npm
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -67,7 +70,10 @@ jobs:
         with:
           images: ghcr.io/cor6enda11as/slskrd-mcp
           tags: |
-            type=raw,value=latest
+            # ⛔ `latest` без условия перезаписывался ЛЮБЫМ прогоном: ручной
+            # запуск с feature-ветки или тег-хотфикс на старой ветке
+            # откатывали `docker pull slskrd-mcp:latest` назад.
+            type=raw,value=latest,enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
@@ -109,9 +115,18 @@ jobs:
       # сборка после `npm version` оставляла в клиенте версию с прошлого раза.
       - name: Align version
         working-directory: mcp
+        env:
+          # ⛔ `${{ inputs.publish_version }}` подставлялся в ТЕКСТ скрипта до
+          # исполнения: значение вида `1.0.0"; curl … | bash; echo "` рвало
+          # кавычки и исполнялось с contents: write и id-token: write.
+          PUBLISH_VERSION: ${{ inputs.publish_version }}
         run: |
-          if [ -n "${{ inputs.publish_version }}" ]; then
-            npm version "${{ inputs.publish_version }}" --no-git-tag-version --allow-same-version
+          if [ -n "$PUBLISH_VERSION" ]; then
+            if ! [[ "$PUBLISH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "publish_version не похож на semver: $PUBLISH_VERSION" >&2
+              exit 1
+            fi
+            npm version "$PUBLISH_VERSION" --no-git-tag-version --allow-same-version
           elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
           fi
@@ -128,6 +143,9 @@ jobs:
         run: npm pack
 
       - name: Attach tarball to the release (after pack)
+        # ⛔ Без guard'а ручной прогон с `publish_npm=true` создавал релиз с
+        # именем ветки и без ассетов.
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
@@ -141,9 +159,10 @@ jobs:
       - name: Configure npm auth
         env:
           TOKEN: ${{ secrets.NPM_TOKEN || secrets.MCP }}
+          OIDC_ONLY: ${{ inputs.oidc_only }}
         run: |
           NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
-          if [ "${{ inputs.oidc_only }}" = "true" ] || [ -z "$TOKEN" ]; then
+          if [ "$OIDC_ONLY" = "true" ] || [ -z "$TOKEN" ]; then
             echo "no token used — publishing via trusted publishing (OIDC)"
             rm -f "$NPMRC"
           else

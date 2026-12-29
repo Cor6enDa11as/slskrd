@@ -76,6 +76,10 @@ jobs:
   release:
     name: Publish release
     needs: build
+    # ⛔ Без guard'а ручной прогон (`workflow_dispatch`) с ветки публиковал
+    # релиз с тегом = именем ветки (`github.ref_name`), хотя комментарий выше
+    # обещает «проверить сборку, не выпуская тег».
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
       - name: Download artifacts
