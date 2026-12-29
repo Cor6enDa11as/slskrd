@@ -3,6 +3,44 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.17
+
+**Web interface**
+
+- `esc()` now escapes the apostrophe: the replacement entry existed in the map, but `'` was
+  missing from the regex class, so it passed through untouched.
+- Rows are no longer rebuilt while the pointer is down over a table (the "pause" button could
+  become "cancel" between mousedown and mouseup); deferred structural updates are applied on
+  release, and `dlInteraction` no longer sticks when the button is released outside the window.
+- The TOTP backup-codes panel survives a state reload (a language switch used to hide it for
+  good), and the TOTP password/secret/URI are cleared as soon as they are no longer needed.
+- `clearSensitiveDom()` wipes the revealed API key, the TOTP secret and codes, the password
+  field, tables and the selection on logout.
+- A freshly rotated API key is no longer erased by the settings reload, so the value shown is
+  the value in use.
+- Polling is a single chain (`scheduleTick` + `tickTimer`): logout cancels the timer and bumps
+  the generation, so a second login cannot start a parallel chain.
+- `/api/peers` responses carry a generation counter: a slow answer for the previous filter can
+  no longer overwrite the current list.
+- Uploads and search results are not rebuilt under the pointer; `searchBest` restores its state
+  from data instead of unblocking unconditionally.
+- `confirm()` before changing web credentials and before cancelling an active upload.
+- `data-size` goes through `esc()`; `otpauth://` is checked before becoming a link; the peer's
+  path separator is preserved when ordering a file; "copy" no longer copies the "not set"
+  placeholder; percentages and peer success rate are finite-checked.
+
+**Engine**
+
+- `delete` with `files: true` treats a missing download root as "nothing to remove" instead of
+  failing and keeping the record in history.
+
+**Tooling**
+
+- Coverage gate no longer drops the `src/*.rs` copies compiled into `tests/`, and prints the
+  measured file list.
+- `manifest` fuzz target (transfer admission manifest); nightly `fuzz` and `soak` workflows.
+- Guard test for `esc()` runs the real function in node instead of matching a substring.
+
 ## 0.12.16
 
 **Security and startup**
