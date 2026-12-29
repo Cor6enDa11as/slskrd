@@ -3,6 +3,21 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.23
+
+- Webhook outbox: a corrupt queue file is quarantined instead of being overwritten with an empty one;
+  an unreadable file blocks writes instead of erasing it; `persist()` is serialised (io mutex, snapshot
+  after the lock), uses a unique temp name and fsyncs the directory; the file is 0600 and `Debug` no
+  longer prints the URL (it usually carries the token); `prune()` only writes when something changed.
+- Track key: a leading track number is stripped only together with its separator (numeric titles such
+  as "1979" and "505" no longer collide, "99 Luftballons" stays a title), case folding is Unicode
+  ("Группа Крови" == "группа крови"), the key is never empty, and the tests use the shipped function
+  instead of a copy.
+- Gates: `check-unsafe.py` fails on an empty tree, strips strings/comments, counts `unsafe {` blocks
+  and requires `// SAFETY:` next to the block; `openapi-drift.py` fails when a `.route(` call cannot be
+  parsed and compares path shapes instead of parameter names; `compose-smoke.sh` uses a per-run image
+  tag and checks the actual uid.
+
 ## 0.12.22
 
 - `placeInQueue` in the v0 transfer projection is the real queue position instead of always `null`.
