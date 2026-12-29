@@ -2,49 +2,10 @@
 //!
 //! Сети не нужно: это чистая логика выбора того, что показать агенту.
 
-/// Ключ «того же трека»: ПАПКА (альбом/концерт) + имя без расширения, без
-/// ведущего номера и без префикса «Артист - Альбом - », нормализованное.
-///
-/// ⛔ Полный путь не годится: у разных пиров одна и та же запись лежит под
-/// разными корнями (`shared\\` против `music\\`), а папка альбома совпадает.
-/// Но и одного имени мало: `1-01 Blind.flac` есть и в альбоме 1994, и в
-/// MTV Unplugged — ключ «blind» у обеих версий склеивал их, и одна версия
-/// молча исчезала из выдачи (найдено ревью Claude, подтверждено живым
-/// замером). Поэтому папка — часть ключа.
-fn track_key(path: &str) -> String {
-    // ⛔ `Path::parent` на Linux не режет по `\\` — а пути Soulseek такие.
-    let folder = path
-        .rsplit_once(['\\', '/'])
-        .map(|(head, _)| head.rsplit(['\\', '/']).next().unwrap_or(head))
-        .map(|p| p.to_ascii_lowercase())
-        .unwrap_or_default();
-    let name = path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&name);
-    // «01 - Blind», «01. Blind», «01_BLIND» -> «blind»
-    let mut text = stem.trim().trim_start_matches(|c: char| c.is_ascii_digit());
-    while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
-        text = rest;
-    }
-    // «Korn - Korn - 01 - Blind» -> «blind»: срезаем всё до последнего « - ».
-    if let Some((_, tail)) = text.rsplit_once(" - ") {
-        text = tail;
-    }
-    let text = text.trim_start_matches(|c: char| c.is_ascii_digit());
-    let mut text = text.trim_start_matches(|c: char| " -._".contains(c));
-    while let Some(rest) = text.strip_prefix(|c: char| " -._".contains(c)) {
-        text = rest;
-    }
-    let title = text.trim();
-    if folder.is_empty() {
-        title.to_owned()
-    } else {
-        format!("{folder}/{title}")
-    }
-}
+// ⛔ Раньше здесь лежала КОПИЯ `track_key` из `src/track.rs`: тесты проверяли
+// копию, а не поставляемый код — и разошлись с ним молча. Теперь берём функцию
+// из библиотеки: расхождение невозможно.
+use slskrd::track::track_key;
 
 #[test]
 fn same_track_from_different_roots_of_one_album_has_one_key() {
@@ -61,6 +22,53 @@ fn two_versions_of_one_title_under_different_albums_keep_different_keys() {
     assert_ne!(
         studio, unplugged,
         "разные версии трека не должны схлопываться в один ключ"
+    );
+}
+
+#[test]
+fn versions_in_one_folder_keep_different_keys() {
+    // Одна папка, один альбом, разные версии: прежний код срезал всё до
+    // последнего « - » и обе давали «radio edit» / «extended» — либо, если
+    // суффикс совпадал, один и тот же ключ у РАЗНЫХ треков.
+    assert_ne!(
+        track_key("peer\\Album\\Blind - Radio Edit.flac"),
+        track_key("peer\\Album\\Blind - Extended.flac"),
+    );
+    assert_ne!(
+        track_key("peer\\Album\\Blind - Remastered.flac"),
+        track_key("peer\\Album\\Gone - Remastered.flac"),
+        "суффикс версии не должен становиться ключом: 'blind - remastered' != 'gone - remastered'"
+    );
+}
+
+#[test]
+fn numeric_titles_are_not_swallowed_as_track_numbers() {
+    // Живой класс коллизий из ревью: «01 - 1979» и «02 - 505» давали один
+    // ключ «album/», потому что номер снимался без якоря и добирал название.
+    let a = track_key("Album\\01 - 1979.flac");
+    let b = track_key("Album\\02 - 505.flac");
+    assert_ne!(a, b, "цифровые НАЗВАНИЯ треков не должны схлопываться");
+    assert!(a.ends_with("1979") && b.ends_with("505"));
+}
+
+#[test]
+fn bare_number_title_is_not_a_track_number() {
+    // «99 Luftballons» — название, а не трек №99.
+    assert!(track_key("Album\\99 Luftballons.flac").contains("99 luftballons"));
+}
+
+#[test]
+fn key_is_never_empty() {
+    assert!(!track_key(".flac").is_empty());
+    assert!(!track_key("Album\\.flac").is_empty());
+}
+
+#[test]
+fn cyrillic_case_is_folded() {
+    assert_eq!(
+        track_key("Кино\\Группа Крови.flac"),
+        track_key("Кино\\группа крови.flac"),
+        "регистр кириллицы не должен порождать дубли"
     );
 }
 

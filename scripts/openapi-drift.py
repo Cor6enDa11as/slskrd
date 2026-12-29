@@ -27,6 +27,33 @@ STOP_RE = re.compile(r"\.with_state\s*\(|\.layer\s*\(|\.merge\s*\(|;")
 PARAM_RE = re.compile(r":([A-Za-z_][A-Za-z0-9_]*)")
 
 
+def skip_string(source, index):
+    """Вернуть позицию сразу за закрывающей кавычкой обычной строки."""
+    index += 1
+    while index < len(source):
+        if source[index] == "\\":
+            index += 2
+            continue
+        if source[index] == "\"":
+            return index + 1
+        index += 1
+    return index
+
+
+def skip_raw_string(source, index):
+    """`r\"…\"` и `r#\"…\"#` — вернуть позицию за закрывающими решётками."""
+    index += 1
+    hashes = 0
+    while index < len(source) and source[index] == "#":
+        hashes += 1
+        index += 1
+    if index >= len(source) or source[index] != "\"":
+        return index
+    closing = "\"" + "#" * hashes
+    end = source.find(closing, index + 1)
+    return len(source) if end < 0 else end + len(closing)
+
+
 def strip_test_modules(source):
     """Drop `#[cfg(test)] mod … { … }` blocks so test routers do not count."""
     while True:
@@ -38,6 +65,20 @@ def strip_test_modules(source):
         end = index
         while end < len(source):
             char = source[end]
+            # ⛔ Считать скобки по сырому тексту нельзя: `}` в строковом
+            # литерале или в комментарии внутри тестового модуля сбивал
+            # глубину, и гейт либо резал модуль не там, либо падал
+            # «unbalanced braces» на корректном коде.
+            if char == "/" and source.startswith("//", end):
+                newline = source.find("\n", end)
+                end = len(source) if newline < 0 else newline
+                continue
+            if char == "\"":
+                end = skip_string(source, end)
+                continue
+            if char == "r" and source.startswith("r\"", end):
+                end = skip_raw_string(source, end)
+                continue
             if char == "{":
                 depth += 1
             elif char == "}":
@@ -51,13 +92,27 @@ def strip_test_modules(source):
 
 
 def normalize(path):
-    """axum `:param` → OpenAPI `{param}`."""
-    return PARAM_RE.sub(r"{\1}", path)
+    """axum `:param` и OpenAPI `{param}` → единая форма `{}`.
+
+    ⛔ Сравнивать имена параметров буквально нельзя: переименование `:id` в
+    `:user_id` не меняет API, а гейт краснел. Форма пути важнее имени.
+    """
+    path = PARAM_RE.sub(r"{\1}", path)
+    return re.sub(r"\{[^/}]+\}", "{}", path)
 
 
 def code_routes(source):
     source = strip_test_modules(source)
     matches = list(ROUTE_RE.finditer(source))
+    # ⛔ `.route(P, get(h))` с путём-константой ROUTE_RE не видит вовсе, и
+    # маршрут молча исчезал из сравнения — гейт оставался зелёным при
+    # незадокументированном эндпоинте. Считаем вызовы и падаем на неразобранных.
+    calls = len(re.findall(r"\.route\s*\(", source))
+    if calls > len(matches):
+        raise ValueError(
+            f"{calls - len(matches)} из {calls} вызовов .route( не разобраны: "
+            "путь должен быть строковым литералом — иначе маршрут не проверяется"
+        )
     routes = set()
     for position, match in enumerate(matches):
         path = normalize(match.group(1))

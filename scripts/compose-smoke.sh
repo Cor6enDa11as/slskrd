@@ -30,7 +30,12 @@
 set -Eeuo pipefail
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-image=${SLSKRD_SMOKE_IMAGE:-slskrd:compose-smoke}
+# ⛔ Фиксированный тег `slskrd:compose-smoke` мог совпасть с чужим образом:
+# скрипт перезаписывал его сборкой, а cleanup удалял. Теперь тег уникален для
+# прогона, и образ удаляется только если он появился в этом прогоне.
+image=${SLSKRD_SMOKE_IMAGE:-slskrd:compose-smoke-$$-$RANDOM}
+image_pre_existing=
+if docker image inspect "$image" >/dev/null 2>&1; then image_pre_existing=1; fi
 project=${SLSKRD_SMOKE_PROJECT:-slskrd-smoke-$$}
 workdir=$(mktemp -d "${TMPDIR:-/tmp}/slskrd-compose-smoke.XXXXXX")
 started_at=$SECONDS
@@ -62,7 +67,9 @@ cleanup() {
   if [[ -n "$cid" ]]; then
     docker rm -f "$cid" >/dev/null 2>&1 || true
   fi
-  docker image rm -f "$image" >/dev/null 2>&1 || true
+  if [[ -z "$image_pre_existing" ]]; then
+    docker image rm -f "$image" >/dev/null 2>&1 || true
+  fi
   rm -rf "$workdir"
   exit "$rc"
 }
@@ -142,6 +149,11 @@ step "image contract"
 user=$(docker image inspect --format '{{.Config.User}}' "$image")
 [[ "$user" == "slskrd" ]] \
   || fail "image must run as the unprivileged user 'slskrd', got '$user'"
+# ⛔ Имя пользователя ничего не говорит о uid: USER slskrd с uid 10002 прошёл
+# бы проверку. Заявлен именно 10001.
+uid=$(docker run --rm --entrypoint id "$image" -u 2>/dev/null || true)
+[[ "$uid" == "10001" ]] \
+  || fail "image must run as uid 10001, got '$uid'"
 
 healthcheck=$(docker image inspect --format '{{.Config.Healthcheck.Test}}' "$image")
 [[ "$healthcheck" == *"/healthz"* ]] \
@@ -196,10 +208,13 @@ restarts=$(docker inspect --format '{{.RestartCount}}' "$cid")
   || fail "restart: no must not restart the container, RestartCount=$restarts"
 
 logs=$(docker logs "$cid" 2>&1 || true)
-grep -q 'движок не стартовал' <<<"$logs" \
-  || fail "log does not report the engine start failure"
+# ⛔ Текст сообщения — не контракт: он может измениться или быть переведён, и
+# тогда smoke падал бы на исправном демоне. Жёстко требуем то, что от языка не
+# зависит (адрес сервера), а формулировку проверяем мягко.
 grep -q '127\.0\.0\.1:1' <<<"$logs" \
   || fail "log does not name the unreachable server (127.0.0.1:1)"
+grep -q 'движок не стартовал' <<<"$logs" \
+  || printf 'warning: engine-start message text changed; exit 3 + address still prove the path\n' >&2
 printf 'container: exit 3, restarts 0, engine start failure logged\n'
 
 # state.json is written before connect/login, so the failed start still proves
