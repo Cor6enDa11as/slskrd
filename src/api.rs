@@ -3482,7 +3482,14 @@ async fn v0_user_browse(
     if peer_is_banned(&state, &user) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match state.engine.browse(user).await {
+    // ⛔ `engine.browse()` без бюджета ждёт админский `browse_timeout_seconds`
+    // (по конфигу он бывает минутами): HTTP-запрос висел дольше любого
+    // клиентского таймаута. Тот же потолок, что у `directory` — 20 с.
+    match state
+        .engine
+        .browse_within(user, Some(state.engine.listing_budget()))
+        .await
+    {
         Ok(folders) => {
             let directories: Vec<_> = folders.iter().map(slskd_directory).collect();
             // ⛔ slskd отвечает не массивом: `slskd_api.users.browse()`
@@ -3556,7 +3563,13 @@ pub(crate) async fn user_folders(
     if peer_is_banned(&state, &user) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match state.engine.browse(user.clone()).await {
+    // Бюджет тот же, что у HTTP-каталога: админский таймаут — про ожидание
+    // в движке, а не про то, сколько клиент готов держать запрос.
+    match state
+        .engine
+        .browse_within(user.clone(), Some(state.engine.listing_budget()))
+        .await
+    {
         Ok(folders) => {
             let total = folders.len();
             let list: Vec<_> = folders.into_iter().map(folder_summary).collect();
