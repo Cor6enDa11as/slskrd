@@ -1985,6 +1985,81 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// ⛔ Ветки отказа HTTP-слоя не покрывал ни один тест: `http_lifecycle`
+        /// бил по happy path, и `api.rs` держал 29.5 % строк. Здесь пачка
+        /// заведомо неверных запросов с одним правилом: ни один не отвечает 5xx
+        /// и не роняет процесс, а ошибка остаётся JSON-объектом.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn malformed_requests_are_rejected_not_crashed() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let key = "reject-key-0123456789";
+            let app = crate::api::router(
+                engine.clone(),
+                Some(key.into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory("admin", "longenough")),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+
+            let cases: Vec<(&str, &str, &str)> = vec![
+                ("POST", "/api/downloads", "{"),
+                ("POST", "/api/downloads", r#"{"user": 42}"#),
+                ("POST", "/api/downloads", r#"{"user":"peer","files":[]}"#),
+                ("POST", "/api/searches", "{}"),
+                (
+                    "POST",
+                    "/api/downloads/delete",
+                    r#"{"ids":["nonexistent"]}"#,
+                ),
+                ("POST", "/api/downloads/nonexistent/pause", ""),
+                ("POST", "/api/downloads/nonexistent/retry", ""),
+                ("GET", "/api/downloads?limit=0", ""),
+                ("GET", "/api/downloads?limit=-1", ""),
+                ("GET", "/api/downloads?limit=abc", ""),
+                ("GET", "/api/downloads?limit=999999", ""),
+                ("GET", "/api/downloads/nonexistent", ""),
+                ("GET", "/api/peers?banned_only=maybe", ""),
+                ("GET", "/api/queue?limit=NaN", ""),
+            ];
+
+            for (method, uri, body) in cases {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("x-api-key", key)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status().as_u16();
+                assert!(
+                    status < 500,
+                    "{method} {uri} ответил {status}: серверная ошибка на битом входе"
+                );
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                if !body.is_empty() {
+                    assert!(
+                        serde_json::from_slice::<serde_json::Value>(&body).is_ok(),
+                        "{method} {uri}: тело ошибки не JSON — {}",
+                        String::from_utf8_lossy(&body)
+                    );
+                }
+            }
+            engine.shutdown().await.unwrap();
+        }
+
         /// ⛔ Один `Option` схлопывал «поля нет» и «явный null»: любой батч БЕЗ
         /// `options` получал 500 («options is required»), то есть заказ без
         /// каталога был невозможен, хотя по контракту файл ложится в корень v0.
