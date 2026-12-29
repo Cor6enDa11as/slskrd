@@ -4040,6 +4040,10 @@ fn camelize_keys(value: serde_json::Value) -> serde_json::Value {
 const SEARCH_RETENTION: Duration = Duration::from_secs(30 * 60);
 /// Сколько поисков держать одновременно (защита от роста памяти).
 const MAX_SEARCHES: usize = 64;
+
+/// Потолок клиентского `searchTimeout` (мс). slskd ждёт 15-60 с; больше — это
+/// не «искать дольше», а дольше держать единственный permit поиска.
+const MAX_SEARCH_TIMEOUT_MS: u64 = 60_000;
 /// Предел записей батчей, помним последние.
 const MAX_BATCHES: usize = 256;
 
@@ -4723,6 +4727,9 @@ fn events_response(state: &ApiState, headers: &HeaderMap, query: &EventsQuery) -
     if query.limit == 0 {
         return (StatusCode::BAD_REQUEST, "Limit must be greater than zero").into_response();
     }
+    // ⛔ `limit` уходил в движок как есть: `u32::MAX` — это попытка выделить
+    // память под всю страницу. Потолок 1000, как у списка загрузок.
+    let limit = (query.limit as usize).min(1000);
     let offset = usize::try_from(query.offset).unwrap_or(usize::MAX);
     // Один захват блокировки: иначе `X-Total-Count` разъезжается со страницей.
     // Курсор (`after`) приоритетнее: он переживает вытеснение из кольца.
@@ -4732,12 +4739,8 @@ fn events_response(state: &ApiState, headers: &HeaderMap, query: &EventsQuery) -
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(after) => state
-            .engine
-            .events_page_from(Some(after), query.limit as usize),
-        None => state
-            .engine
-            .events_page_with_total(offset, query.limit as usize),
+        Some(after) => state.engine.events_page_from(Some(after), limit),
+        None => state.engine.events_page_with_total(offset, limit),
     };
     let mut response = Json(json!(page)).into_response();
     // ⛔ Заголовок — ОБЩЕЕ число записей, не размер страницы: по нему клиент
@@ -4883,11 +4886,38 @@ async fn v0_directories(
         return unauthorized();
     }
     let root = state.engine.config().v0_download_dir.clone();
-    match list_directories(&root, query.recursive) {
-        Ok(entries) => Json(json!(entries)).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!(error))).into_response(),
+    // ⛔ Обход — синхронные `read_dir`/`symlink_metadata` на каждый каталог:
+    // на сетевом томе или большом дереве это секунды работы воркера рантайма,
+    // и всё HTTP (healthz, SSE) стояло. Уводим в blocking-пул.
+    let recursive = query.recursive;
+    match tokio::task::spawn_blocking(move || list_directories(&root, recursive)).await {
+        Ok(Ok(entries)) => Json(json!(entries)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error, "code": "listing_failed"})),
+        )
+            .into_response(),
+        Err(_) => internal_error(),
     }
 }
+
+/// Идентификатор от клиента: до 128 символов из `[A-Za-z0-9._-]`.
+///
+/// ⛔ Лимит тела — 2 МиБ, и id без проверки мог быть почти мегабайтом: он
+/// клонируется в каждый ответ, а `batchId` персистится в КАЖДОЙ записи истории
+/// (`state.json` пухнет мультипликативно). Плюс перевод строки в id подделывал
+/// строки журнала.
+fn valid_client_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Потолок записей листинга: 20k каталогов — это уже мегабайты JSON, а обход
+/// медленного тома держал бы воркер рантайма.
+const MAX_DIRECTORY_ENTRIES: usize = 5000;
 
 fn list_directories(root: &str, recursive: bool) -> Result<Vec<serde_json::Value>, String> {
     let root_path = std::path::Path::new(root);
@@ -4922,10 +4952,11 @@ fn list_directories(root: &str, recursive: bool) -> Result<Vec<serde_json::Value
                 queue.push(path);
             }
         }
-        if !recursive {
+        if !recursive || entries.len() >= MAX_DIRECTORY_ENTRIES {
             break;
         }
     }
+    entries.truncate(MAX_DIRECTORY_ENTRIES);
     Ok(entries)
 }
 
@@ -4941,7 +4972,15 @@ pub(crate) struct V0SearchRequest {
     #[serde(default, alias = "filterResponses")]
     #[allow(dead_code)]
     filter_responses: Option<bool>,
-    #[serde(default)]
+    // ⛔ Без алиаса поле не доезжало: camel_key опускает только первую
+    // заглавную, и `minimumPeerUploadSpeed` от клиента не совпадал с
+    // `minimum_peer_upload_speed`. Порог молча игнорировался — ровно тот
+    // дефект, который комментарий ниже объявлял исправленным.
+    #[serde(
+        default,
+        alias = "minimumPeerUploadSpeed",
+        alias = "minimum_peer_upload_speed"
+    )]
     minimum_peer_upload_speed: Option<u32>,
 }
 
@@ -4966,11 +5005,20 @@ async fn v0_create_search(
         )
             .into_response();
     }
-    let id = request
-        .id
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let id = match request.id.map(|id| id.trim().to_owned()) {
+        Some(id) if !id.is_empty() && !valid_client_id(&id) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "id: до 128 символов [A-Za-z0-9._-]",
+                    "code": "invalid_id",
+                })),
+            )
+                .into_response()
+        }
+        Some(id) if !id.is_empty() => id,
+        _ => uuid::Uuid::new_v4().to_string(),
+    };
 
     let entry = Arc::new(SearchEntry::new(id.clone(), text));
     {
@@ -5034,10 +5082,38 @@ async fn v0_create_search(
             entry.finish("Completed, Cancelled", Vec::new());
             return;
         }
-        let timeout = search_timeout.map(std::time::Duration::from_millis);
-        let outcome = engine
-            .search_with_options(entry.text.clone(), timeout, Some(entry.cancelled.clone()))
-            .await;
+        // ⛔ Клиентский `searchTimeout` — единственный предел: `u64::MAX`
+        // держал единственный permit поиска почти вечно, и все остальные
+        // висели на `acquire()`. Потолок 60 с, как у slskd по умолчанию.
+        let timeout = search_timeout
+            .map(|millis| std::time::Duration::from_millis(millis.min(MAX_SEARCH_TIMEOUT_MS)));
+        // ⛔ Паника внутри библиотеки разматывала задачу, `entry.finish`
+        // не вызывался, и запись оставалась Running навсегда (вытесняются
+        // только завершённые). У батчей есть BatchGuard, у поиска не было.
+        let outcome = match tokio::spawn({
+            let engine = engine.clone();
+            let text = entry.text.clone();
+            let cancelled = entry.cancelled.clone();
+            async move {
+                engine
+                    .search_with_options(text, timeout, Some(cancelled))
+                    .await
+            }
+        })
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(join_error) => {
+                tracing::error!(
+                    event = "v0.search.task_panicked",
+                    id = %entry.id,
+                    error = %join_error
+                );
+                drop(permit);
+                entry.finish("Completed, Errored", Vec::new());
+                return;
+            }
+        };
         drop(permit);
         let cancelled = entry.cancelled.load(Ordering::Acquire);
         match outcome {
@@ -5364,10 +5440,17 @@ async fn v0_cancel_download(
     if record.user != user {
         return (StatusCode::NOT_FOUND, Json(json!("transfer not found"))).into_response();
     }
-    if matches!(record.status.as_str(), "queued" | "running") {
-        // Отмена асинхронна; ошибку движка («уже не активна») не превращаем
-        // в 500 — клиент всё равно убирает запись.
-        let _ = state.engine.cancel(&id).await;
+    // ⛔ `paused` не отменялся вовсе: с `?remove=true` удаление шло по живой
+    // приостановленной записи, движок отказывал, отказ проглатывался — клиент
+    // получал 204 при живой записи. Отмена покрывает и паузу.
+    if matches!(record.status.as_str(), "queued" | "running" | "paused") {
+        // Отмена асинхронна; «уже не активна» — не 500: клиент всё равно
+        // убирает запись.
+        if let Err(error) = state.engine.cancel(&id).await {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+        }
     }
     if query.remove {
         // ⛔ Снимок `record` сделан ДО `cancel().await`: передача могла успеть
@@ -5378,7 +5461,13 @@ async fn v0_cancel_download(
             .state
             .download(&id)
             .is_none_or(|fresh| fresh.status == "succeeded");
-        let _ = state.engine.delete(&id, !keep_files).await;
+        // ⛔ Сбой записи состояния проглатывался: ответ 204 «удалено», хотя
+        // durable-состояние неопределённо, и повтор мог создать дубль.
+        if let Err(error) = state.engine.delete(&id, !keep_files).await {
+            if let Some(response) = persistence_failure(&error) {
+                return response;
+            }
+        }
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -5801,10 +5890,16 @@ async fn v0_enqueue_user(
         },
         None => Some(String::new()),
     };
-    let batch_id = id
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let batch_id =
+        match id.map(|id| id.trim().to_owned()) {
+            Some(id) if !id.is_empty() && !valid_client_id(&id) => return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "id: до 128 символов [A-Za-z0-9._-]", "code": "invalid_id"})),
+            )
+                .into_response(),
+            Some(id) if !id.is_empty() => id,
+            _ => uuid::Uuid::new_v4().to_string(),
+        };
     // ⛔ Раньше оба отказа были одной голой строкой без `code`: клиент не мог
     // отличить «этот id уже занят» (меняй id) от «реестр полон» (повтори позже).
     if let Err(code) = reserve_batch(&state.v0, &batch_id) {
@@ -5924,11 +6019,18 @@ async fn v0_batch(
     if let Some(response) = batch_size_rejection(request.files.len()) {
         return response;
     }
-    let batch_id = request
-        .id
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // `batchId` персистится в каждой записи истории: мегабайтный id раздувал
+    // `state.json` мультипликативно, а перевод строки в нём подделывал журнал.
+    let batch_id =
+        match request.id.map(|id| id.trim().to_owned()) {
+            Some(id) if !id.is_empty() && !valid_client_id(&id) => return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "id: до 128 символов [A-Za-z0-9._-]", "code": "invalid_id"})),
+            )
+                .into_response(),
+            Some(id) if !id.is_empty() => id,
+            _ => uuid::Uuid::new_v4().to_string(),
+        };
     // ⛔ Раньше оба отказа были одной голой строкой без `code`: клиент не мог
     // отличить «этот id уже занят» (меняй id) от «реестр полон» (повтори позже).
     if let Err(code) = reserve_batch(&state.v0, &batch_id) {
