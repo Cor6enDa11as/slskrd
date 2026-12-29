@@ -46,7 +46,7 @@ succeeded   8282410 B  …/compat-test/Bola/Soup/07 - Pendulus.mp3
 Staging was honoured: files landed under the requested destination `compat-test/…` inside the
 configured download root, exactly as a v0 client expects.
 
-## Status after the 0.12.0 run (updated 2026-12-29, slskrd 0.12.18)
+## Status after the 0.12.0 run (updated 2026-12-30, slskrd 0.12.23)
 
 The run above is a snapshot of **0.12.0**. Five of the gaps it found are closed; the table is
 kept as-is on purpose, because a compatibility log that gets silently rewritten is worthless.
@@ -113,7 +113,7 @@ services:
 
 * Lidarr was configured through its REST API (root folder, quality profile, one artist,
   `RefreshArtist`), then soularr pointed at slskrd via `config.ini` (`host_url`,
-  `api_key` from `/root/.slskrd_api_token`).
+  `api_key` read from the daemon's `<state_dir>/api_token`).
 * A logging proxy recorded each request/response pair (`probe.out`); the same requests were
   replayed by hand with `curl` to confirm the codes without the proxy in the path.
 * Downloads were ordered with `destination = compat-test` so the run could not touch the
