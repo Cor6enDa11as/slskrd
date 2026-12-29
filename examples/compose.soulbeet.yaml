@@ -6,8 +6,12 @@
 #   cd examples
 #   cp slskrd.env .env                       # set SLSKRD_PASSWORD and SLSKRD_API_TOKEN
 #   sed -i 's/your-soulseek-login/YOUR_LOGIN/' slskrd.soulbeet.toml
-#   mkdir -p downloads music/_default
-#   chown -R 10001:10001 downloads           # slskrd runs as uid 10001
+#   mkdir -p downloads music/_default slskrd-state
+#   # slskrd runs as uid 10001: it must be able to write state.json, web_auth.json
+#   # and api_token, so BOTH directories belong to that uid. Without this the daemon
+#   # starts and cannot persist anything (a bind-mounted dir is created by the host
+#   # as root:root — a named volume would inherit the image's ownership).
+#   chown -R 10001:10001 downloads slskrd-state
 #   docker compose -f compose.soulbeet.yaml --env-file .env up -d
 #
 # Then open Soulbeet at http://localhost:9765, sign in with admin / admin and
@@ -19,8 +23,10 @@ services:
     image: docker.io/docccccc/soulbeet:${SOULBEET_TAG:-latest-full}
     container_name: soulbeet
     restart: unless-stopped
+    # ⛔ Публиковать на все интерфейсы нельзя: первый вход Soulbeet — admin/admin,
+    # а в его базе лежит админский ключ slskrd. Loopback по умолчанию.
     ports:
-      - "${SOULBEET_PORT:-9765}:9765"
+      - "127.0.0.1:${SOULBEET_PORT:-9765}:9765"
     environment:
       - DATABASE_URL=sqlite:/data/soulbeet.db
       - DOWNLOAD_PATH=/downloads
@@ -76,6 +82,10 @@ services:
     environment:
       SLSKRD_PASSWORD: ${SLSKRD_PASSWORD:?set SLSKRD_PASSWORD in .env}
       SLSKRD_API_TOKEN: ${SLSKRD_API_TOKEN:?set SLSKRD_API_TOKEN in .env}
+      # ⛔ Без кредов веб-морды демон стартует с admin/admin и выходит с кодом 2
+      # на внешнем бинде; в контейнере бинд — 0.0.0.0:5030.
+      SLSKRD_WEB_USERNAME: ${SLSKRD_WEB_USERNAME:?set SLSKRD_WEB_USERNAME in .env}
+      SLSKRD_WEB_PASSWORD: ${SLSKRD_WEB_PASSWORD:?set SLSKRD_WEB_PASSWORD in .env}
     volumes:
       - ./slskrd.soulbeet.toml:/etc/slskrd/slskrd.toml:ro
       - ./slskrd-state:/var/lib/slskrd

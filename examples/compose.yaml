@@ -1,9 +1,15 @@
 # Example: slskrd in a container.
 #
 #   cd examples
-#   cp slskrd.env .env          # edit SLSKRD_PASSWORD / SLSKRD_API_TOKEN
+#   cp slskrd.env .env          # SLSKRD_PASSWORD, SLSKRD_API_TOKEN and the web
+#                               # credentials are REQUIRED — see the comments there
 #   cp slskrd.docker.toml slskrd.toml   # edit username / share_dirs
 #   docker compose up -d --build
+#
+# ⛔ Both requirements come from the daemon itself, not from compose: it refuses to
+# start on a non-loopback bind without an API key (`src/config.rs`) and exits with
+# code 2 when the web credentials are still admin/admin on an exposed bind
+# (`src/main.rs`). The container binds 0.0.0.0, so both apply.
 #
 # The API is published on host loopback only; put a reverse proxy in front
 # if it must be reachable from other machines.
@@ -30,7 +36,14 @@ services:
       - "127.0.0.1:${SLSKRD_HTTP_PORT:-5030}:5030"
     environment:
       SLSKRD_PASSWORD: ${SLSKRD_PASSWORD:?set SLSKRD_PASSWORD in .env}
-      SLSKRD_API_TOKEN: ${SLSKRD_API_TOKEN:-}
+      # ⛔ `:-` пропускал пустой токен, и демон отказывался стартовать на
+      # бинде 0.0.0.0:5030. `:?` делает требование явным в compose, а не в логе
+      # контейнера.
+      SLSKRD_API_TOKEN: ${SLSKRD_API_TOKEN:?set SLSKRD_API_TOKEN in .env}
+      # Без этих двух демон стартует с admin/admin и падает с кодом 2 на
+      # внешнем бинде (web_auth.default_password_exposed).
+      SLSKRD_WEB_USERNAME: ${SLSKRD_WEB_USERNAME:?set SLSKRD_WEB_USERNAME in .env}
+      SLSKRD_WEB_PASSWORD: ${SLSKRD_WEB_PASSWORD:?set SLSKRD_WEB_PASSWORD in .env}
     volumes:
       - ${SLSKRD_CONFIG_FILE:-./slskrd.toml}:/etc/slskrd/slskrd.toml:ro
       - slskrd-state:/var/lib/slskrd

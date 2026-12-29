@@ -11,6 +11,17 @@ username = "your-soulseek-login"
 # Password comes from SLSKRD_PASSWORD in the environment.
 # API token: SLSKRD_API_TOKEN in the environment (Soulbeet uses the same value
 # as SLSKD_API_KEY).
+#
+# ⛔ That is the ADMINISTRATOR key: Soulbeet stores it in its own database and the
+# stack runs it as the only client. The honest setup is a scoped key instead —
+# drop SLSKRD_API_TOKEN and give Soulbeet its own read-only machine key:
+#
+#   [api_keys.soulbeet]
+#   key = "long-random-string"
+#   role = "read_only"
+#
+# It can read and order downloads (that is all Soulbeet does) and cannot cancel,
+# delete, reorder, ban or touch the web credentials.
 
 # Incomplete transfers stay on the state volume; finished v0 files are moved
 # into the shared downloads folder below.

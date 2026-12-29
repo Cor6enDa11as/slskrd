@@ -57,8 +57,11 @@ slskrd /etc/slskrd/slskrd.toml
 ```bash
 sudo slskrd reset-password /etc/slskrd/slskrd.toml
 # напечатает: Новый пароль веб-морды: <32 hex-символа>
-sudo systemctl restart slskrd
 ```
+
+**Рестарт не нужен.** Демон перечитывает `web_auth.json` при следующем входе, живые сессии
+снимаются самим Reset, незавершённый TOTP снимается (тесты
+`reset_takes_effect_without_restart`, `reset_kills_live_sessions`).
 
 Команда читает из TOML только `state_dir`, записывает одноразовый хеш для `admin` и печатает
 пароль **один раз** в stdout (в журнал он не попадает). Войдите им и смените пару в
@@ -105,13 +108,15 @@ role = "read_only"                          # read_only | administrator
 cidr = "192.168.1.0/24,10.0.0.0/8"           # необязательно; пусто = любой адрес
 ```
 
-Клиент передаёт ключ как `X-API-Key: <ключ>` или `Authorization: Bearer <ключ>`.
+Клиент передаёт ключ как `X-API-Key: <ключ>` или `Authorization: Bearer <ключ>`
 
 `read_only` может:
 
 - `GET` что угодно (status, stats, diagnostics, downloads, peers, settings, чтение `/api/v0`);
-- `POST /api/searches`, `POST /api/fetch`, `POST /api/v0/searches`,
-  `POST /api/v0/transfers/downloads/batches`.
+- `POST /api/searches`, `/api/fetch`, `/api/downloads`, `/api/v0/searches`,
+  `/api/v0/transfers/downloads/batches`, `/api/v0/transfers/downloads/{user}`,
+  `/api/users/{name}/folder-order`, `/api/v0/users/{user}/directory` — читать каталог пира и
+  заказывать файл или папку: в этом и состоит «читать и заказывать» для этой роли.
 
 `read_only` **не может** удалять файлы, отменять/повторять/паузить загрузки, менять порядок
 очереди, банить пиров и трогать креды/ключи — на это `403 forbidden_for_read_only_key`.

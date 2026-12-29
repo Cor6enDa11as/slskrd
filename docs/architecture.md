@@ -1,7 +1,7 @@
 # Architecture
 
 How the daemon is put together, where to add a feature, and which invariants must not be
-broken. Code references are to `src/` at v0.10.x.
+broken. Code references are to `src/` at 0.12.23.
 
 ## Crates and modules
 
@@ -19,6 +19,10 @@ tests link the modules through `#[path]`, and `id`-based code must refer to them
 | `partial_identity` | lib | `.part` manifest: which peer/path/size produced a partial file |
 | `slskd_dest` | lib | mapping of `/api/v0` batches into `<v0_download_dir>/<destination>` |
 | `audio`, `track` | lib | audio metadata/tag helpers for folder orders |
+| `events` | lib | ring buffer + broadcast channel behind `/api/v0/events` and its SSE stream |
+| `totp` | bin | RFC 6238 second factor, backup codes, replay protection |
+| `webhook_outbox` | lib | durable queue of terminal outcomes for the webhook sender (survives restarts) |
+| `engine_control` | bin | pause/resume/cancel/priority/reorder commands against the engine |
 | `api` | bin | axum router, auth gate, all HTTP/v0 handlers |
 | `webauth` | bin | web credentials, argon2id, sessions, password reset, file writers |
 | `web` | bin | the embedded single-file UI (`web/index.html` via `include_str!`) |

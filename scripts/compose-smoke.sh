@@ -113,6 +113,8 @@ mkdir -p "$workdir/music"
 cat >"$workdir/.env" <<EOF
 SLSKRD_PASSWORD=compose-smoke-not-a-real-password
 SLSKRD_API_TOKEN=compose-smoke-token
+SLSKRD_WEB_USERNAME=compose-smoke
+SLSKRD_WEB_PASSWORD=compose-smoke-not-a-real-password
 SLSKRD_BUILD_CONTEXT=$repo_root
 SLSKRD_IMAGE=$image
 SLSKRD_RESTART=no

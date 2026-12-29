@@ -4074,7 +4074,7 @@
         "properties": {
           "filename": {
             "type": "string",
-            "description": "Полный путь на стороне пира, разделитель — бэкслеш"
+            "description": "Имя файла на стороне пира: лист, без пути (с 0.12.4) — эхо старых полных путей с бэкслешем не повторяется"
           },
           "size": {
             "type": "integer",
@@ -4105,8 +4105,15 @@
               ],
               "properties": {
                 "type": {
-                  "type": "integer",
-                  "description": "0 битрейт кбит/с, 1 длительность с, 2 VBR, 4 частота Гц, 5 разрядность бит"
+                  "type": "string",
+                  "enum": [
+                    "BitRate",
+                    "Length",
+                    "VariableBitRate",
+                    "SampleRate",
+                    "BitDepth"
+                  ],
+                  "description": "slskd sends the enum NAME as a string (JsonStringEnumConverter), not a number"
                 },
                 "value": {
                   "type": "integer"
