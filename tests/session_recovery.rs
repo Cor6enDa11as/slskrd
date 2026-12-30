@@ -82,6 +82,12 @@ mod engine {
             state: Arc<State>,
         }
 
+        /// Хранилище рядом с состоянием: сторожу сессии оно нужно, чтобы
+        /// сохранить состояние перед `exit(3)` при отказе в логине.
+        fn fixture_store(config: &Config) -> Store {
+            Store::new(&std::path::PathBuf::from(&config.state_dir))
+        }
+
         impl Fixture {
             fn new() -> Self {
                 let dir =
@@ -463,10 +469,12 @@ mod engine {
             let engine = f.engine();
             let mut client = Client::with_settings(ClientSettings::new("offline", "unused"));
 
-            // --- Сценарий 1: reconnect отклонён сервером ---
+            // --- Сценарий 0: логин занял второй клиент ---
+            // ⛔ Мгновенный перелогин устраивал пинг-понг вытеснений: сторож
+            // обязан НЕ переподключаться сразу, а назвать причину.
             seams::force_loss(SessionLoss::Displaced);
-            seams::reconnect_rejected();
-            supervise_session(&mut client, &f.state);
+            seams::reconnect_ok();
+            supervise_session(&mut client, &f.state, &fixture_store(&f.config));
             seams::reset();
 
             assert_eq!(
@@ -477,10 +485,18 @@ mod engine {
             assert!(
                 f.state
                     .session_error()
-                    .is_some_and(|error| error.contains("другой вход")),
+                    .is_some_and(|error| error.contains("другой")),
                 "причина потери обязана остаться в состоянии: {:?}",
                 f.state.session_error()
             );
+
+            // --- Сценарий 1: соединение оборвалось, вход отклонён ---
+            seams::force_loss(SessionLoss::Disconnected);
+            seams::reconnect_rejected();
+            supervise_session(&mut client, &f.state, &fixture_store(&f.config));
+            seams::reset();
+
+            assert_eq!(f.state.session_drops(), 2, "вторая потеря — +1");
 
             // --- Сценарий 2: потеря → reconnect → восстановление ---
             seams::force_loss(SessionLoss::Disconnected);
@@ -493,27 +509,27 @@ mod engine {
             );
             assert_eq!(
                 f.state.session_drops(),
-                1,
-                "счётчик первой потери уже исторический"
+                2,
+                "две потери уже исторические (Displaced и отказ входа)"
             );
             // То же видно и снаружи: /api/status честно показывает потерю, но
             // 503 при этом не вводится — он остаётся за хранилищем.
             let (code, body) = get(engine.clone(), "/api/status").await;
             assert_eq!(code, 200, "потеря сессии — не повод для 503: {body}");
             let status: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(status["session_drops"].as_u64(), Some(1));
+            assert_eq!(status["session_drops"].as_u64(), Some(2));
             assert_eq!(status["session_loss"], serde_json::json!("disconnected"));
             assert_eq!(status["degraded"], serde_json::json!(false));
 
             let names = EventNames::default();
             tracing::subscriber::with_default(names.clone(), || {
-                supervise_session(&mut client, &f.state)
+                supervise_session(&mut client, &f.state, &fixture_store(&f.config))
             });
             seams::reset();
 
             assert_eq!(
                 f.state.session_drops(),
-                2,
+                3,
                 "вторая потеря — ровно +1 к счётчику"
             );
             assert!(
@@ -527,7 +543,7 @@ mod engine {
             assert_eq!(engine.session_loss(), None);
             assert_eq!(
                 f.state.session_drops(),
-                2,
+                3,
                 "счётчик остаётся историческим и после восстановления"
             );
             assert_eq!(engine.persistence_error(), None);
@@ -535,7 +551,7 @@ mod engine {
             let (code, body) = get(engine, "/api/status").await;
             assert_eq!(code, 200, "{body}");
             let status: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(status["session_drops"].as_u64(), Some(2));
+            assert_eq!(status["session_drops"].as_u64(), Some(3));
             assert_eq!(
                 status["session_loss"],
                 serde_json::Value::Null,
@@ -561,8 +577,9 @@ mod engine {
                 "у клиента без логина потери нет — иначе ветка ниже не про охрану"
             );
 
+            let store = Store::new(&std::env::temp_dir().join("session-recovery-live"));
             for _ in 0..3 {
-                supervise_session(&mut client, &state);
+                supervise_session(&mut client, &state, &store);
             }
             assert_eq!(
                 state.session_drops(),
