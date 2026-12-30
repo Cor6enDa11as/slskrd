@@ -2335,6 +2335,109 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// Батч и второй фактор: отказы называют причину, а не «что-то не так».
+        ///
+        /// ⛔ Все четыре ветки уже были дефектами: `options.destination` хранился
+        /// сырым (в движок уходил `Artist\\Album`, лендинг создавал `Artist/Album`);
+        /// два отказа батча были голой строкой без `code`; TOTP-инициализация
+        /// отвечала 401 вместо «это только из веб-сессии».
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn batch_and_totp_refusals_name_their_reason() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let app = crate::api::router(
+                engine.clone(),
+                Some("batch-key-0123456789".into()),
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory_default()),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |uri: &'static str, body: String| {
+                let app = app.clone();
+                async move {
+                    let request = Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("x-api-key", "batch-key-0123456789")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap();
+                    app.oneshot(request).await.unwrap()
+                }
+            };
+            let text = |response: axum::response::Response| async move {
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                String::from_utf8_lossy(&bytes).to_string()
+            };
+
+            let absolute = call(
+                "/api/v0/transfers/downloads/batches",
+                r#"{"username":"nosuch-peer","files":[{"filename":"a.flac","size":8}],"options":{"destination":"/etc/passwd"},"id":"abs-1"}"#.to_owned(),
+            )
+            .await;
+            assert_eq!(absolute.status(), 400, "абсолютный destination — не заказ");
+            assert!(
+                text(absolute).await.contains("относительным"),
+                "причина обязана быть названа"
+            );
+
+            let traversal = call(
+                "/api/v0/transfers/downloads/batches",
+                r#"{"username":"nosuch-peer","files":[{"filename":"a.flac","size":8}],"options":{"destination":"Music/../../etc"},"id":"trav-1"}"#.to_owned(),
+            )
+            .await;
+            assert_eq!(
+                traversal.status(),
+                400,
+                "выход из каталога загрузок запрещён"
+            );
+
+            let bad_id = call(
+                "/api/v0/transfers/downloads/batches",
+                r#"{"username":"nosuch-peer","files":[{"filename":"a.flac","size":8}],"id":"bad id!"}"#.to_owned(),
+            )
+            .await;
+            assert_eq!(bad_id.status(), 400);
+            assert!(text(bad_id).await.contains("invalid_id"));
+
+            // Один id — один батч: повтор обязан сказать, что id занят, иначе
+            // клиент не отличит это от «реестр полон» (код другой).
+            let body = r#"{"username":"nosuch-peer","files":[{"filename":"a.flac","size":8}],"id":"dup-key-1"}"#.to_owned();
+            let first = call("/api/v0/transfers/downloads/batches", body.clone()).await;
+            assert!(
+                first.status().is_success(),
+                "первый батч обязан быть принят: {}",
+                first.status()
+            );
+            let second = call("/api/v0/transfers/downloads/batches", body).await;
+            assert_eq!(
+                second.status(),
+                409,
+                "тот же id — конфликт (409), а не новый заказ и не ошибка ввода"
+            );
+            assert!(text(second).await.contains("batch_exists"));
+
+            let totp = call(
+                "/api/totp/init",
+                r#"{"current_password":"whatever"}"#.to_owned(),
+            )
+            .await;
+            assert_eq!(
+                totp.status(),
+                403,
+                "второй фактор ставится только из веб-сессии"
+            );
+            assert!(text(totp).await.contains("session_required"));
+
+            engine.shutdown().await.unwrap();
+        }
+
         /// Отказы v0 обязаны приходить с `code` и правильным статусом.
         ///
         /// ⛔ Все три ветки уже были дефектами ревью: `searchText` без потолка
