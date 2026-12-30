@@ -2335,6 +2335,119 @@ mod engine {
             engine.shutdown().await.unwrap();
         }
 
+        /// Отказы v0 обязаны приходить с `code` и правильным статусом.
+        ///
+        /// ⛔ Все три ветки уже были дефектами ревью: `searchText` без потолка
+        /// уходил в сеть и в каждый ответ статуса; `id` не проверялся, так что
+        /// им можно было подделать строки журнала переводом строки; не-JSON тело
+        /// разбиралось как JSON и давало 500 вместо 415.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn v0_refusals_carry_their_code() {
+            use axum::body::Body;
+            use axum::http::Request;
+            use tower::ServiceExt;
+
+            let f = Fixture::new();
+            let engine = f.start(|| Ok(Vec::new()));
+            let mut keys = std::collections::HashMap::new();
+            keys.insert(
+                "ro".to_owned(),
+                crate::config::ApiKeyConfig {
+                    key: "read-only-key-0123456789".into(),
+                    role: "read_only".into(),
+                    cidr: String::new(),
+                },
+            );
+            let app = crate::api::router(
+                engine.clone(),
+                Some("refusal-key-0123456789".into()),
+                keys,
+                std::sync::Arc::new(crate::webauth::WebAuth::in_memory_default()),
+                std::sync::Arc::new(crate::api::SettingsInfo::default()),
+            );
+            let call = |method: &'static str,
+                        uri: &'static str,
+                        body: Option<String>,
+                        content_type: &'static str,
+                        key: &'static str| {
+                let app = app.clone();
+                async move {
+                    let builder = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-api-key", key)
+                        .header("content-type", content_type);
+                    app.oneshot(builder.body(Body::from(body.unwrap_or_default())).unwrap())
+                        .await
+                        .unwrap()
+                }
+            };
+            let long_text = serde_json::json!({ "searchText": "x".repeat(600) }).to_string();
+            let too_long = call(
+                "POST",
+                "/api/v0/searches",
+                Some(long_text),
+                "application/json",
+                "refusal-key-0123456789",
+            )
+            .await;
+            assert_eq!(too_long.status(), 400, "длинный searchText — не 500");
+            let body = axum::body::to_bytes(too_long.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("\"text_too_long\""),
+                "клиенту нужен код, а не только текст: {}",
+                String::from_utf8_lossy(&body)
+            );
+
+            let bad_id = serde_json::json!({ "searchText": "korn", "id": "bad id!" }).to_string();
+            let invalid = call(
+                "POST",
+                "/api/v0/searches",
+                Some(bad_id),
+                "application/json",
+                "refusal-key-0123456789",
+            )
+            .await;
+            assert_eq!(invalid.status(), 400);
+            let body = axum::body::to_bytes(invalid.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("\"invalid_id\""));
+
+            let not_json = call(
+                "POST",
+                "/api/v0/searches",
+                Some("searchText=korn".to_owned()),
+                "text/plain",
+                "refusal-key-0123456789",
+            )
+            .await;
+            assert_eq!(
+                not_json.status(),
+                415,
+                "slskd-клиент шлёт JSON: текст — это неверный тип, а не серверная ошибка"
+            );
+
+            // Роль `read_only` не управляет, но читает и заказывает.
+            let denied = call(
+                "DELETE",
+                "/api/downloads/whatever-id",
+                None,
+                "application/json",
+                "read-only-key-0123456789",
+            )
+            .await;
+            assert_eq!(denied.status(), 403);
+            let body = axum::body::to_bytes(denied.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("\"forbidden_for_read_only_key\""));
+
+            engine.shutdown().await.unwrap();
+        }
+
         /// Два контракта батча: слишком большой заказ отклоняется, а конфликт id
         /// приходит с `code` — иначе клиент не отличает «id занят» от «реестр
         /// полон».
