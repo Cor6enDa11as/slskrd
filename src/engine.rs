@@ -4586,7 +4586,14 @@ fn dispatch_webhooks(
         // ⛔ Событие сначала ложится на диск: рестарт между исходом и отправкой
         // раньше терял его навсегда. Вычеркнем после успешной доставки.
         let outbox = outbox.clone();
-        let entry = outbox.append(&url, &payload, u32::try_from(attempts).unwrap_or(u32::MAX));
+        let appended = outbox.append(&url, &payload, u32::try_from(attempts).unwrap_or(u32::MAX));
+        let entry = appended.id.clone();
+        if !appended.durable {
+            // Событие уйдёт, если успеет до рестарта; но оператор обязан знать,
+            // что очередь не на диске — это видно и в `/api/status`.
+            warn!(event = "webhook.outbox.not_durable", download_id = %download_id, url = %url,
+                  "webhook-очередь: событие не легло на диск, рестарт его потеряет");
+        }
         let _ = std::thread::Builder::new()
             .name("slskrd-webhook".to_owned())
             .spawn(move || {
