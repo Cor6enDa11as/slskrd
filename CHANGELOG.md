@@ -3,6 +3,22 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.30
+
+- Webhook outbox: a corrupt file that could not be moved aside used to leave `degraded` unset, and the
+  first `append` overwrote it — undelivered events were lost. The quarantine failure now blocks writes
+  and is visible in `/api/status`.
+- Non-UTF-8 garbage in the outbox is quarantined like any other unparsable file instead of blocking
+  writes forever (`InvalidData` was treated as "unreadable").
+- `WebhookOutbox::flush()` retries a failed write; the engine sweep calls it, so an event that did not
+  reach disk is persisted once the disk recovers, without waiting for the next queue change.
+- `pending()` prunes stale entries: the 7-day TTL used to apply only on load/append.
+- `OutboxDurability.dropped` counts entries dropped by age or the entry cap, visible in `/api/status`.
+- Existing outbox files with wider permissions are narrowed to `0600` on load.
+- Only one outbox replay thread runs at a time: a second sweep over a running replay sent the same
+  events in parallel.
+- `OutboxEntry.attempts` is documented as the retry budget it actually is, not as a spent-attempt count.
+
 ## 0.12.29
 
 - `WebhookOutbox::append` returns `AppendOutcome { id, durable }`: the engine learns when a
