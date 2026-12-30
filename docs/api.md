@@ -59,7 +59,7 @@ documented "local owner" mode, refused for non-loopback binds.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/status` | version, uptime, active/pending/total, `last_error`, persistence degradation, and `webhook_outbox` — `{pending, durable, degraded, last_error}`: how many undelivered events wait and whether they are actually on disk |
+| GET | `/api/status` | version, uptime, active/pending/total, `last_error`, persistence degradation, and `webhook_outbox` — `{pending, durable, degraded, last_error, dropped}`: how many undelivered events wait, whether they are actually on disk, and how many were dropped by age or the entry cap |
 | GET | `/api/stats` | counters: searches, transfers, bytes, peers, slots |
 | GET | `/api/diagnostics` | failures by code, recent failures, top failing peers, search/session/persistence detail |
 | GET | `/api/metrics` | Prometheus text format |

@@ -213,6 +213,15 @@ fn replay_outbox(state: &Arc<State>, config: &Config, min_age: std::time::Durati
         "webhook-очередь: досылаю {} недоставленных событий",
         pending.len()
     );
+    // ⛔ Два свипа (интервал 60 с) поверх ещё не закончившегося реплея
+    // большого backlog'а отправляли ТЕ ЖЕ записи параллельно: приёмник получал
+    // кратные дубли, журнал рос без реальных повторов доставки. Один поток
+    // досылки за раз — очередь обрабатывается последовательно, и второй свип
+    // просто подождёт следующего интервала.
+    if OUTBOX_REPLAY_RUNNING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::debug!("webhook-очередь: досылка ещё идёт — второй поток не запускаю");
+        return;
+    }
     let outbox = state.outbox.clone();
     let journal = state.webhooks.clone();
     let token = webhooks.token.clone();
@@ -279,8 +288,10 @@ fn replay_outbox(state: &Arc<State>, config: &Config, min_age: std::time::Durati
                     at: unix_now(),
                 });
             }
+            OUTBOX_REPLAY_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
         });
     if let Err(error) = spawned {
+        OUTBOX_REPLAY_RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
         // ⛔ Отказ spawn глушился `let _`: событие оставалось в очереди без
         // единой строки в журнале — «молча ждёт рестарта».
         tracing::warn!(
@@ -1679,6 +1690,12 @@ fn run_engine(
         // `dispatch_webhooks`.
         if last_outbox_sweep.elapsed() >= OUTBOX_SWEEP_EVERY {
             last_outbox_sweep = std::time::Instant::now();
+            // ⛔ Провалившаяся запись не повторялась: событие жило в памяти до
+            // следующего изменения очереди, а рестарт его терял — хотя диск
+            // давно исправен. Свип и есть та периодичность, которой не было.
+            if state.outbox.durability().last_error.is_some() {
+                state.outbox.flush();
+            }
             replay_outbox(&state, &config, OUTBOX_SWEEP_AGE);
         }
 
@@ -4818,6 +4835,10 @@ impl Drop for InflightGuard {
 /// `dispatch_webhooks`.
 const OUTBOX_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 const OUTBOX_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Идёт ли уже поток досылки очереди (см. `replay_outbox`).
+static OUTBOX_REPLAY_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Unix-время в секундах — для `timestamp` события и метки журнала.
 fn unix_now() -> u64 {
