@@ -194,8 +194,17 @@ fn persist_state(state: &State, store: &Store) -> Result<(), String> {
 /// исхода. Большой backlog поднимал сотни потоков разом (EAGAIN на ARM).
 /// Теперь — один поток, последовательно, с тем же линейным бэкоффом, что в
 /// `dispatch_webhooks`, и с честными полями в журнале.
-fn replay_outbox(state: &Arc<State>, config: &Config) {
-    let pending = state.outbox.pending();
+fn replay_outbox(state: &Arc<State>, config: &Config, min_age: std::time::Duration) {
+    let pending: Vec<crate::webhook_outbox::OutboxEntry> = state
+        .outbox
+        .pending()
+        .into_iter()
+        // Периодический свип не должен дублировать событие, которое сейчас
+        // несёт поток `dispatch_webhooks`: берём только то, что повисело.
+        .filter(|entry| {
+            min_age.is_zero() || unix_now().saturating_sub(entry.created_at) >= min_age.as_secs()
+        })
+        .collect();
     if pending.is_empty() {
         return;
     }
@@ -877,7 +886,7 @@ impl Engine {
 
         // ⛔ Недоставленные события прошлой жизни досылаем сразу: рестарт между
         // терминальным исходом и отправкой раньше означал потерю события.
-        replay_outbox(&state, &config);
+        replay_outbox(&state, &config, std::time::Duration::ZERO);
 
         Ok(Self {
             tx_urgent,
@@ -1569,6 +1578,7 @@ fn run_engine(
         std::sync::Arc::new(std::sync::Mutex::new(PeerBacklog::default()));
     let mut last_scan = std::time::Instant::now();
     let mut last_reconnect: Option<std::time::Instant> = None;
+    let mut last_outbox_sweep = std::time::Instant::now();
     let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     let mut pending_peer_waits: Vec<PendingPeerWait> = Vec::new();
@@ -1663,6 +1673,15 @@ fn run_engine(
                 }
             }
         }
+        // Свип durable-очереди вебхуков: досылаем то, что не ушло с первой
+        // попытки (приёмник поднялся позже демона) или отложилось лимитом
+        // одновременных доставок. Свежие записи не трогаем — их несёт поток
+        // `dispatch_webhooks`.
+        if last_outbox_sweep.elapsed() >= OUTBOX_SWEEP_EVERY {
+            last_outbox_sweep = std::time::Instant::now();
+            replay_outbox(&state, &config, OUTBOX_SWEEP_AGE);
+        }
+
         // Переподключение — единственная операция, которой нужен &mut Client.
         let session_lost = {
             let guard = client.read().unwrap_or_else(|p| p.into_inner());
@@ -4706,9 +4725,24 @@ fn dispatch_webhooks(
             warn!(event = "webhook.outbox.not_durable", download_id = %download_id, url = %url,
                   "webhook-очередь: событие не легло на диск, рестарт его потеряет");
         }
+        // ⛔ Поток на каждое событие без потолка: пачка одновременных исходов
+        // при зависшем приёмнике поднимала десятки потоков (EAGAIN на ARM).
+        // Сверх потолка событие уже лежит в durable-очереди — его заберёт
+        // периодический свип.
+        if WEBHOOK_INFLIGHT.load(std::sync::atomic::Ordering::Relaxed) >= MAX_WEBHOOK_INFLIGHT {
+            warn!(
+                event = "webhook.delivery_deferred",
+                url = %url,
+                download_id = %download_id,
+                "webhook: доставка отложена до свипа очереди (лимит одновременных)"
+            );
+            continue;
+        }
+        WEBHOOK_INFLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = std::thread::Builder::new()
             .name("slskrd-webhook".to_owned())
             .spawn(move || {
+                let _guard = InflightGuard::new();
                 let mut http_code = 0u16;
                 let mut error = String::new();
                 let mut delivered = false;
@@ -4727,8 +4761,12 @@ fn dispatch_webhooks(
                             // Линейный бэкофф: приёмник мог перезапускаться, а
                             // повтор через 200 мс дешевле потерянного события.
                             // Потолок 2 с — поток не должен висеть минутами.
-                            let delay = 200u64.saturating_mul(attempt as u64).min(2_000);
-                            std::thread::sleep(std::time::Duration::from_millis(delay));
+                            // ⛔ Сон после ПОСЛЕДНЕЙ попытки был лишним: повтора
+                            // уже не будет, а поток держит ресурсы.
+                            if attempt < attempts {
+                                let delay = 200u64.saturating_mul(attempt as u64).min(2_000);
+                                std::thread::sleep(std::time::Duration::from_millis(delay));
+                            }
                         }
                     }
                 }
@@ -4750,6 +4788,36 @@ fn dispatch_webhooks(
             });
     }
 }
+
+/// Сколько доставок вебхуков может идти одновременно.
+const MAX_WEBHOOK_INFLIGHT: usize = 4;
+
+/// Сколько потоков доставки живёт сейчас.
+static WEBHOOK_INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Снять счётчик при выходе потока — в том числе на панике.
+struct InflightGuard;
+
+impl InflightGuard {
+    fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        WEBHOOK_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Как часто свипать очередь недоставленных вебхуков.
+///
+/// ⛔ Досылка была ТОЛЬКО на старте: событие, чей приёмник не поднялся вместе
+/// с демоном, ждало следующего рестарта — днями. Свип забирает записи старше
+/// `OUTBOX_SWEEP_AGE`, чтобы не дублировать те, что сейчас несёт поток
+/// `dispatch_webhooks`.
+const OUTBOX_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const OUTBOX_SWEEP_AGE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Unix-время в секундах — для `timestamp` события и метки журнала.
 fn unix_now() -> u64 {
@@ -5068,7 +5136,9 @@ fn cancel_download(
     state.update_download(&ask.id, |record| {
         record.error = Some(label.to_owned());
     });
-    persist_state(state, store)?;
+    // ⛔ `?` выходил раньше оповещения: при сбое записи состояния подписчик не
+    // узнавал об отмене. Оповещаем всегда, ошибку возвращаем после.
+    let persisted = persist_state(state, store);
     // ⛔ Право на уведомление одно на запись — как в watcher и `cancel_stuck`.
     // Здесь оно не бралось: отмена могла гони с завершением передачи, и
     // подписчик получал два события (`cancelled` и `succeeded`) на одну запись.
@@ -5083,7 +5153,7 @@ fn cancel_download(
             publish_download_complete(&state.events, &record);
         }
     }
-    Ok(())
+    persisted
 }
 
 /// Ответить отказом тому, кто ждёт результат протухшей команды.
@@ -5425,20 +5495,27 @@ fn cancel_stuck(
         // Запись уже терминальная: трогать библиотеку нельзя, это не наша передача.
         return Ok(());
     }
-    state.record_peer_failure(
-        &ask.user,
-        false,
-        Some("остановлено: истёк бюджет прогресса или удалённой очереди"),
-    );
     let library_had_it = client.cancel_download(&ask.user, &ask.path);
-    if !library_had_it {
+    // ⛔ Штраф пиру начислялся ДО проверки, знала ли библиотека передачу. Если
+    // её там уже не было (рассинхрон/актор умер), провал записывался
+    // невиновному пиру и топил его в ранге автоподбора.
+    if library_had_it {
+        state.record_peer_failure(
+            &ask.user,
+            false,
+            Some("остановлено: истёк бюджет прогресса или удалённой очереди"),
+        );
+    } else {
         state.update_download(&ask.id, |record| {
             record.error = Some(
                 "остановлено: истёк бюджет ожидания (передача в библиотеке уже не шла)".to_owned(),
             );
         });
     }
-    persist_state(state, store)?;
+    // ⛔ `?` выходил раньше оповещения: при ошибке записи состояния (диск полон,
+    // том read-only) подписчик не получал ни вебхука, ни `DownloadFileComplete`,
+    // хотя передача уже снята. Оповещаем всегда, ошибку возвращаем после.
+    let persisted = persist_state(state, store);
     // ⛔ Сторож зависаний — терминальный путь БЕЗ своего watcher'а: запись уже
     // `failed`, а watcher молчит именно потому, что передача зависла (иначе
     // сторож не сработал бы). Без этого вызова подписчик на webhook не узнавал
@@ -5450,5 +5527,7 @@ fn cancel_stuck(
             publish_download_complete(&state.events, &record);
         }
     }
-    Ok(())
+    // Состояние не сохранилось — это надо сказать движку (503/деградация), но
+    // уже после того, как подписчик узнал об исходе.
+    persisted
 }
