@@ -375,6 +375,8 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
         created_at: 1,
         queue_position: None,
         attribs: crate::state::AudioAttribs::default(),
+        started_at: None,
+        finished_at: None,
     });
     saved.push_pending(
         id.into(),
@@ -480,6 +482,8 @@ fn salvage_record(
         batch_id: None,
         queue_position: None,
         attribs: crate::state::AudioAttribs::default(),
+        started_at: None,
+        finished_at: None,
     }
 }
 

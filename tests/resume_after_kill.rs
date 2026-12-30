@@ -66,6 +66,8 @@ fn record(id: &str, status: &str, size: u64, bytes: u64) -> DownloadRecord {
         created_at: 1,
         queue_position: None,
         attribs: AudioAttribs::default(),
+        started_at: None,
+        finished_at: None,
     }
 }
 

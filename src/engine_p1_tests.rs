@@ -1604,6 +1604,8 @@ fn a_failed_webhook_stays_in_the_outbox() {
             created_at: 1,
             queue_position: None,
             attribs: crate::state::AudioAttribs::default(),
+            started_at: None,
+            finished_at: None,
         }
     }
 

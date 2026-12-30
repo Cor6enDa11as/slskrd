@@ -277,6 +277,8 @@ mod engine {
                 retry_family: None,
                 destination: None,
                 batch_id: None,
+                started_at: None,
+                finished_at: None,
             }
         }
 

@@ -45,6 +45,20 @@ pub struct DownloadRecord {
     /// Метка создания (секунды от эпохи): порядок истории и подрезка.
     #[serde(default)]
     pub created_at: u64,
+    /// Когда передача реально стартовала — первый переход в `running`.
+    ///
+    /// ⛔ `startedAt` в v0-проекции брался из `created_at`, то есть клиент
+    /// считал длительность от постановки в очередь: в очереди пира можно
+    /// простоять час, и «скорость» с «elapsed» показывали чушь.
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    /// Когда передача достигла терминального статуса.
+    ///
+    /// ⛔ `endedAt` считался как «сейчас» на каждом опросе: завершённая
+    /// передача «заканчивалась» снова и снова, и клиент, оценивающий по нему
+    /// скорость, видел убывающие значения.
+    #[serde(default)]
+    pub finished_at: Option<u64>,
     /// Текст запроса, которым загрузка была найдена (только автоподбор).
     ///
     /// ⛔ Раньше связи «запись → запрос» не было вовсе, и запрет писать тому же
@@ -218,6 +232,21 @@ impl std::fmt::Display for RetryError {
 impl std::error::Error for RetryError {}
 
 impl DownloadRecord {
+    /// Отметить реальный старт (первый переход в `running`).
+    pub fn mark_started(&mut self) {
+        if self.started_at.is_none() {
+            self.started_at = Some(unix_now());
+        }
+    }
+
+    /// Отметить терминальный исход. Время фиксируется ОДИН раз, поэтому
+    /// `endedAt` у клиента не уползает на каждом опросе.
+    pub fn mark_finished(&mut self) {
+        let now = unix_now();
+        self.started_at.get_or_insert(now);
+        self.finished_at.get_or_insert(now);
+    }
+
     pub fn started(&self) -> bool {
         self.bytes_downloaded > 0
     }
@@ -1809,6 +1838,8 @@ impl State {
                 .unwrap_or(0),
             queue_position: None,
             attribs: parent_attribs,
+            started_at: None,
+            finished_at: None,
         });
         Ok(BeginOutcome::Created(id))
     }
@@ -1881,6 +1912,7 @@ impl State {
         if let Some(record) = inner.downloads.get_mut(&entry.0) {
             // Слот занят с этой секунды, даже если передача стартует позже.
             record.status = "running".to_owned();
+            record.mark_started();
         }
         Some(entry)
     }
@@ -2097,6 +2129,7 @@ impl State {
             let in_flight = !in_queue.contains(id);
             if in_flight {
                 record.status = "failed".to_owned();
+                record.mark_finished();
                 record.error = Some("прервано остановкой демона".to_owned());
                 failed += 1;
             }
@@ -2165,6 +2198,7 @@ impl State {
         inner.pending.retain(|entry| entry.0 != id);
         if let Some(record) = inner.downloads.get_mut(id) {
             record.status = "running".to_owned();
+            record.mark_started();
         }
         SlotOutcome::Started
     }
@@ -2403,6 +2437,7 @@ impl State {
             return false;
         }
         record.status = "cancelled".to_owned();
+        record.mark_finished();
         record.error = Some(error);
         true
     }
@@ -2487,6 +2522,8 @@ impl State {
                 .unwrap_or(0),
             queue_position: None,
             attribs: AudioAttribs::default(),
+            started_at: None,
+            finished_at: None,
         });
         BeginOutcome::Created(id)
     }
@@ -2564,6 +2601,7 @@ impl State {
             return (CancelOutcome::AlreadyFinished, false);
         }
         record.status = "cancelled".to_owned();
+        record.mark_finished();
         record.error = Some(error);
         record.queue_position = None;
         inner.pending.retain(|entry| entry.0 != id);

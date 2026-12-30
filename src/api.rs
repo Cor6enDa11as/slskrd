@@ -4376,10 +4376,21 @@ pub(crate) fn slskd_transfer(record: &DownloadRecord, now: u64) -> SlskdTransfer
             .to_owned(),
         requested_at: rfc3339(record.created_at),
         enqueued_at: Some(rfc3339(record.created_at)),
-        started_at: record.started().then(|| rfc3339(record.created_at)),
-        // ⛔ `endedAt` обязателен для терминальных состояний: иначе клиент
-        // считает провал «ждущим повтора» и держит строку в Queued 30 с.
-        ended_at: terminal.then(|| rfc3339(now.max(record.created_at))),
+        // ⛔ Оба времени брались из `created_at` и «сейчас»: клиент считал
+        // длительность от постановки в очередь, а у завершённой передачи
+        // `endedAt` уезжал с каждым опросом. Теперь — реальные метки перехода
+        // (`mark_started`/`mark_finished` в `state.rs`), со старым поведением
+        // как фолбэком для записей из истории, где метки ещё нет.
+        started_at: record
+            .started_at
+            .map(rfc3339)
+            .or_else(|| record.started().then(|| rfc3339(record.created_at))),
+        // `endedAt` обязателен для терминальных состояний: иначе клиент считает
+        // провал «ждущим повтора» и держит строку в Queued 30 с.
+        ended_at: record
+            .finished_at
+            .map(rfc3339)
+            .or_else(|| terminal.then(|| rfc3339(now.max(record.created_at)))),
         bytes_transferred: record.bytes_downloaded.min(i64::MAX as u64) as i64,
         average_speed: 0.0,
         elapsed_time: None,
@@ -6477,7 +6488,38 @@ mod v0_tests {
             batch_id: Some("5b1d3c2a-9e4f-4a7b-8c6d-000000000000".into()),
             queue_position: None,
             attribs: slskrd::state::AudioAttribs::default(),
+            started_at: None,
+            finished_at: None,
         }
+    }
+
+    /// ⛔ Оба времени брались из `created_at` и «сейчас»: длительность считалась
+    /// от постановки в очередь, а `endedAt` завершённой передачи уезжал на каждом
+    /// опросе. Метки перехода пишутся один раз и не зависят от момента чтения.
+    #[test]
+    fn transfer_timestamps_are_stamped_once_and_do_not_drift() {
+        let mut record = record("dl-1", "running", 25);
+        record.mark_started();
+        let started = record.started_at.expect("старт обязан быть отмечен");
+        record.status = "succeeded".into();
+        record.mark_finished();
+        let finished = record.finished_at.expect("финиш обязан быть отмечен");
+
+        let first = serde_json::to_value(slskd_transfer(&record, finished + 1)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = serde_json::to_value(slskd_transfer(&record, finished + 60)).unwrap();
+
+        assert_eq!(first["endedAt"], second["endedAt"], "endedAt не должен уезжать");
+        assert_eq!(first["startedAt"], second["startedAt"]);
+        assert_eq!(
+            first["startedAt"],
+            serde_json::Value::String(rfc3339(started)),
+            "startedAt — реальный старт, а не время постановки"
+        );
+        assert_eq!(first["endedAt"], serde_json::Value::String(rfc3339(finished)));
+        // Метки — секунды эпохи: у мгновенного перехода они совпадают, и это
+        // нормально. Важно, что обе зафиксированы и не меняются при чтении.
+        assert!(finished >= started);
     }
 
     /// `FileEntry` в Soulbeet требует эти поля; без них запись не парсится.
@@ -6655,6 +6697,8 @@ mod v0_hardening_tests {
             batch_id: Some("client-batch".into()),
             queue_position: None,
             attribs: slskrd::state::AudioAttribs::default(),
+            started_at: None,
+            finished_at: None,
         };
         restore_batches(&state, &[record]);
         assert_eq!(

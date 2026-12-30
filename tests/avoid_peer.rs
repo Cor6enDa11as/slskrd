@@ -29,6 +29,8 @@ fn record(id: &str, user: &str, path: &str) -> DownloadRecord {
         created_at: 1,
         queue_position: None,
         attribs: slskrd::state::AudioAttribs::default(),
+        started_at: None,
+        finished_at: None,
     }
 }
 
