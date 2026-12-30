@@ -63,7 +63,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | GET | `/api/stats` | counters: searches, transfers, bytes, peers, slots |
 | GET | `/api/diagnostics` | failures by code, recent failures, top failing peers, search/session/persistence detail |
 | GET | `/api/metrics` | Prometheus text format |
-| GET | `/api/webhooks` | configured endpoints and outcomes, delivery attempts, receiver token flag, last deliveries (URL, outcome, HTTP code, attempts, time), process counters, and `outbox` (same durability block as `/api/status`; a failing write means events live in memory only) |
+| GET | `/api/webhooks` | configured endpoints and outcomes, delivery attempts, receiver token flag, last deliveries (URL, outcome, HTTP code, attempts, time), process counters, and `outbox` (same durability block as `/api/status`; a failing write means events live in memory only). Delivery counters are cumulative and survive restarts (stored in `state.json`) |
 | GET | `/api/events` | event log page (`?offset=0&limit=100`), same shape as `/api/v0/events` |
 | GET | `/api/events/stream` | SSE: live events, `?since=<id>` / `Last-Event-ID` replays the ring tail |
 | GET | `/api/config` | effective non-secret configuration |

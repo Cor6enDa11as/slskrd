@@ -661,6 +661,15 @@ impl WebhookJournal {
         entries.iter().rev().cloned().collect()
     }
 
+    /// Засеять счётчики из `state.json` при старте: без этого «всего доставок»
+    /// показывал только текущий процесс, и после рестарта счётчик падал в ноль.
+    pub fn seed(&self, deliveries: u64, failures: u64) {
+        self.deliveries
+            .store(deliveries, std::sync::atomic::Ordering::Relaxed);
+        self.failures
+            .store(failures, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// (доставок всего, из них неуспешных).
     pub fn counters(&self) -> (u64, u64) {
         (

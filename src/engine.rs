@@ -708,6 +708,12 @@ impl Engine {
         // Read the history/queue pair once. Any unreadable/corrupt snapshot
         // aborts startup BEFORE migration or saving can overwrite evidence.
         let snapshot = store.load_snapshot().map_err(|error| error.to_string())?;
+        // Счётчики доставок живут в памяти процесса, поэтому до этой строки
+        // после рестарта они показывали ноль, хотя доставки были.
+        state.webhooks.seed(
+            snapshot.webhook_deliveries_total,
+            snapshot.webhook_failures_total,
+        );
         state.restore_peers(snapshot.peers);
         for record in snapshot.downloads {
             state.put_download(record);
