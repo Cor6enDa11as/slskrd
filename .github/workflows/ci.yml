@@ -142,6 +142,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-cov-
 
+      # ⛔ Стенд `http_lifecycle` подключает продакшн-код копиями
+      # (`#[path = "../src/api.rs"]`): строки этих копий исполняются, но в
+      # общем замере `--all-targets` их попаданий нет (17 SF, ни одной с
+      # `tests`, и 0 в теле обработчиков). Первым шагом меряем ТОЛЬКО этот
+      # тестовый таргет: если попадания есть в его собственном отчёте —
+      # их можно склеить с базовым.
+      - name: Measure integration-test copies
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          echo "profraw до прогона: $(find target/llvm-cov-target -name '*.profraw' 2>/dev/null | wc -l || true)"
+          cargo llvm-cov --test http_lifecycle --locked \
+            --ignore-filename-regex 'src/[^/]*_tests\.rs$|^[^/]*/?tests/[^/]+\.rs$' \
+            --lcov --output-path lcov-tests.info
+          echo "profraw после прогона: $(find target/llvm-cov-target -name '*.profraw' 2>/dev/null | wc -l || true)"
+          # Инструментирован ли сам бинарник стенда? Без символов
+          # `__llvm_prf_*`/`__llvm_covmap` покрытия в нём нет вообще, и любой
+          # отчёт по нему будет нулевым.
+          for bin in $(find target/llvm-cov-target/debug/build/slskrd -path '*out/http_lifecycle-*' 2>/dev/null); do
+            echo "бинарник $bin: prf=$(nm -a "$bin" 2>/dev/null | grep -c '__llvm_prf' || true) covmap=$(nm -a "$bin" 2>/dev/null | grep -c '__llvm_covmap' || true) размер=$(stat -c%s "$bin")"
+          done
+
       - name: Measure line coverage of src/
         env:
           TMPDIR: ${{ runner.temp }}
@@ -157,15 +180,19 @@ jobs:
             --lcov --output-path lcov.info \
             --fail-under-lines "$COVERAGE_FLOOR"
 
-      # ⛔ ВРЕМЕННАЯ диагностика (убирается до конца PR, если путь не сработал):
-      # вопрос — попадания копий `src/*.rs`, которые стенды подключают через
-      # `#[path]`, в отчёте вообще появляются? Печатаем число SF-записей, пути
-      # с `tests` и покрытие обработчиков, которые тесты точно вызывают.
+      - name: Merge lcov reports
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 scripts/lcov-merge.py --self-test
+          python3 scripts/lcov-merge.py --base lcov.info --extra lcov-tests.info \
+            --out lcov-merged.info
+
+      # ⛔ ВРЕМЕННАЯ диагностика (снимается до конца PR, если путь не сработал).
       - name: Coverage diagnostics (temporary)
         if: always()
         run: |
           set -euo pipefail
-          echo "profraw-файлов: $(find target/llvm-cov-target -name '*.profraw' 2>/dev/null | wc -l || true)"
           python3 - lcov.info lcov-tests.info lcov-merged.info <<'PY'
           import os, re, sys
 
@@ -227,27 +254,6 @@ jobs:
                       seen = sum(1 for n in range(start, end + 1) if lines.get(n, 0) > 0)
                       print(f"      {name} [{start}-{end}]: покрыто {seen}/{end - start + 1}")
           PY
-
-      # ⛔ Отдельный прогон по стенду: база выше меряет unit-тесты библиотеки,
-      # копии `#[path]` живут в тестовом крейте. Смотрим, прибавляют ли они
-      # попаданий, прежде чем снимать пороги с этого отчёта.
-      - name: Measure integration-test copies
-        if: always()
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          cargo llvm-cov --test http_lifecycle --locked \
-            --ignore-filename-regex 'src/[^/]*_tests\.rs$|^[^/]*/?tests/[^/]+\.rs$' \
-            --lcov --output-path lcov-tests.info
-
-      - name: Merge lcov reports
-        if: always()
-        run: |
-          set -euo pipefail
-          python3 scripts/lcov-merge.py --self-test
-          python3 scripts/lcov-merge.py --base lcov.info --extra lcov-tests.info \
-            --out lcov-merged.info
 
       # ⛔ Общий порог усредняет `main.rs` с его 0 % и `api.rs`, где живёт весь
       # HTTP-слой: падение api.rs на 10 пунктов проходило зелёным, пока
