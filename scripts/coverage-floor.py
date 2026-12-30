@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -63,6 +64,26 @@ class FileCoverage:
         return 100.0 * self.hit / self.total if self.total else 0.0
 
 
+def normalize_path(path: str) -> str:
+    """Свести путь lcov к одному написанию.
+
+    ⛔ В отчёте живут копии продакшн-кода, которые `http_lifecycle` компилирует
+    через `#[path]`: путь такой копии — `…/tests/../src/api.rs`. Без
+    нормализации один и тот же файл давал два разных ключа (и два кандидата на
+    порог `src/api.rs`), а «первый суффиксный матч» мог оказаться копией.
+    """
+    parts: List[str] = []
+    for part in path.replace("\\", "/").split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part)
+    return "/" + "/".join(parts)
+
+
 def parse_lcov(text: str) -> Dict[str, FileCoverage]:
     """Разбор lcov в словарь файлов. Битые строки не валят разбор: запись о
     файле без `DA:` просто останется пустой и будет видна как 0/0."""
@@ -71,7 +92,7 @@ def parse_lcov(text: str) -> Dict[str, FileCoverage]:
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith("SF:"):
-            path = line[len("SF:"):]
+            path = normalize_path(line[len("SF:"):])
             current = files.setdefault(path, FileCoverage(path))
         elif line == "end_of_record":
             current = None
@@ -88,23 +109,36 @@ def parse_lcov(text: str) -> Dict[str, FileCoverage]:
     return files
 
 
+class AmbiguousPath(SystemExit):
+    """Суффикс совпал с несколькими файлами lcov — порог не привязать молча."""
+
+    def __init__(self, wanted: str, candidates: List[str]) -> None:
+        super().__init__(
+            f"--floor {wanted}: неоднозначно, кандидаты: {', '.join(candidates)}"
+        )
+        self.candidates = candidates
+
+
 def match_path(files: Dict[str, FileCoverage], wanted: str) -> Optional[FileCoverage]:
     """Найти файл из `--floor` среди путей lcov.
 
     В CI lcov пишет абсолютные пути (`/home/runner/work/.../src/api.rs`), а в
     аргументах человек пишет `src/api.rs`. Поэтому сравниваем и целиком, и по
     суффиксу; суффикс начинается со `/`, чтобы `api.rs` не совпал с
-    `not_api.rs`.
+    `not_api.rs`. ⛔ Раньше при нескольких совпадениях молча брался первый:
+    порог мог привязаться к vendored-двойнику и маскировать падение целевого
+    файла. Теперь неоднозначность — провал с перечислением кандидатов.
     """
-    wanted = wanted.replace("\\", "/").lstrip("./")
-    exact = files.get(wanted)
+    exact = files.get(normalize_path(wanted))
     if exact is not None:
         return exact
-    suffix = "/" + wanted
-    for path, cov in files.items():
-        if path.replace("\\", "/").endswith(suffix):
-            return cov
-    return None
+    suffix = "/" + normalize_path(wanted).lstrip("/")
+    matches = [cov for path, cov in files.items() if path.endswith(suffix)]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise AmbiguousPath(wanted, sorted(cov.path for cov in matches))
+    return matches[0]
 
 
 @dataclass
@@ -120,9 +154,14 @@ def parse_floors(raw: List[str]) -> List[Floor]:
             raise SystemExit(f"--floor ожидает ФАЙЛ=ПРОЦЕНТ, получено: {item!r}")
         path, value = item.split("=", 1)
         try:
-            floors.append(Floor(path.strip(), float(value)))
+            minimum = float(value)
         except ValueError:
             raise SystemExit(f"--floor: не число в {item!r}")
+        # ⛔ `-5` проходил всегда (`percent >= -5`), `nan` — никогда, но с
+        # бессмысленным сообщением: гейт по файлу молча выключался опечаткой.
+        if not math.isfinite(minimum) or not 0.0 <= minimum <= 100.0:
+            raise SystemExit(f"--floor: порог {value!r} вне 0..100 в {item!r}")
+        floors.append(Floor(path.strip(), minimum))
     return floors
 
 
@@ -167,16 +206,33 @@ def format_table(files: Dict[str, FileCoverage]) -> List[str]:
     return rows
 
 
-def run(text: str, floors: List[Floor]) -> Tuple[int, List[str]]:
+def run(text: str, floors: List[Floor], report_only: bool = False) -> Tuple[int, List[str]]:
     """Возвращает (код возврата, строки вывода). Отдельная функция, чтобы
     `--self-test` проверял ТУ ЖЕ логику, что и CI, не запуская себя повторно."""
     files = parse_lcov(text)
     out = format_table(files)
     out.append("")
 
+    # ⛔ Гейт без порогов возвращал 0 при любом lcov: пропавшие из CI аргументы
+    # `--floor` превращали проверку в молчаливый отчёт. Отчёт — отдельный,
+    # явный режим, а не побочный эффект пустого списка.
+    if not floors and not report_only:
+        out.append("порогов не задано: гейт покрытия ничего не проверил")
+        return 1, out
+
     failures: List[str] = []
     for floor in floors:
-        cov = match_path(files, floor.path)
+        try:
+            cov = match_path(files, floor.path)
+        except AmbiguousPath as ambiguous:
+            failures.append(
+                f"{floor.path}: путь неоднозначен — {', '.join(ambiguous.candidates)}"
+            )
+            out.append(
+                f"✗ {floor.path:<32} неоднозначный путь ({', '.join(ambiguous.candidates)}),"
+                f" порог {floor.minimum:g} %"
+            )
+            continue
         if cov is None:
             failures.append(f"{floor.path}: файла нет в lcov (порог снят молча — это провал)")
             out.append(f"✗ {floor.path:<32} нет в lcov, порог {floor.minimum:g} %")
@@ -241,6 +297,33 @@ end_of_record
 """
 
 
+# ⛔ Копия продакшн-файла через `#[path]` и сам файл — два ключа lcov на один
+# и тот же исходник; без нормализации путей порог мог привязаться к копии.
+SELF_TEST_DUPLICATE_PATHS = """TN:
+SF:/work/tests/../src/api.rs
+DA:5,0
+DA:6,0
+end_of_record
+TN:
+SF:/work/src/api.rs
+DA:5,3
+DA:6,0
+end_of_record
+"""
+
+# Два разных файла с одинаковым хвостом: суффиксный матч обязан провалиться,
+# а не молча взять первый.
+SELF_TEST_AMBIGUOUS = """TN:
+SF:/work/src/api.rs
+DA:1,1
+end_of_record
+TN:
+SF:/work/vendor/lib/src/api.rs
+DA:1,1
+end_of_record
+"""
+
+
 def self_test() -> int:
     """Проверяет разбор, агрегацию дублей, поиск по суффиксу и обе ветки
     (проходит / падает). Если скрипт сломан, CI узнает об этом здесь, а не
@@ -282,8 +365,41 @@ def self_test() -> int:
     code, _ = run("TN:\n", [Floor("src/alpha.rs", 1)])
     check("пустой lcov — провал, не «ок»", code == 1, f"код {code}")
 
-    code, _ = run(SELF_TEST_LCOV, [])
-    check("без порогов — только отчёт, код 0", code == 0, f"код {code}")
+    code, out = run(SELF_TEST_LCOV, [])
+    check("без порогов — провал, а не молчаливый отчёт", code == 1, f"код {code}")
+    check("причина названа", any("порогов не задано" in row for row in out), "\n".join(out))
+    code, _ = run(SELF_TEST_LCOV, [], report_only=True)
+    check("явный режим отчёта — код 0", code == 0, f"код {code}")
+
+    # ⛔ Один и тот же файл приходил двумя ключами (`…/tests/../src/api.rs` и
+    # `…/src/api.rs`), а суффиксный поиск брал первый молча.
+    merged = parse_lcov(SELF_TEST_DUPLICATE_PATHS)
+    check(
+        "копия через `#[path]` схлопнута в один файл",
+        list(merged) == ["/work/src/api.rs"],
+        f"{list(merged)}",
+    )
+    check(
+        "попадания копий объединены максимумом",
+        (merged["/work/src/api.rs"].hit, merged["/work/src/api.rs"].total) == (1, 2),
+        f"{(merged['/work/src/api.rs'].hit, merged['/work/src/api.rs'].total)}",
+    )
+    code, out = run(SELF_TEST_AMBIGUOUS, [Floor("src/api.rs", 10)])
+    check("неоднозначный суффикс — провал, не «первый матч»", code == 1, "\n".join(out))
+    check(
+        "кандидаты перечислены",
+        any("/vendor/" in row for row in out),
+        "\n".join(out),
+    )
+
+    for bad in ("src/api.rs=-5", "src/api.rs=nan", "src/api.rs=101"):
+        try:
+            parse_floors([bad])
+        except SystemExit:
+            ok = True
+        else:
+            ok = False
+        check(f"порог вне 0..100 отвергается: {bad}", ok)
 
     if problems:
         print(f"\nсамопроверка провалена: {len(problems)} проверок")
@@ -305,6 +421,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="минимальное покрытие файла, например src/api.rs=29",
     )
     parser.add_argument("--self-test", action="store_true", help="проверить сам скрипт")
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="только показать таблицу, ничего не проверять (без порогов это провал)",
+    )
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -318,7 +439,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"не читается {args.lcov}: {error}", file=sys.stderr)
         return 2
 
-    code, out = run(text, floors)
+    code, out = run(text, floors, report_only=args.report_only)
     print("\n".join(out))
     return code
 
