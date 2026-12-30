@@ -6564,8 +6564,6 @@ mod v0_tests {
         );
     }
 
-    /// `FileEntry` в Soulbeet требует эти поля; без них запись не парсится.
-    #[test]
     /// ⛔ Дефолт `files` был `!all`: запрос со списком id удалял ещё и
     /// каталоги, хотя об этом в запросе не было ни слова.
     #[test]
@@ -6587,6 +6585,8 @@ mod v0_tests {
         );
     }
 
+    /// `FileEntry` в Soulbeet требует эти поля; без них запись не парсится.
+    #[test]
     fn transfer_projection_carries_every_required_field() {
         let value = serde_json::to_value(slskd_transfer(
             &record("dl-1", "running", 25),
