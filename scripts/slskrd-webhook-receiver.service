@@ -1,0 +1,32 @@
+[Unit]
+Description=slskrd webhook receiver (live delivery check, loopback only)
+Documentation=file:/opt/slskrd-webhook-receiver/receiver.py
+After=network.target
+# Not wanted by multi-user.target: this is a diagnostic receiver, started on demand.
+
+[Service]
+Type=simple
+User=root
+# root is deliberate: the shared secret lives in /etc/slskrd/webhook-receiver.token
+# with mode 0600 root:root, so a non-root user could not read it without widening
+# the secret's permissions. The sandbox below keeps root's reach small.
+ExecStart=/usr/bin/python3 /opt/slskrd-webhook-receiver/receiver.py
+Environment=SLSKRD_HOOK_TOKEN_FILE=/etc/slskrd/webhook-receiver.token
+Environment=SLSKRD_HOOK_LOG=/var/log/slskrd-webhook.log
+Environment=SLSKRD_HOOK_SLOW_FLAG=/var/lib/slskrd-webhook-receiver/slow-once
+Environment=SLSKRD_HOOK_BIND=127.0.0.1:9123
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+# ProtectSystem=strict makes everything read-only except these paths.
+ReadWritePaths=/var/log /var/lib/slskrd-webhook-receiver
+ReadOnlyPaths=/etc/slskrd /opt/slskrd-webhook-receiver
+
+[Install]
+WantedBy=multi-user.target
