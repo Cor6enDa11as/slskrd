@@ -92,6 +92,22 @@ pub struct WebhookOutbox {
     /// ⛔ В таком состоянии писать нельзя: пустая очередь в памяти затрёт
     /// настоящую на диске — чинимая ошибка станет необратимой.
     degraded: std::sync::atomic::AtomicBool,
+    /// Последняя запись на диск провалилась: события живут только в памяти.
+    /// ⛔ Раньше это уходило лишь в `tracing::warn` — оператор смотрел на
+    /// здоровый `/api/status`, пока недоставленная очередь не переживала
+    /// рестарт демона.
+    persist_error: std::sync::Mutex<Option<String>>,
+}
+
+/// Состояние durable-очереди для `/api/status` и `/api/webhooks`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OutboxDurability {
+    pub pending: usize,
+    /// Всё, что в очереди, лежит на диске.
+    pub durable: bool,
+    /// Файл очереди есть, но не читается — в память её не перезаписать.
+    pub degraded: bool,
+    pub last_error: Option<String>,
 }
 
 impl WebhookOutbox {
@@ -152,6 +168,7 @@ impl WebhookOutbox {
             entries: std::sync::Mutex::new(entries),
             io: std::sync::Mutex::new(()),
             degraded: std::sync::atomic::AtomicBool::new(degraded),
+            persist_error: std::sync::Mutex::new(None),
         };
         outbox.prune();
         outbox
@@ -189,6 +206,25 @@ impl WebhookOutbox {
     }
 
     /// Что осталось доставить (снимок для повтора при старте).
+    /// Что видно оператору: сколько ждёт и лежит ли это на диске.
+    pub fn durability(&self) -> OutboxDurability {
+        let pending = self.entries.lock().unwrap_or_else(|p| p.into_inner()).len();
+        let last_error = self
+            .persist_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let degraded = self.degraded.load(std::sync::atomic::Ordering::Relaxed);
+        OutboxDurability {
+            pending,
+            // Пустой `path` — очередь «только в памяти» (юнит-тесты и
+            // `State::default`): там хранить и некуда, и это не ошибка.
+            durable: self.path.as_os_str().is_empty() || (last_error.is_none() && !degraded),
+            degraded,
+            last_error,
+        }
+    }
+
     pub fn pending(&self) -> Vec<OutboxEntry> {
         self.entries
             .lock()
@@ -293,12 +329,19 @@ impl WebhookOutbox {
                     Ok(())
                 }
             });
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&tmp);
-            tracing::warn!(
-                "webhook-очередь: не записалась {}: {error}",
-                self.path.display()
-            );
+        let mut slot = self.persist_error.lock().unwrap_or_else(|p| p.into_inner());
+        match written {
+            Ok(()) => *slot = None,
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(
+                    event = "webhook.outbox.persist_failed",
+                    path = %self.path.display(),
+                    %error,
+                    "webhook-очередь: не записалась — события живут только в памяти"
+                );
+                *slot = Some(format!("{error}"));
+            }
         }
     }
 }
@@ -312,6 +355,23 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// ⛔ Сбой записи на диск уходил только в журнал: `/api/status` выглядел
+    /// здоровым, пока очередь не переживала рестарт. Теперь это видно.
+    #[test]
+    fn write_failure_is_visible_in_durability() {
+        // `/proc` не даёт создать каталог — запись обязана провалиться.
+        let outbox = WebhookOutbox::load("/proc/slskrd-unwritable-state");
+        assert_eq!(outbox.durability().pending, 0);
+        outbox.append("http://127.0.0.1:1/hook", "{}", 1);
+        let state = outbox.durability();
+        assert_eq!(state.pending, 1, "событие осталось в памяти");
+        assert!(
+            !state.durable,
+            "очередь не на диске — и это должно быть видно"
+        );
+        assert!(state.last_error.is_some(), "причина обязана быть названа");
+    }
+
     use super::*;
 
     fn dir(tag: &str) -> PathBuf {
