@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 /// Имя файла очереди в `state_dir`.
@@ -31,7 +32,10 @@ pub struct OutboxEntry {
     /// Тело запроса ровно в том виде, в каком оно уже пробовалось уйти: при
     /// повторной отправке после рестарта приёмник должен получить то же событие.
     pub body: String,
-    /// Сколько попыток потрачено в этой жизни файла.
+    /// Бюджет попыток на одну жизнь файла — сюда кладётся `webhook_attempts`
+    /// из конфига. ⛔ Это НЕ счётчик потраченных попыток: учёта фактических
+    /// попыток в outbox нет, и потребитель `pending()` не может отличить
+    /// свежую запись от провалившейся сто раз. Граница жизни записи — TTL.
     pub attempts: u32,
     pub created_at: u64,
 }
@@ -92,6 +96,10 @@ pub struct WebhookOutbox {
     /// ⛔ В таком состоянии писать нельзя: пустая очередь в памяти затрёт
     /// настоящую на диске — чинимая ошибка станет необратимой.
     degraded: std::sync::atomic::AtomicBool,
+    /// Сколько записей выброшено по возрасту или потолку. ⛔ Раньше это уходило
+    /// только в `warn!`: оператор видел здоровый `/api/status`, пока живой
+    /// приёмник терял часть исходов из-за backlog'а мёртвого соседа.
+    dropped: std::sync::atomic::AtomicU64,
     /// Последняя запись на диск провалилась: события живут только в памяти.
     /// ⛔ Раньше это уходило лишь в `tracing::warn` — оператор смотрел на
     /// здоровый `/api/status`, пока недоставленная очередь не переживала
@@ -116,6 +124,9 @@ pub struct OutboxDurability {
     /// Файл очереди есть, но не читается — в память её не перезаписать.
     pub degraded: bool,
     pub last_error: Option<String>,
+    /// Сколько записей выброшено по возрасту/TTL или потолку за жизнь процесса.
+    /// Видно в `/api/status` и `/api/webhooks` — потеря не должна быть немой.
+    pub dropped: u64,
 }
 
 impl WebhookOutbox {
@@ -133,7 +144,12 @@ impl WebhookOutbox {
         // ⛔ `.ok()` склеивал «файла ещё нет» и «файл есть, но не читается»
         // (права после смены uid, EIO): во втором случае очередь в памяти
         // пустая, и первый же persist() затирал накопленные события.
-        let read = std::fs::read_to_string(&path);
+        // ⛔ `read_to_string` на не-UTF-8 мусоре отдаёт `InvalidData` и уводил
+        // файл в «не читается» → `degraded` навсегда: новые события жили в
+        // памяти, пока файл не уберут руками, хотя это тот же битый файл, что
+        // и любой другой. Читаем байты и разбираем `from_slice`.
+        let read = std::fs::read(&path);
+        let file_exists = read.is_ok();
         if let Err(error) = &read {
             if error.kind() != std::io::ErrorKind::NotFound {
                 degraded = true;
@@ -145,11 +161,11 @@ impl WebhookOutbox {
                 );
             }
         }
-        if let Ok(text) = read {
-            if text.trim().is_empty() {
+        if let Ok(bytes) = read {
+            if bytes.iter().all(u8::is_ascii_whitespace) {
                 // Пустой файл — не «битый»: очередь просто ничего не накопила.
-            } else if serde_json::from_str::<Envelope>(&text).is_ok() {
-                entries = parse_outbox(&text);
+            } else if let Ok(envelope) = serde_json::from_slice::<Envelope>(&bytes) {
+                entries = envelope.entries;
             } else {
                 // ⛔ Битый файл раньше превращался в пустую очередь, а
                 // `prune()` СРАЗУ перезаписывал его пустым конвертом: все
@@ -162,20 +178,39 @@ impl WebhookOutbox {
                         path = %quarantine.display(),
                         "очередь вебхуков не разобралась: файл отложен, а не затёрт"
                     ),
-                    Err(error) => tracing::error!(
-                        event = "webhook.outbox.corrupt_unmoved",
-                        path = %path.display(),
-                        %error,
-                        "очередь вебхуков не разобралась и не отложилась"
-                    ),
+                    Err(error) => {
+                        // ⛔ Здесь защита раньше НЕ включалась: лог писался, а
+                        // `degraded` оставался false. `persist()` смотрит
+                        // только на него, поэтому первый же `append` (любой
+                        // терминальный исход) переписывал битый файл пустым
+                        // конвертом — недосланные события терялись навсегда,
+                        // хотя карантин задуман именно чтобы этого не было.
+                        // Неразобранный-и-неотложенный файл — тот же случай,
+                        // что нечитаемый: писать поверх нельзя.
+                        degraded = true;
+                        tracing::error!(
+                            event = "webhook.outbox.corrupt_unmoved",
+                            path = %path.display(),
+                            %error,
+                            "очередь вебхуков не разобралась и не отложилась: запись на диск заблокирована"
+                        );
+                    }
                 }
             }
+        }
+        if file_exists {
+            // ⛔ Права существующего файла никто не проверял: файл от старой
+            // версии с 0644 читался и жил дальше, а в URL вебхука обычно лежит
+            // токен. Новый tmp пишется 0600, но перезапись на тихой очереди
+            // может не случиться неделями.
+            tighten_mode(&path);
         }
         let outbox = Self {
             path,
             entries: std::sync::Mutex::new(entries),
             io: std::sync::Mutex::new(()),
             degraded: std::sync::atomic::AtomicBool::new(degraded),
+            dropped: std::sync::atomic::AtomicU64::new(0),
             persist_error: std::sync::Mutex::new(None),
         };
         outbox.prune();
@@ -235,14 +270,29 @@ impl WebhookOutbox {
             durable: self.path.as_os_str().is_empty() || (last_error.is_none() && !degraded),
             degraded,
             last_error,
+            dropped: self.dropped.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
     pub fn pending(&self) -> Vec<OutboxEntry> {
+        // ⛔ TTL применялся только на `load` и в `append`: очередь, простоявшая
+        // без новых исходов больше недели, отдавала свипу протухшие события как
+        // живые.
+        self.prune();
         self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// Дописать очередь, даже если прошлая запись провалилась.
+    ///
+    /// ⛔ Событие, не легшее на диск, жило только в памяти до следующего
+    /// изменения очереди: диск давно исправен, приёмник лежит, новых исходов
+    /// нет, а рестарт теряет всё. Свип зовёт это, когда `last_error` есть.
+    pub fn flush(&self) -> bool {
+        self.persist();
+        self.durability().durable
     }
 
     pub fn len(&self) -> usize {
@@ -266,6 +316,13 @@ impl WebhookOutbox {
         }
         let changed = entries.len() != before;
         if entries.len() != before {
+            // ⛔ Только `warn!` в журнале: оператор видел здоровые
+            // `/api/status`, пока живой приёмник терял исходы из-за backlog'а
+            // мёртвого соседа. Счётчик теперь виден в `durability()`.
+            self.dropped.fetch_add(
+                (before - entries.len()) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             tracing::warn!(
                 "webhook-очередь: выброшено {} записей (возраст > {} сут или больше {} записей)",
                 before - entries.len(),
@@ -359,6 +416,38 @@ impl WebhookOutbox {
     }
 }
 
+/// Привести права существующего файла очереди к 0600.
+///
+/// ⛔ Новый tmp всегда пишется 0600, но файл, оставшийся от версии, которая
+/// писала 0644, никто не проверял: в очереди лежит URL вебхука, а в нём часто
+/// и токен (Slack, Discord, Telegram bot).
+fn tighten_mode(path: &Path) {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777;
+    if mode & 0o077 == 0 {
+        return;
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(0o600);
+    match std::fs::set_permissions(path, permissions) {
+        Ok(()) => tracing::warn!(
+            event = "webhook.outbox.mode_tightened",
+            path = %path.display(),
+            was = %format!("{mode:o}"),
+            "права файла очереди были шире 0600 — приведены к 0600"
+        ),
+        Err(error) => tracing::warn!(
+            event = "webhook.outbox.mode_too_wide",
+            path = %path.display(),
+            was = %format!("{mode:o}"),
+            %error,
+            "права файла очереди шире 0600, а привести их не удалось"
+        ),
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -437,9 +526,15 @@ mod tests {
         envelope.entries[0].created_at -= OUTBOX_MAX_AGE_SECONDS + 60;
         std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
+        let reopened = WebhookOutbox::load(dir.to_str().unwrap());
         assert!(
-            WebhookOutbox::load(dir.to_str().unwrap()).is_empty(),
+            reopened.is_empty(),
             "протухшее событие не должно воскресать после рестарта"
+        );
+        assert_eq!(
+            reopened.durability().dropped,
+            1,
+            "выброс обязан быть виден, а не только в журнале"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -455,6 +550,103 @@ mod tests {
         );
         outbox.append("http://x/hook", "{}", 1);
         assert_eq!(outbox.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⛔ Карантин битого файла может провалиться (ENOSPC, ro-том, права).
+    /// В этой ветке защита раньше не включалась, и первый `append` затирал
+    /// недосланные события пустым конвертом.
+    #[test]
+    fn a_corrupt_file_that_cannot_be_quarantined_is_not_overwritten() {
+        let dir = dir("corrupt-unmovable");
+        let path = dir.join(OUTBOX_FILE);
+        let original: &[u8] = b"{not json";
+        std::fs::write(&path, original).unwrap();
+        // Карантин пишется рядом с файлом: занятое имя заставляет `rename`
+        // провалиться так же, как ENOSPC или ro-том, но не зависит от прав
+        // процесса — тест идёт и под root, и в CI.
+        let now = unix_now();
+        for offset in 0..8 {
+            let candidate = path.with_extension(format!("json.corrupt-{}", now + offset));
+            std::fs::create_dir_all(&candidate).unwrap();
+        }
+        if now > 0 {
+            std::fs::create_dir_all(path.with_extension(format!("json.corrupt-{}", now - 1)))
+                .unwrap();
+        }
+
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        assert!(
+            outbox.durability().degraded,
+            "неотложенный битый файл обязан заблокировать запись"
+        );
+        outbox.append("http://127.0.0.1:9/hook", "{\"event\":2}", 1);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "битый файл не должен затираться первым append"
+        );
+        let state = outbox.durability();
+        assert!(
+            !state.durable,
+            "очередь не на диске — это должно быть видно"
+        );
+        assert_eq!(state.pending, 1, "событие живёт в памяти");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⛔ Не-UTF-8 мусор уводил файл в «не читается» и запирал запись
+    /// навсегда: это тот же битый файл, что и любой другой, — в карантин.
+    #[test]
+    fn non_utf8_garbage_is_quarantined_not_a_permanent_write_block() {
+        let dir = dir("non-utf8");
+        let path = dir.join(OUTBOX_FILE);
+        std::fs::write(&path, [0x7b, 0xff, 0xfe, 0x00]).unwrap();
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        assert!(
+            !outbox.durability().degraded,
+            "не-UTF-8 — битый файл, а не нечитаемый: запись не должна запираться"
+        );
+        assert!(outbox.is_empty(), "битый файл — пустая очередь");
+        assert!(!path.exists(), "файл отложен в сторону, а не затёрт");
+        let appended = outbox.append("http://127.0.0.1:9/hook", "{}", 1);
+        assert!(appended.durable, "после карантина запись обязана работать");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⛔ Провалившаяся запись не повторялась: событие жило в памяти до
+    /// следующего изменения очереди. `flush()` — та повторная попытка.
+    #[test]
+    fn flush_writes_the_queue_again_without_new_events() {
+        let dir = dir("flush");
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        outbox.append("http://127.0.0.1:9/hook", "{\"event\":3}", 2);
+        let path = dir.join(OUTBOX_FILE);
+        // Событие не легло на диск — свип обязан дописать очередь.
+        std::fs::write(&path, b"").unwrap();
+        assert!(outbox.flush(), "flush обязан вернуть durable");
+        let reopened = WebhookOutbox::load(dir.to_str().unwrap());
+        assert_eq!(reopened.len(), 1, "очередь перечитывается после flush");
+        assert_eq!(reopened.pending()[0].body, "{\"event\":3}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⛔ Права существующего файла никто не проверял: очередь с URL и токеном
+    /// оставалась world-readable, пока её не перепишут.
+    #[test]
+    fn a_legacy_readable_queue_file_is_narrowed_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir("mode");
+        let path = dir.join(OUTBOX_FILE);
+        std::fs::write(&path, b"{\"entries\":[]}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        assert!(!outbox.durability().degraded);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "права файла очереди обязаны стать 0600, получено {mode:o}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
