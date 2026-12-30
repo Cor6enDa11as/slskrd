@@ -3,6 +3,11 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.25
+
+- `endedAt` of records written by older daemons (no stamp yet) no longer moves on every poll:
+  the fallback is the creation time instead of "now".
+
 ## 0.12.24
 
 - v0 transfers carry **real** timestamps: `startedAt` is the moment the transfer entered
