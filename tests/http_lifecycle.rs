@@ -2372,7 +2372,7 @@ mod engine {
                         key: &'static str| {
                 let app = app.clone();
                 async move {
-                    let mut builder = Request::builder()
+                    let builder = Request::builder()
                         .method(method)
                         .uri(uri)
                         .header("x-api-key", key)
