@@ -307,6 +307,27 @@ jobs:
       - name: Run compose smoke
         run: bash scripts/compose-smoke.sh
 
+  compose-arm64:
+    name: Compose smoke (arm64)
+    # ⛔ Смоук проверял только amd64, а у пользователей ARM-коробки: сборка
+    # образа на чужой архитектуре ничего не говорит о нашем. GitHub даёт
+    # нативные arm64-раннеры публичным репозиториям — без QEMU, иначе сборка
+    # 134 крейтов под эмуляцией идёт часами.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+
+      # Если метка раннера не существует, прогон падает здесь, а не в середине
+      # сборки: сразу видно, что leg не работает, и почему.
+      - name: Prove the runner architecture
+        run: uname -m
+
+      - name: Run compose smoke
+        run: bash scripts/compose-smoke.sh
+
   audit:
     name: cargo audit
     runs-on: ubuntu-24.04
