@@ -51,12 +51,35 @@ def read_token():
 
 def append_log(record):
     """One JSON line per request; file is created 0600 and never widened."""
-    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
-        os.write(fd, line.encode("utf-8"))
+        # ⛔ `os.write` может записать меньше байт, и строка лога оставалась
+        # усечённой — запись в журнал приёмника переставала быть атомарной.
+        view = memoryview(line)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
     finally:
         os.close(fd)
+
+
+def tighten_log_mode():
+    """Привести права существующего лога к 0600.
+
+    ⛔ `os.open(..., 0o600)` применяет режим только при СОЗДАНИИ файла: лог от
+    прошлой версии с 0644 оставался world-readable, хотя в строках лежат тела
+    событий и пути.
+    """
+    try:
+        mode = os.stat(LOG_PATH).st_mode & 0o777
+    except OSError:
+        return
+    if mode & 0o077:
+        try:
+            os.chmod(LOG_PATH, 0o600)
+        except OSError as exc:
+            print(f"cannot tighten {LOG_PATH} to 0600: {exc}", file=sys.stderr)
 
 
 class Hook(BaseHTTPRequestHandler):
@@ -97,18 +120,23 @@ class Hook(BaseHTTPRequestHandler):
         token_ok = bool(expected) and supplied == expected
 
         download_id = str(body.get("id") or "")
+        slow = False
         with _lock:
             _counters["requests"] += 1
             seq = _seen.get(download_id, 0) + 1
             _seen[download_id] = seq
-
-        slow = os.path.exists(SLOW_FLAG)
-        if slow:
-            # Consume the flag: exactly one forced 500, then we accept normally.
-            try:
-                os.unlink(SLOW_FLAG)
-            except OSError:
-                pass
+            # ⛔ Флаг проверялся и снимался ВНЕ лока и ДО проверки токена: два
+            # параллельных POST оба видели slow (два принудительных 500 вместо
+            # одного), а запрос с неверным токеном сжигал единственный 500 —
+            # сценарий повтора вообще не состоялся. Снимаем флаг только когда
+            # реально отвечаем 500, то есть при верном токене, и под локом.
+            if token_ok and os.path.exists(SLOW_FLAG):
+                try:
+                    os.unlink(SLOW_FLAG)
+                except OSError:
+                    slow = False
+                else:
+                    slow = True
 
         if not token_ok:
             code = 401
@@ -153,6 +181,7 @@ def main():
     if not os.path.exists(LOG_PATH):
         fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         os.close(fd)
+    tighten_log_mode()
     server = ThreadingHTTPServer((host, int(port)), Hook)
     server.daemon_threads = True
     print(f"listening on {BIND}; token file {TOKEN_FILE}; log {LOG_PATH}", file=sys.stderr)
