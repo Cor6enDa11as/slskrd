@@ -2656,6 +2656,19 @@ impl LiveSearch {
         self.shared.clone()
     }
 
+    /// Сколько хитов накоплено — без копирования.
+    ///
+    /// ⛔ `snapshot()` клонирует весь вектор под локом, а стрим зовёт его
+    /// каждые 120 мс: на широком поиске (тысячи хитов) это десятки мегабайт
+    /// копий в секунду ради того, чтобы увидеть, что ничего не изменилось.
+    pub fn hit_count(&self) -> usize {
+        self.shared
+            .hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
     /// Текущий снимок: накопленные хиты, признак завершения, ошибка.
     pub fn snapshot(&self) -> (Vec<SearchHit>, bool, Option<String>) {
         let hits = self
@@ -2687,6 +2700,11 @@ impl LiveSearch {
         let mut live = Self::new(query, std::time::Duration::ZERO);
         live.shared.deadline = deadline;
         live
+    }
+
+    /// Завершён ли поиск — без копирования хитов.
+    pub fn is_done(&self) -> bool {
+        self.shared.done.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Истёк ли абсолютный дедлайн поиска (раннер мог упасть, не выставив `done`).
