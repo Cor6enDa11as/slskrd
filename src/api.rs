@@ -4387,10 +4387,14 @@ pub(crate) fn slskd_transfer(record: &DownloadRecord, now: u64) -> SlskdTransfer
             .or_else(|| record.started().then(|| rfc3339(record.created_at))),
         // `endedAt` обязателен для терминальных состояний: иначе клиент считает
         // провал «ждущим повтора» и держит строку в Queued 30 с.
+        // ⛔ Фолбэк на «сейчас» у записей из старой истории означал, что
+        // `endedAt` у них всё равно уезжает с каждым опросом — ровно тот
+        // дефект, который правка закрывает для новых. Для старых записей
+        // честнее стабильное время постановки.
         ended_at: record
             .finished_at
             .map(rfc3339)
-            .or_else(|| terminal.then(|| rfc3339(now.max(record.created_at)))),
+            .or_else(|| terminal.then(|| rfc3339(record.created_at.min(now)))),
         bytes_transferred: record.bytes_downloaded.min(i64::MAX as u64) as i64,
         average_speed: 0.0,
         elapsed_time: None,
@@ -6526,6 +6530,16 @@ mod v0_tests {
         // Метки — секунды эпохи: у мгновенного перехода они совпадают, и это
         // нормально. Важно, что обе зафиксированы и не меняются при чтении.
         assert!(finished >= started);
+
+        // Запись из старой истории: меток нет, но `endedAt` обязан быть
+        // стабильным — клиент считает по нему скорость.
+        let legacy = self::record("dl-2", "succeeded", 10);
+        let a = serde_json::to_value(slskd_transfer(&legacy, 1_700_000_500)).unwrap();
+        let b = serde_json::to_value(slskd_transfer(&legacy, 1_700_009_999)).unwrap();
+        assert_eq!(
+            a["endedAt"], b["endedAt"],
+            "без меток endedAt не должен уезжать"
+        );
     }
 
     /// `FileEntry` в Soulbeet требует эти поля; без них запись не парсится.
