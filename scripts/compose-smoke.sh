@@ -29,6 +29,18 @@
 
 set -Eeuo pipefail
 
+# ⛔ У Compose переменные окружения шелла приоритетнее `--env-file`: если у
+# разработчика экспортированы SLSKRD_IMAGE или SLSKRD_MUSIC_DIR, смоук собирал
+# не тот тег и монтировал НАСТОЯЩИЙ музыкальный каталог вместо пустого.
+# Всё, кроме собственных SLSKRD_SMOKE_*, снимаем — фальшивые значения ниже
+# должны быть единственным источником.
+while IFS= read -r name; do
+  case "$name" in
+    SLSKRD_SMOKE_*) : ;;
+    SLSKRD_*) unset "$name" ;;
+  esac
+done < <(compgen -e)
+
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # ⛔ Фиксированный тег `slskrd:compose-smoke` мог совпасть с чужим образом:
 # скрипт перезаписывал его сборкой, а cleanup удалял. Теперь тег уникален для
@@ -93,6 +105,16 @@ step "preflight"
 command -v docker >/dev/null 2>&1 || fail "docker is not installed"
 docker info >/dev/null 2>&1 || fail "docker daemon is not reachable (check DOCKER_HOST)"
 docker compose version >/dev/null 2>&1 || fail "the docker compose v2 plugin is not available"
+
+# ⛔ Проверка занятого тега была только для дефолта: явный
+# `SLSKRD_SMOKE_IMAGE` мог совпасть с рабочим образом, и `compose build`
+# перетегировал его сборкой смоука (прежний образ уходил в dangling), а cleanup
+# лишь не удалял чужое. Отказываемся, а не портим чужой тег.
+if docker image inspect "$image" >/dev/null 2>&1; then
+  if [[ -n "${SLSKRD_SMOKE_IMAGE:-}" ]]; then
+    fail "тег '$image' уже существует: смоук перетегирует чужой образ — задайте свободный SLSKRD_SMOKE_IMAGE"
+  fi
+fi
 
 # A free-ish port per run: two smokes on one host must not fight over 5030.
 port=${SLSKRD_SMOKE_PORT:-$((20000 + RANDOM % 20000))}
@@ -193,6 +215,12 @@ step "compose up with restart: no and an unreachable Soulseek server"
 compose up -d --no-build slskrd >/dev/null || fail "docker compose up failed"
 cid=$(compose ps -aq slskrd)
 [[ -n "$cid" ]] || fail "compose created no container"
+# ⛔ `compose ps -aq` мог отдать несколько id (остаток прошлого прогона, ручной
+# запуск): `docker inspect`/`logs` получали несколько аргументов и падали,
+# маскируя исходную причину.
+if [[ $(wc -l <<<"$cid") -ne 1 ]]; then
+  fail "compose ps вернул несколько контейнеров сервиса: $(tr '\n' ' ' <<<"$cid")"
+fi
 
 deadline=$((SECONDS + 90))
 while :; do
