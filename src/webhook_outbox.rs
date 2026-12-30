@@ -99,6 +99,14 @@ pub struct WebhookOutbox {
     persist_error: std::sync::Mutex<Option<String>>,
 }
 
+/// Исход `append`: id записи и честный ответ, легла ли она на диск.
+#[derive(Debug, Clone)]
+pub struct AppendOutcome {
+    pub id: String,
+    /// `false` — событие живёт только в памяти: рестарт его потеряет.
+    pub durable: bool,
+}
+
 /// Состояние durable-очереди для `/api/status` и `/api/webhooks`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OutboxDurability {
@@ -175,7 +183,9 @@ impl WebhookOutbox {
     }
 
     /// Поставить событие в очередь. Возвращает id для `mark_done`.
-    pub fn append(&self, url: &str, body: &str, attempts: u32) -> String {
+    /// ⛔ Возвращал только id: движок не мог узнать, что запись на диск
+    /// провалилась, и считал событие сохранённым. Теперь исход называется.
+    pub fn append(&self, url: &str, body: &str, attempts: u32) -> AppendOutcome {
         let id = uuid::Uuid::new_v4().to_string();
         {
             let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
@@ -189,7 +199,10 @@ impl WebhookOutbox {
         }
         self.prune();
         self.persist();
-        id
+        AppendOutcome {
+            id,
+            durable: self.durability().durable,
+        }
     }
 
     /// Событие доставлено — вычеркнуть.
@@ -362,7 +375,11 @@ mod tests {
         // `/proc` не даёт создать каталог — запись обязана провалиться.
         let outbox = WebhookOutbox::load("/proc/slskrd-unwritable-state");
         assert_eq!(outbox.durability().pending, 0);
-        outbox.append("http://127.0.0.1:1/hook", "{}", 1);
+        let appended = outbox.append("http://127.0.0.1:1/hook", "{}", 1);
+        assert!(
+            !appended.durable,
+            "append обязан признать, что записи не было"
+        );
         let state = outbox.durability();
         assert_eq!(state.pending, 1, "событие осталось в памяти");
         assert!(
@@ -384,7 +401,12 @@ mod tests {
     fn an_undelivered_event_survives_a_restart() {
         let dir = dir("restart");
         let outbox = WebhookOutbox::load(dir.to_str().unwrap());
-        let id = outbox.append("http://127.0.0.1:9/hook", "{\"event\":1}", 3);
+        let appended = outbox.append("http://127.0.0.1:9/hook", "{\"event\":1}", 3);
+        let id = appended.id.clone();
+        assert!(
+            appended.durable,
+            "запись в рабочий каталог обязана лечь на диск"
+        );
         assert_eq!(outbox.len(), 1);
 
         // «Рестарт»: новый объект читает тот же файл.
