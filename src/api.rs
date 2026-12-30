@@ -6509,14 +6509,20 @@ mod v0_tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let second = serde_json::to_value(slskd_transfer(&record, finished + 60)).unwrap();
 
-        assert_eq!(first["endedAt"], second["endedAt"], "endedAt не должен уезжать");
+        assert_eq!(
+            first["endedAt"], second["endedAt"],
+            "endedAt не должен уезжать"
+        );
         assert_eq!(first["startedAt"], second["startedAt"]);
         assert_eq!(
             first["startedAt"],
             serde_json::Value::String(rfc3339(started)),
             "startedAt — реальный старт, а не время постановки"
         );
-        assert_eq!(first["endedAt"], serde_json::Value::String(rfc3339(finished)));
+        assert_eq!(
+            first["endedAt"],
+            serde_json::Value::String(rfc3339(finished))
+        );
         // Метки — секунды эпохи: у мгновенного перехода они совпадают, и это
         // нормально. Важно, что обе зафиксированы и не меняются при чтении.
         assert!(finished >= started);
