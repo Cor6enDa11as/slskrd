@@ -157,6 +157,98 @@ jobs:
             --lcov --output-path lcov.info \
             --fail-under-lines "$COVERAGE_FLOOR"
 
+      # ⛔ ВРЕМЕННАЯ диагностика (убирается до конца PR, если путь не сработал):
+      # вопрос — попадания копий `src/*.rs`, которые стенды подключают через
+      # `#[path]`, в отчёте вообще появляются? Печатаем число SF-записей, пути
+      # с `tests` и покрытие обработчиков, которые тесты точно вызывают.
+      - name: Coverage diagnostics (temporary)
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "profraw-файлов: $(find target/llvm-cov-target -name '*.profraw' 2>/dev/null | wc -l || true)"
+          python3 - lcov.info lcov-tests.info lcov-merged.info <<'PY'
+          import os, re, sys
+
+          def parse(path):
+              if not os.path.exists(path):
+                  return None
+              files, current = {}, None
+              for raw in open(path, encoding="utf-8", errors="replace"):
+                  line = raw.strip()
+                  if line.startswith("SF:"):
+                      current = line[3:]
+                      files.setdefault(current, {})
+                  elif line == "end_of_record":
+                      current = None
+                  elif line.startswith("DA:") and current:
+                      parts = line[3:].split(",")
+                      try:
+                          number, hits = int(parts[0]), int(parts[1])
+                      except ValueError:
+                          continue
+                      files[current][number] = max(files[current].get(number, 0), hits)
+              return files
+
+          source = open("src/api.rs", encoding="utf-8").read().splitlines()
+          defs = [(i + 1, text) for i, text in enumerate(source)
+                  if re.match(r"\s*(pub )?(async )?fn \w+", text)]
+
+          def span(name):
+              for index, (line, text) in enumerate(defs):
+                  if re.search(r"\bfn " + name + r"\b", text):
+                      end = defs[index + 1][0] if index + 1 < len(defs) else len(source)
+                      return line, end
+              return None
+
+          probe = ["v0_batch", "v0_create_search", "totp_init", "list_queue"]
+          for path in sys.argv[1:]:
+              files = parse(path)
+              if files is None:
+                  print(f"--- {path}: нет файла")
+                  continue
+              total = sum(len(lines) for lines in files.values())
+              hit = sum(1 for lines in files.values() for h in lines.values() if h > 0)
+              print(f"--- {path}: SF={len(files)}, строк {hit}/{total}")
+              print(f"    SF с 'tests' в пути: {sum(1 for p in files if 'tests' in p)}")
+              for p in files:
+                  print(f"      SF {p}")
+              api = [p for p in files
+                     if p.replace("\\", "/").endswith("/src/api.rs") or p == "src/api.rs"]
+              for p in api:
+                  lines = files[p]
+                  covered = sum(1 for h in lines.values() if h > 0)
+                  print(f"    {p}: api.rs {covered}/{len(lines)}")
+                  for name in probe:
+                      found = span(name)
+                      if not found:
+                          print(f"      {name}: нет в исходнике")
+                          continue
+                      start, end = found
+                      seen = sum(1 for n in range(start, end + 1) if lines.get(n, 0) > 0)
+                      print(f"      {name} [{start}-{end}]: покрыто {seen}/{end - start + 1}")
+          PY
+
+      # ⛔ Отдельный прогон по стенду: база выше меряет unit-тесты библиотеки,
+      # копии `#[path]` живут в тестовом крейте. Смотрим, прибавляют ли они
+      # попаданий, прежде чем снимать пороги с этого отчёта.
+      - name: Measure integration-test copies
+        if: always()
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --test http_lifecycle --locked \
+            --ignore-filename-regex 'src/[^/]*_tests\.rs$|^[^/]*/?tests/[^/]+\.rs$' \
+            --lcov --output-path lcov-tests.info
+
+      - name: Merge lcov reports
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 scripts/lcov-merge.py --self-test
+          python3 scripts/lcov-merge.py --base lcov.info --extra lcov-tests.info \
+            --out lcov-merged.info
+
       # ⛔ Общий порог усредняет `main.rs` с его 0 % и `api.rs`, где живёт весь
       # HTTP-слой: падение api.rs на 10 пунктов проходило зелёным, пока
       # `webauth.rs` держит 88 %. Порог теперь на каждый файл и означает «не
@@ -167,9 +259,10 @@ jobs:
       # падение видно сразу — и с именем файла, а не одной средней цифрой.
       # Рост покрытия — повод поднять порог в том же PR, где он вырос.
       - name: Check per-file coverage floors
+        if: always()
         run: |
           set -euo pipefail
-          python3 scripts/coverage-floor.py --lcov lcov.info \
+          python3 scripts/coverage-floor.py --lcov lcov-merged.info \
             --floor src/api.rs=31 \
             --floor src/state.rs=90 \
             --floor src/web.rs=94
@@ -199,7 +292,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-lcov
-          path: lcov.info
+          path: |
+            lcov.info
+            lcov-tests.info
+            lcov-merged.info
           if-no-files-found: warn
 
   mcp:
