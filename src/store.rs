@@ -15,6 +15,13 @@ pub struct Snapshot {
     pub pending: Vec<Pending>,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerStats>,
+    /// Доставки вебхуков за всю жизнь установки. Живут в памяти процесса,
+    /// поэтому раньше обнулялись на каждом рестарте — хотя сама очередь
+    /// недоставленных событий уже durable.
+    #[serde(default)]
+    pub webhook_deliveries_total: u64,
+    #[serde(default)]
+    pub webhook_failures_total: u64,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -163,6 +170,9 @@ impl Store {
             downloads,
             pending,
             peers: BTreeMap::new(),
+            // Старый формат (downloads.json/pending.json) счётчиков не несёт.
+            webhook_deliveries_total: 0,
+            webhook_failures_total: 0,
         })
     }
 
@@ -205,10 +215,13 @@ impl Store {
         let _guard = self.save_mutex.lock().unwrap_or_else(|p| p.into_inner());
         let (mut downloads, pending, peers) = state.full_snapshot();
         downloads.sort_by(|a, b| a.id.cmp(&b.id));
+        let (webhook_deliveries_total, webhook_failures_total) = state.webhooks.counters();
         self.report_save(self.write_snapshot(Snapshot {
             downloads,
             pending,
             peers,
+            webhook_deliveries_total,
+            webhook_failures_total,
         }))
     }
 
@@ -341,6 +354,60 @@ mod tests {
     fn store() -> Store {
         let root = std::env::temp_dir();
         Store::new(&root.join(format!("store-{}", uuid::Uuid::new_v4())))
+    }
+
+    /// ⛔ Счётчики доставок жили только в памяти процесса: после рестарта
+    /// `/api/webhooks` показывал `deliveries_total: 0`, хотя доставки были,
+    /// и очередь недоставленных событий при этом уже была durable.
+    #[test]
+    fn webhook_counters_survive_a_restart() {
+        use crate::state::WebhookDelivery;
+
+        let store = store();
+        let state = State::default();
+        state.webhooks.record(WebhookDelivery {
+            url: "http://127.0.0.1:9/hook".to_owned(),
+            event: "download_finished".to_owned(),
+            status: "succeeded".to_owned(),
+            download_id: "dl-1".to_owned(),
+            http_code: 200,
+            attempts: 1,
+            ok: true,
+            at: 1,
+        });
+        state.webhooks.record(WebhookDelivery {
+            url: "http://127.0.0.1:9/hook".to_owned(),
+            event: "download_finished".to_owned(),
+            status: "failed".to_owned(),
+            download_id: "dl-2".to_owned(),
+            http_code: 0,
+            attempts: 10,
+            ok: false,
+            at: 2,
+        });
+        store.save_state(&state).unwrap();
+        assert_eq!(
+            state.webhooks.counters(),
+            (2, 1),
+            "в процессе оба вызова учтены"
+        );
+
+        // «Рестарт»: новый процесс читает снапшот и засевает счётчики.
+        let snapshot = store.load_snapshot().unwrap();
+        assert_eq!(
+            (
+                snapshot.webhook_deliveries_total,
+                snapshot.webhook_failures_total
+            ),
+            (2, 1),
+            "счётчики обязаны лечь в state.json"
+        );
+        let after = State::default();
+        after.webhooks.seed(
+            snapshot.webhook_deliveries_total,
+            snapshot.webhook_failures_total,
+        );
+        assert_eq!(after.webhooks.counters(), (2, 1), "и пережить рестарт");
     }
 
     fn state(id: &str) -> State {
