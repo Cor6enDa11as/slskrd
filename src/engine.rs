@@ -490,6 +490,7 @@ fn salvage_full_size_partials(
                     return false;
                 }
                 record.status = "succeeded".to_owned();
+                record.mark_finished();
                 record.error = None;
                 record.size = size;
                 record.transfer_size = Some(size);
@@ -540,6 +541,8 @@ mod resume_discovery_tests {
             batch_id: None,
             queue_position: None,
             attribs: crate::state::AudioAttribs::default(),
+            started_at: None,
+            finished_at: None,
         }
     }
 
@@ -3366,6 +3369,7 @@ fn start_download_claimed(
             // событие на тот же id.
             if !state_for_updates.update_active(&id_for_updates, |record| {
                 record.status = "running".to_owned();
+                record.mark_started();
             }) {
                 return;
             }
@@ -3418,6 +3422,7 @@ fn start_download_claimed(
                         state_for_updates.update_active(&id_for_updates, |record| {
                             if record.status == "queued" || record.status == "running" {
                                 record.status = "running".to_owned();
+                                record.mark_started();
                                 record.bytes_downloaded = bytes_downloaded;
                                 // Клиент знает настоящий размер: запрос размера у
                                 // пира отдаётся в total_bytes. Без этого Size
@@ -3553,6 +3558,7 @@ fn start_download_claimed(
                             // «остановлено: нет прогресса»), не переписываем.
                             if record.status == "queued" || record.status == "running" {
                                 record.status = "cancelled".to_owned();
+                                record.mark_finished();
                                 record.error = Some("отменено".to_owned());
                             }
                         });
@@ -3575,6 +3581,7 @@ fn start_download_claimed(
                         );
                         let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
+                            record.mark_finished();
                             record.error = reason.clone();
                         });
                         if changed {
@@ -3596,6 +3603,7 @@ fn start_download_claimed(
                         );
                         let changed = state_for_updates.update_active(&id_for_updates, |record| {
                             record.status = "failed".to_owned();
+                            record.mark_finished();
                             record.error = Some("таймаут".to_owned());
                         });
                         if changed {
@@ -5223,6 +5231,7 @@ fn mark_orphaned(state: &Arc<State>, id: &str) -> bool {
         .update_download_with(id, |record| {
             if matches!(record.status.as_str(), "queued" | "running") {
                 record.status = "failed".to_owned();
+                record.mark_finished();
                 record.error = Some(ORPHANED_BY_SESSION_LOSS.to_owned());
                 true
             } else {

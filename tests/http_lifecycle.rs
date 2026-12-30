@@ -1587,6 +1587,8 @@ mod engine {
                     created_at: 1,
                     queue_position: None,
                     attribs: crate::state::AudioAttribs::default(),
+                    started_at: None,
+                    finished_at: None,
                 }
             }
 
@@ -1660,6 +1662,8 @@ mod engine {
                     created_at: 1,
                     queue_position: None,
                     attribs: crate::state::AudioAttribs::default(),
+                    started_at: None,
+                    finished_at: None,
                 }
             }
 
@@ -2207,6 +2211,8 @@ mod engine {
                 created_at: 1,
                 queue_position: None,
                 attribs: crate::state::AudioAttribs::default(),
+                started_at: None,
+                finished_at: None,
             });
             let app = crate::api::router(
                 engine.clone(),
