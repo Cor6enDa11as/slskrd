@@ -145,6 +145,19 @@ def main(argv: list[str]) -> int:
         )
     )
 
+    # SSE-ветка: тот же поиск, но через поток. В юнит-тестах она проверена,
+    # живьём — никогда, хотя автоматизация ходит именно так.
+    started = time.time()
+    is_error, live = server.call("slskrd_search_live", {"query": "Korn Blind", "limit": 3})
+    live_results = live.get("results") or []
+    checks.append(
+        (
+            "slskrd_search_live",
+            not is_error and bool(live_results),
+            f"{len(live_results)} хитов, updates={live.get('updates')}, {time.time() - started:.1f}s",
+        )
+    )
+
     is_error, downloads = server.call("slskrd_downloads", {"limit": 5})
     checks.append(("slskrd_downloads", not is_error and downloads.get("ok") is True,
                    f"returned={downloads.get('returned')}"))
