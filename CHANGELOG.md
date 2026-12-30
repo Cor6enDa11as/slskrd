@@ -3,6 +3,12 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.28
+
+- `/api/status` and `/api/webhooks` report the webhook outbox: `{pending, durable, degraded,
+  last_error}`. A failed write used to appear only in the journal, so the status looked healthy
+  while undelivered events would not survive a restart.
+
 ## 0.12.27
 
 - `POST /api/downloads/delete` no longer removes files unless asked: the `files` flag **defaulted to
