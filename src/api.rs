@@ -1883,6 +1883,14 @@ async fn cancel_download(
 
 /// Пакетное удаление из морды: «выбрать всё / отметить нужные». Каждый id
 /// обрабатывается независимо; исходы не смешиваются в один ok:false.
+/// Трогать ли файлы при удалении записей.
+///
+/// ⛔ Единственное разрушающее действие маршрута, поэтому оно требует явного
+/// `files: true`: раньше дефолт был `!all`, и `{"ids":[…]}` сносил каталоги.
+fn delete_removes_files(request: &BatchDeleteRequest) -> bool {
+    request.files.unwrap_or(false)
+}
+
 async fn delete_downloads_batch(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -1898,6 +1906,8 @@ async fn delete_downloads_batch(
         )
             .into_response();
     }
+    // Читаем флаг ДО того, как `request.ids` будет перемещён в выборку.
+    let files = delete_removes_files(&request);
     // `all` — «удалить всё завершённое» (агент), с необязательным сужением
     // по статусу. Активные не попадают в выборку никогда: их сначала отменяют.
     let ids: Vec<String> = if request.all {
@@ -1930,10 +1940,10 @@ async fn delete_downloads_batch(
     } else {
         request.ids
     };
-    // ⛔ Для `all` файлы по умолчанию НЕ трогаем: одним запросом `{"all": true}`
-    // клиент сносил файлы всей истории, хотя просил «почистить записи». Явное
-    // `files: true` работает как раньше.
-    let files = request.files.unwrap_or(!request.all);
+    // ⛔ Файлы по умолчанию НЕ трогаем — ни для `all`, ни для списка id.
+    // Раньше дефолт был `!all`, то есть `{"ids":[…]}` сносил ещё и каталоги:
+    // опечатка в клиенте удаляла данные без единого слова об этом в запросе.
+    // Разрушающее действие требует явного `files: true`.
     let mut deleted = Vec::new();
     let mut skipped = Vec::new();
     let mut missing = Vec::new();
@@ -6551,6 +6561,27 @@ mod v0_tests {
         assert_eq!(
             a["endedAt"], b["endedAt"],
             "без меток endedAt не должен уезжать"
+        );
+    }
+
+    /// ⛔ Дефолт `files` был `!all`: запрос со списком id удалял ещё и
+    /// каталоги, хотя об этом в запросе не было ни слова.
+    #[test]
+    fn deleting_records_touches_files_only_on_explicit_request() {
+        let parse = |body: &str| {
+            serde_json::from_str::<BatchDeleteRequest>(body).expect("тело должно разбираться")
+        };
+        assert!(
+            !delete_removes_files(&parse("{\"ids\":[\"dl-1\"]}")),
+            "ids без files не должны трогать каталоги"
+        );
+        assert!(
+            !delete_removes_files(&parse("{\"all\":true}")),
+            "all без files не должен трогать каталоги"
+        );
+        assert!(
+            delete_removes_files(&parse("{\"ids\":[\"dl-1\"],\"files\":true}")),
+            "явный files:true обязан работать"
         );
     }
 

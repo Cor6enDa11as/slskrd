@@ -81,7 +81,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | POST | `/api/downloads/{id}/resume` | — | back to the queue |
 | POST | `/api/downloads/{id}/priority` | `{priority: 0..9}` | higher starts earlier |
 | POST | `/api/downloads/cancel` | `{id}` or `{ids:[…]}` | cancel without the path parameter |
-| POST | `/api/downloads/delete` | `{ids:[…], files?}` or `{all:true, status?, files?}` | delete records; `files` **defaults to `true` for `ids` and to `false` for `all`** — `files:true` also removes `download_dir/<id>` (v0 files under `v0_download_dir/<destination>` are NOT touched) |
+| POST | `/api/downloads/delete` | `{ids:[…], files?}` or `{all:true, status?, files?}` | delete records; **`files` defaults to `false`** — deleting directories requires an explicit `files:true`, which removes `download_dir/<id>` (v0 files under `v0_download_dir/<destination>` are NOT touched) |
 | GET | `/api/queue` | — | pending order with priorities |
 | POST | `/api/queue/reorder` | `{ids:[…]}` | full reorder inside the queue |
 
