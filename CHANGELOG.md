@@ -3,6 +3,14 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.26
+
+- The live-search stream no longer clones the whole hit vector on every tick: `hit_count()` and
+  `is_done()` answer without copying, and the snapshot is taken only when the number of hits
+  changed (a broad search was copying tens of megabytes per second to learn that nothing moved).
+  The deadline is still checked on every tick, so a dead runner closes the stream instead of
+  holding a live-search slot.
+
 ## 0.12.25
 
 - `endedAt` of records written by older daemons (no stamp yet) no longer moves on every poll:
