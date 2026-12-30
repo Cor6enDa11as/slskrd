@@ -185,6 +185,15 @@ fn persist_state(state: &State, store: &Store) -> Result<(), String> {
 /// Адресат берётся из записи (событие адресовано ему), токен — из текущего
 /// конфига. Неудача оставляет событие в очереди до следующего старта: крутить
 /// бесконечный цикл внутри одной жизни процесса мы не хотим.
+/// Досылка очереди, пережившей рестарт.
+///
+/// ⛔ Прежде на каждое событие спавнился поток и делалась ОДНА попытка без
+/// бэкоффа: событие, чей приёмник ещё не поднялся после boot, висело в очереди
+/// до следующего рестарта, а `journal` получал id записи очереди вместо id
+/// загрузки, бюджет попыток вместо фактических и статус «replayed» вместо
+/// исхода. Большой backlog поднимал сотни потоков разом (EAGAIN на ARM).
+/// Теперь — один поток, последовательно, с тем же линейным бэкоффом, что в
+/// `dispatch_webhooks`, и с честными полями в журнале.
 fn replay_outbox(state: &Arc<State>, config: &Config) {
     let pending = state.outbox.pending();
     if pending.is_empty() {
@@ -195,36 +204,80 @@ fn replay_outbox(state: &Arc<State>, config: &Config) {
         "webhook-очередь: досылаю {} недоставленных событий",
         pending.len()
     );
-    for entry in pending {
-        let outbox = state.outbox.clone();
-        let journal = state.webhooks.clone();
-        let token = webhooks.token.clone();
-        let _ = std::thread::Builder::new()
-            .name("slskrd-webhook-replay".to_owned())
-            .spawn(move || {
-                let (code, result) = post_json_http(&entry.url, entry.body.as_bytes(), &token);
-                match result {
-                    Ok(()) => {
-                        outbox.mark_done(&entry.id);
-                        journal.record(crate::state::WebhookDelivery {
-                            url: entry.url,
-                            event: "download_finished".to_owned(),
-                            status: "replayed".to_owned(),
-                            download_id: entry.id,
-                            http_code: code,
-                            attempts: entry.attempts,
-                            ok: true,
-                            at: unix_now(),
-                        });
-                    }
-                    Err(reason) => {
-                        tracing::warn!(
-                            "webhook {}: повтор после рестарта не удался: {reason} — событие остаётся в очереди",
-                            entry.url
-                        );
+    let outbox = state.outbox.clone();
+    let journal = state.webhooks.clone();
+    let token = webhooks.token.clone();
+    let spawned = std::thread::Builder::new()
+        .name("slskrd-webhook-replay".to_owned())
+        .spawn(move || {
+            for entry in pending {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&entry.body).unwrap_or(serde_json::Value::Null);
+                let download_id = payload
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let status = payload
+                    .get("status")
+                    .and_then(|status| status.as_str())
+                    .unwrap_or("unknown")
+                    .to_owned();
+                let budget = entry.attempts.max(1);
+                let mut delivered = false;
+                let mut code = 0u16;
+                let mut used = 0u32;
+                let mut error = String::new();
+                for attempt in 1..=budget {
+                    used = attempt;
+                    let (http_code, result) =
+                        post_json_http(&entry.url, entry.body.as_bytes(), &token);
+                    code = http_code;
+                    match result {
+                        Ok(()) => {
+                            delivered = true;
+                            break;
+                        }
+                        Err(reason) => {
+                            error = reason;
+                            if attempt < budget {
+                                let delay = 200u64.saturating_mul(attempt as u64).min(2_000);
+                                std::thread::sleep(std::time::Duration::from_millis(delay));
+                            }
+                        }
                     }
                 }
-            });
+                if delivered {
+                    outbox.mark_done(&entry.id);
+                } else {
+                    tracing::warn!(
+                        url = %entry.url,
+                        download_id = %download_id,
+                        %error,
+                        "webhook: повтор после рестарта не удался (попыток: {used}) — событие остаётся в очереди"
+                    );
+                }
+                // Неудачный повтор тоже пишем в журнал: иначе «ушло или нет»
+                // после рестарта не узнать без grep'а.
+                journal.record(crate::state::WebhookDelivery {
+                    url: entry.url,
+                    event: "download_finished".to_owned(),
+                    status,
+                    download_id,
+                    http_code: code,
+                    attempts: used,
+                    ok: delivered,
+                    at: unix_now(),
+                });
+            }
+        });
+    if let Err(error) = spawned {
+        // ⛔ Отказ spawn глушился `let _`: событие оставалось в очереди без
+        // единой строки в журнале — «молча ждёт рестарта».
+        tracing::warn!(
+            %error,
+            "webhook-очередь: поток досылки не запустился — события останутся до следующего рестарта"
+        );
     }
 }
 
@@ -1515,6 +1568,7 @@ fn run_engine(
     let seen_away: std::sync::Arc<std::sync::Mutex<PeerBacklog>> =
         std::sync::Arc::new(std::sync::Mutex::new(PeerBacklog::default()));
     let mut last_scan = std::time::Instant::now();
+    let mut last_reconnect: Option<std::time::Instant> = None;
     let mut last_stall_check = std::time::Instant::now();
     let mut last_logged_mb: u64 = 0;
     let mut pending_peer_waits: Vec<PendingPeerWait> = Vec::new();
@@ -1614,7 +1668,13 @@ fn run_engine(
             let guard = client.read().unwrap_or_else(|p| p.into_inner());
             session_loss(&guard).is_some()
         };
-        if session_lost {
+        // ⛔ Сторож звался на каждом витке петли: при недоступном сервере это
+        // connect+login каждые полсекунды — шум, нагрузка, и никакого толка.
+        // Пробуем раз в RECONNECT_THROTTLE, пока сессия не вернётся.
+        let reconnect_due =
+            session_lost && last_reconnect.is_none_or(|at| at.elapsed() >= RECONNECT_THROTTLE);
+        if reconnect_due {
+            last_reconnect = Some(std::time::Instant::now());
             // ⛔ Живой поиск держит `read` клиента всё время стрима (минуты), а
             // реконнекту нужен `write`: бесконечное ожидание замка означало, что
             // сессия не восстанавливается, пока идёт поиск, — и всё это время
@@ -1636,7 +1696,7 @@ fn run_engine(
                 }
             }
             let mut guard = client.write().unwrap_or_else(|p| p.into_inner());
-            supervise_session(&mut guard, &state);
+            supervise_session(&mut guard, &state, &store);
         }
 
         // Ждём команду не дольше секунды: освободившийся слот должен
@@ -2677,19 +2737,20 @@ impl LiveSearch {
 
     /// Текущий снимок: накопленные хиты, признак завершения, ошибка.
     pub fn snapshot(&self) -> (Vec<SearchHit>, bool, Option<String>) {
-        let hits = self
-            .shared
-            .hits
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        // ⛔ `done` читался ПОСЛЕ отпускания замка `hits`: между клоном
+        // частичного вектора и чтением флага раннер успевал опубликовать
+        // финал, и клиент получал усечённый список с `complete: true`. Флаг
+        // читается под тем же замком, что и публикация.
+        let guard = self.shared.hits.lock().unwrap_or_else(|p| p.into_inner());
+        let hits = guard.clone();
+        let done = self.shared.done.load(std::sync::atomic::Ordering::Acquire);
+        drop(guard);
         let error = self
             .shared
             .error
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let done = self.shared.done.load(std::sync::atomic::Ordering::Acquire);
         (hits, done, error)
     }
 
@@ -2766,26 +2827,27 @@ fn live_search_poll(client: Arc<std::sync::RwLock<Client>>, shared: LiveSearchSh
         {
             break;
         }
-        let (count, results) = {
+        let results = {
             let guard = client.read().unwrap_or_else(|p| p.into_inner());
-            let count = guard.get_search_results_count(&shared.query);
-            if count > seen {
-                (count, Some(guard.get_search_results(&shared.query)))
+            if guard.get_search_results_count(&shared.query) > seen {
+                Some(guard.get_search_results(&shared.query))
             } else {
-                (count, None)
+                None
             }
         };
         if let Some(results) = results {
-            let start = seen.min(results.len());
-            let fresh = results
-                .into_iter()
-                .skip(start)
-                .flat_map(response_hits)
-                .collect::<Vec<_>>();
+            let consumed = results.len();
+            let start = seen.min(consumed);
+            let fresh = results.into_iter().skip(start).flat_map(response_hits);
+            let fresh: Vec<_> = fresh.collect();
             if !fresh.is_empty() && !append_live_hits(&shared, fresh) {
                 break;
             }
-            seen = count;
+            // ⛔ `seen = count` брал счётчик, прочитанный ДО загрузки
+            // результатов: библиотека успевала накопить больше, и на следующем
+            // витке ответы [count..len] добавлялись второй раз — дубли хитов
+            // и завышенный «найдено». Считаем ровно то, что потребили.
+            seen = consumed;
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
@@ -3795,10 +3857,6 @@ fn pick_and_start(
             .then(b.attribs.is_cd_quality().cmp(&a.attribs.is_cd_quality()))
             .then(b.size.cmp(&a.size))
     });
-    // Отсекаем live/radio-версии и обрезанные файлы: если у большинства
-    // кандидатов длительность известна и согласована, чужая длительность
-    // (+10 с от медианы) — повод не тратить на них попытку.
-    usable = veto_duration_outliers(usable);
     if want_lossless {
         let lossless: Vec<_> = usable
             .iter()
@@ -3811,9 +3869,26 @@ fn pick_and_start(
             // скоростью остаются первыми, `take(MAX_ATTEMPTS)` берёт их.
         }
     }
+    // Отсекаем live/radio-версии и обрезанные файлы: если у большинства
+    // кандидатов длительность известна и согласована, чужая длительность
+    // (+10 с от медианы) — повод не тратить на них попытку.
+    //
+    // ⛔ Вето стояло ДО отбора формата: медиана считалась по смеси MP3 и FLAC,
+    // и три коротких radio-рипа выбрасывали единственный полный FLAC как
+    // выброс — автоподбор уходил в lossy-редакции против предпочтения
+    // «сначала lossless». Теперь вето видит только оставшийся набор.
+    usable = veto_duration_outliers(usable);
     if usable.is_empty() {
         return Err("не найдено ни одного пира со свободным слотом".to_owned());
     }
+
+    // ⛔ Хиты пофайловые: один пир с треком в нескольких каталогах даёт
+    // несколько кандидатов, и у него одинаковый рейтинг — take(3) мог выбрать
+    // три пути одного пира. Если он синхронно отказывал в старте, все три
+    // попытки сгорали на нём, и автоподбор падал при живых альтернативах.
+    // Ретрай-путь это уже делал (`unique_peers`), автоподбор — нет.
+    let mut seen_peers = std::collections::HashSet::new();
+    usable.retain(|hit| seen_peers.insert(hit.user.clone()));
 
     // Retry only synchronous refusal. An accepted/queued id is not proof of
     // first bytes; watcher and status polling own the asynchronous outcome.
@@ -4365,9 +4440,16 @@ fn reconnect_session(client: &mut Client) -> Reconnect {
 }
 
 /// Сторож сессии: библиотека держит одно соединение с сервером и сама не
-/// перелогинивается. Потеря видна через `session_loss()`; лечим переподключением,
-/// а если сервер не пускает — выходим, чтобы systemd поднял процесс начисто.
-fn supervise_session(client: &mut Client, state: &Arc<State>) {
+/// перелогинивается. Потеря видна через `session_loss()`; лечим переподключением.
+///
+/// ⛔ Прежде ЛЮБАЯ неудача переподключения (в том числе обрыв WAN на 10 секунд)
+/// завершалась `exit(3)`, а в юните стоит `RestartPreventExitStatus=3` — то
+/// есть после перезагрузки роутера демон оставался лежать до ручного
+/// вмешательства. Transient-сбой сети не должен превращаться в отказ сервиса:
+/// при недоступности сервера процесс остаётся живым и пробует снова
+/// (троттлинг в петле), а `exit(3)` остаётся только для отказа в логине —
+/// там нужен человек, а не рестарт.
+fn supervise_session(client: &mut Client, state: &Arc<State>, store: &Store) {
     let Some(loss) = session_loss(client) else {
         return;
     };
@@ -4384,6 +4466,20 @@ fn supervise_session(client: &mut Client, state: &Arc<State>) {
         "SoulseekClientDisconnected",
         serde_json::json!({ "message": format!("сессия потеряна: {}", loss_reason(loss)) }),
     ));
+    // ⛔ `Displaced` — логин занял другой клиент. Мгновенный перелогин
+    // вытеснял его обратно, и два клиента устраивали пинг-понг вытеснений:
+    // передачи рвались, журнал забивался. Даём второму клиенту уйти (петля
+    // троттлит переподключение) и прямо называем причину в статусе.
+    if loss == SessionLoss::Displaced {
+        warn!(
+            event = "session.displaced",
+            "логин занят другим клиентом — переподключусь позже, {RECONNECT_THROTTLE:?}"
+        );
+        state.set_session_error(
+            "сессия потеряна: другой вход занял этот логин (закройте второй клиент)".to_owned(),
+        );
+        return;
+    }
     match reconnect_session(client) {
         Reconnect::Restored => {
             info!(event = "session.reconnected", "сессия восстановлена");
@@ -4395,8 +4491,18 @@ fn supervise_session(client: &mut Client, state: &Arc<State>) {
             session_test_seams::on_restored();
             state.clear_session_error();
         }
-        Reconnect::Rejected => abandon_session("логин отклонён сервером"),
-        Reconnect::Unreachable(error) => abandon_session(&error),
+        Reconnect::Rejected => {
+            // Отказ в логине — не транзиент: рестарт не поможет, нужен оператор.
+            // Состояние сохраняем, чтобы рестарт после правки конфига был чистым.
+            let _ = persist_state(state, store);
+            abandon_session("логин отклонён сервером")
+        }
+        Reconnect::Unreachable(error) => {
+            // Сеть лежит: остаёмся живыми, отдаём `degraded` в статусе и
+            // пробуем снова (петля троттлит попытки).
+            warn!(event = "session.unreachable", %error, "сессия не восстановлена — попробую позже");
+            state.set_session_error(format!("сессия не восстановлена: {error}"));
+        }
     }
 }
 
@@ -4963,13 +5069,19 @@ fn cancel_download(
         record.error = Some(label.to_owned());
     });
     persist_state(state, store)?;
-    if let Some(record) = state.download(&ask.id) {
-        dispatch_webhooks(
-            state.webhooks.clone(),
-            &state.outbox,
-            &config.webhooks(),
-            &record,
-        );
+    // ⛔ Право на уведомление одно на запись — как в watcher и `cancel_stuck`.
+    // Здесь оно не бралось: отмена могла гони с завершением передачи, и
+    // подписчик получал два события (`cancelled` и `succeeded`) на одну запись.
+    if state.claim_terminal_notice(&ask.id) {
+        if let Some(record) = state.download(&ask.id) {
+            dispatch_webhooks(
+                state.webhooks.clone(),
+                &state.outbox,
+                &config.webhooks(),
+                &record,
+            );
+            publish_download_complete(&state.events, &record);
+        }
     }
     Ok(())
 }
@@ -5248,6 +5360,10 @@ const STALL_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(5)
 /// дальше ждём блокирующе, как раньше: сессию восстанавливать всё равно надо.
 const RECONNECT_LOCK_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Как часто пробовать переподключение, пока сервер недоступен: чаще — шум и
+/// нагрузка без толку, реже — затягивается восстановление после блипа сети.
+const RECONNECT_THROTTLE: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Причина снятия передачи, чей канал обновлений закрылся.
 const ORPHANED_BY_SESSION_LOSS: &str = "сессия потеряна: передача прервана, повторите загрузку";
 
@@ -5260,7 +5376,12 @@ const ORPHANED_BY_SESSION_LOSS: &str = "сессия потеряна: пере�
 fn mark_orphaned(state: &Arc<State>, id: &str) -> bool {
     state
         .update_download_with(id, |record| {
-            if matches!(record.status.as_str(), "queued" | "running") {
+            // ⛔ Снимались и `queued`: записи, которые ещё не начинались (`.part`
+            // нет, место в очереди есть), становились терминально проваленными
+            // после обрыва сессии — и оператор вручную ретраил то, что должно
+            // было просто дождаться слота. Очередь обслуживает `pump_queue`
+            // после восстановления.
+            if record.status.as_str() == "running" {
                 record.status = "failed".to_owned();
                 record.mark_finished();
                 record.error = Some(ORPHANED_BY_SESSION_LOSS.to_owned());
