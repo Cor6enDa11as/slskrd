@@ -3,6 +3,12 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.27
+
+- `POST /api/downloads/delete` no longer removes files unless asked: the `files` flag **defaulted to
+  `true` for a list of ids** (`!all`), so `{"ids":[…]}` deleted the download directories too. A
+  client that relied on the old default must now pass `files: true` explicitly.
+
 ## 0.12.26
 
 - The live-search stream no longer clones the whole hit vector on every tick: `hit_count()` and
