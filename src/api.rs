@@ -2515,6 +2515,18 @@ async fn stream_live_search_response(
             if state.finished {
                 return None;
             }
+            // ⛔ Снимок клонирует все хиты: сначала спрашиваем только их
+            // число, и копируем лишь когда оно изменилось (или поиск завершился).
+            let count = state.live.hit_count();
+            let done_hint = state.live.is_done();
+            // ⛔ Раннер мог упасть, не выставив `done`: тикать «ничего нового»
+            // значит никогда не заметить дедлайн и держать слот живых поисков.
+            // Пропуск снимка — только пока поиск жив.
+            let unchanged = state.last.as_ref().is_some_and(|last| last.0 == count);
+            if !done_hint && unchanged && !state.live.expired() {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                continue;
+            }
             let (hits, done, error) = state.live.snapshot();
             // ⛔ Раннер поиска мог упасть, не выставив `done`: без абсолютного
             // дедлайна такой стрим висел бы вечно и держал слот живых поисков.
