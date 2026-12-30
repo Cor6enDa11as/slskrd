@@ -3,6 +3,13 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.24
+
+- v0 transfers carry **real** timestamps: `startedAt` is the moment the transfer entered
+  `running` (not the moment it was queued) and `endedAt` is stamped once at the terminal
+  outcome (it used to be "now", so a finished transfer kept ending on every poll). Records
+  written by older daemons keep the previous fallback.
+
 ## 0.12.23
 
 - Webhook outbox: a corrupt queue file is quarantined instead of being overwritten with an empty one;
