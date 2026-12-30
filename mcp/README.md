@@ -7,6 +7,23 @@ The server is a thin adapter: it holds no state, speaks MCP over stdio and calls
 daemon's HTTP API. Point it at a running daemon and an agent can search the network and
 download files without implementing the protocol or polling logic.
 
+## Checking it against a real daemon
+
+Unit tests and `tsc --noEmit` cannot see response shapes or error codes — several real
+defects (403 for the `read_only` role, "peer did not answer" instead of 503, a lost id on a
+slow `fetch`) compiled and type-checked cleanly. Run the smoke script against a live daemon:
+
+```bash
+export SLSKRD_URL=http://127.0.0.1:5030
+export SLSKRD_API_TOKEN=$(cat /path/to/api_token)
+python3 scripts/mcp-smoke.py                       # local build (mcp/dist/index.js)
+python3 scripts/mcp-smoke.py --image ghcr.io/cor6enda11as/slskrd-mcp:latest
+```
+
+It checks discovery (23 tools), stats, search, the download list, unknown-id error shapes,
+ordering the smallest hit, waiting for a terminal status and cancelling. The order is a real
+transfer — delete the record afterwards if the library should not grow.
+
 ## Tools
 
 `slskrd_search`, `slskrd_fetch`, `slskrd_download_status`, `slskrd_wait_for_download`,
