@@ -3,6 +3,13 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.29
+
+- `WebhookOutbox::append` returns `AppendOutcome { id, durable }`: the engine learns when a
+  webhook event did not reach disk (`webhook.outbox.not_durable`) instead of assuming it was saved.
+- Tests: v0 refusal branches now assert their codes (400 `text_too_long`, 400 `invalid_id`,
+  415 on `text/plain`, 403 `forbidden_for_read_only_key`).
+
 ## 0.12.28
 
 - `/api/status` and `/api/webhooks` report the webhook outbox: `{pending, durable, degraded,
