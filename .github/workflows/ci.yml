@@ -157,6 +157,23 @@ jobs:
             --lcov --output-path lcov.info \
             --fail-under-lines "$COVERAGE_FLOOR"
 
+      # ⛔ Общий порог усредняет `main.rs` с его 0 % и `api.rs`, где живёт весь
+      # HTTP-слой: падение api.rs на 10 пунктов проходило зелёным, пока
+      # `webauth.rs` держит 88 %. Порог теперь на каждый файл и означает «не
+      # хуже факта», а не цель: значения — целая часть замера 30.12.2026
+      # (main @ 676f0f0, артефакт `coverage-lcov`): api.rs 29.1 % (1420/4882),
+      # state.rs 90.6 % (1326/1464), web.rs 94.6 % (194/205). Ниже факта на
+      # дробную часть, чтобы не краснеть от шума, но падение видно сразу —
+      # и вместе с именем файла, а не одной средней цифрой.
+      # Рост покрытия — повод поднять порог в том же PR, где он вырос.
+      - name: Check per-file coverage floors
+        run: |
+          set -euo pipefail
+          python3 scripts/coverage-floor.py --lcov lcov.info \
+            --floor src/api.rs=29 \
+            --floor src/state.rs=90 \
+            --floor src/web.rs=94
+
       - name: Report what got measured
         if: always()
         run: |

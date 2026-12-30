@@ -6811,6 +6811,96 @@ mod v0_hardening_tests {
         let entries = list_directories(root.to_str().unwrap(), false).unwrap();
         assert!(entries.is_empty());
     }
+
+    /// Матрица `readonly_allows`: роль read_only = «читать и заказывать».
+    /// Проверяются ОБЕ стороны: ⛔ каждый маршрут в «разрешено» однажды отвечал
+    /// 403 не по праву (per-user enqueue, folder-order, v0-каталог) и ломал
+    /// клиента; разрешения без запретов прошли бы и на «разрешено всё».
+    #[test]
+    fn readonly_matrix_reads_and_orders_but_never_manages() {
+        // Чтение разрешено всегда: GET/HEAD/OPTIONS — «ничего не меняет».
+        for method in [Method::GET, Method::HEAD, Method::OPTIONS] {
+            for path in [
+                "/api/downloads",
+                "/api/apikey",
+                "/api/v0/transfers/downloads/all/completed",
+            ] {
+                assert!(readonly_allows(&method, path), "чтение {method} {path}");
+            }
+        }
+        // Заказ загрузок — тоже разрешён, в обоих API.
+        for path in [
+            "/api/searches",
+            "/api/fetch",
+            "/api/downloads",
+            "/api/v0/searches",
+            "/api/v0/transfers/downloads/batches",
+            // ⛔ Заказ файла у пира отвечал 403, и MCP-тул `slskrd_download`
+            // упирался в него, хотя v0-аналог был разрешён.
+            "/api/v0/transfers/downloads/peer_1",
+            // Заказ целой папки — тот же класс действий.
+            "/api/users/peer_1/folder-order",
+            // ⛔ v0-каталог — POST, но это ЧТЕНИЕ: slskd-клиент не мог открыть
+            // папку перед заказом.
+            "/api/v0/users/peer_1/directory",
+        ] {
+            assert!(
+                readonly_allows(&Method::POST, path),
+                "заказ обязан быть разрешён: {path}"
+            );
+        }
+        // Управление — только администратор.
+        for path in [
+            "/api/queue",
+            "/api/queue/reorder",
+            "/api/credentials",
+            "/api/apikey",
+            "/api/v0/users/peer_1/ban",
+            "/api/users/peer_1/ban",
+            "/api/downloads/delete",
+            // Пустой остаток после префикса — не «файл у пира».
+            "/api/v0/transfers/downloads/",
+            // Листинг всей истории/очереди через v0 не является per-user заказом.
+            "/api/v0/transfers/downloads/all/completed",
+        ] {
+            assert!(
+                !readonly_allows(&Method::POST, path),
+                "управление обязано быть закрыто: {path}"
+            );
+        }
+        // Остальные методы запрещены без разбора пути: DELETE — это удаление.
+        for method in [Method::DELETE, Method::PUT, Method::PATCH] {
+            assert!(!readonly_allows(&method, "/api/downloads"));
+        }
+    }
+
+    /// ⛔ Без проверки id был почти мегабайтом (лимит тела 2 МиБ), клонировался
+    /// в каждый ответ, а `batchId` персистился в каждой записи истории; перевод
+    /// строки в нём подделывал строки журнала. Границы: 128 символов, только
+    /// `[A-Za-z0-9._-]`.
+    #[test]
+    fn client_id_accepts_only_short_plain_tokens() {
+        assert!(!valid_client_id(""), "пустой id");
+        assert!(!valid_client_id(" "), "пробел — не символ id");
+        assert!(
+            !valid_client_id("line\nbreak"),
+            "перевод строки подделывал журнал"
+        );
+        assert!(!valid_client_id("a/b"), "слэш ломал путь в логах");
+        assert!(!valid_client_id("загрузка"), "не-ASCII не должен проходить");
+        assert!(valid_client_id("Az09._-"), "разрешённый алфавит");
+        assert!(
+            valid_client_id(&"a".repeat(128)),
+            "128 символов — верхняя допустимая граница"
+        );
+        // `len()` — БАЙТЫ: 64 кириллических = 128 байт, то есть по длине id
+        // прошёл бы, и запрещает его именно алфавит (ASCII-only).
+        assert!(!valid_client_id(&"a".repeat(129)), "129 символов — уже нет");
+        assert!(
+            !valid_client_id(&"я".repeat(64)),
+            "64 кириллических = 128 байт"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7075,6 +7165,103 @@ mod token_gate_tests {
         req.headers_mut().insert("cookie", cookie.parse().unwrap());
         let response = gated_with(Some("secret"), web).oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+/// `security_headers` — единственное место, где на ответы ставятся CSP/HSTS и
+/// `no-store`. Проверяем через настоящий Router: middleware берёт путь из
+/// запроса, и «чистая» функция без запроса проверила бы не то, что стоит в
+/// роутере.
+#[cfg(test)]
+mod security_headers_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http;
+    use tower::ServiceExt;
+
+    fn secured() -> Router {
+        Router::new()
+            .fallback(|| async { "ok" })
+            .layer(axum::middleware::from_fn(security_headers))
+    }
+
+    async fn headers_of(path: &str) -> HeaderMap {
+        let response = secured()
+            .oneshot(
+                http::Request::builder()
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response.headers().clone()
+    }
+
+    /// ⛔ `/api/totp/*` отдаёт секрет и резервные коды, но `no-store` ставился
+    /// только на пароль/ключ/сессию — такой ответ мог осесть в кэше прокси.
+    #[tokio::test]
+    async fn secrets_and_totp_are_never_cached() {
+        for path in [
+            "/api/session",
+            "/api/login",
+            "/api/login/2fa",
+            "/api/credentials",
+            "/api/apikey",
+            "/api/apikey/rotate",
+            "/api/totp/init",
+            "/api/totp/confirm",
+        ] {
+            let headers = headers_of(path).await;
+            assert_eq!(
+                headers
+                    .get("cache-control")
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store"),
+                "нет no-store на {path}"
+            );
+        }
+    }
+
+    /// Обратная сторона: `no-store` не должен расползаться на всё подряд —
+    /// иначе морда и SSE перестанут кэшироваться без всякой причины.
+    #[tokio::test]
+    async fn ordinary_responses_get_policy_but_not_no_store() {
+        for path in ["/", "/healthz", "/api/v0/searches"] {
+            let headers = headers_of(path).await;
+            assert!(
+                headers.get("cache-control").is_none(),
+                "no-store не нужен на {path}"
+            );
+            assert!(
+                headers.get("content-security-policy").is_some(),
+                "CSP обязан быть везде: {path}"
+            );
+            assert_eq!(
+                headers
+                    .get("strict-transport-security")
+                    .and_then(|value| value.to_str().ok()),
+                Some("max-age=15552000")
+            );
+            assert_eq!(
+                headers
+                    .get("x-frame-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("DENY")
+            );
+            assert_eq!(
+                headers
+                    .get("x-content-type-options")
+                    .and_then(|value| value.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                headers
+                    .get("referrer-policy")
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-referrer")
+            );
+        }
     }
 }
 
