@@ -1778,6 +1778,9 @@ async fn status(State(state): State<ApiState>, headers: HeaderMap) -> Response {
             "session_loss": state.engine.session_loss(),
             "degraded": persistence_error.is_some(),
             "persistence_error": persistence_error,
+            // ⛔ Недоставленные вебхуки жили только в журнале: оператор видел
+            // «здоровый» статус, даже когда очередь не переживала рестарт.
+            "webhook_outbox": state.engine.state.outbox.durability(),
         })),
     )
         .into_response()
@@ -2901,6 +2904,8 @@ async fn api_webhooks(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         "token_set": !hooks.token.trim().is_empty(),
         "deliveries_total": deliveries_total,
         "failures_total": failures_total,
+        // Сколько событий ждёт и лежит ли это на диске (durable-очередь).
+        "outbox": state.engine.state.outbox.durability(),
         "deliveries": rows,
     }))
     .into_response()
