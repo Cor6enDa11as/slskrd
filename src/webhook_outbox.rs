@@ -100,6 +100,9 @@ pub struct WebhookOutbox {
     /// только в `warn!`: оператор видел здоровый `/api/status`, пока живой
     /// приёмник терял часть исходов из-за backlog'а мёртвого соседа.
     dropped: std::sync::atomic::AtomicU64,
+    /// Потолок записей. Поле, а не только константа: тесту переполнения не
+    /// нужно записывать `OUTBOX_MAX_ENTRIES + 1` событий.
+    max_entries: usize,
     /// Последняя запись на диск провалилась: события живут только в памяти.
     /// ⛔ Раньше это уходило лишь в `tracing::warn` — оператор смотрел на
     /// здоровый `/api/status`, пока недоставленная очередь не переживала
@@ -211,6 +214,7 @@ impl WebhookOutbox {
             io: std::sync::Mutex::new(()),
             degraded: std::sync::atomic::AtomicBool::new(degraded),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            max_entries: OUTBOX_MAX_ENTRIES,
             persist_error: std::sync::Mutex::new(None),
         };
         outbox.prune();
@@ -309,25 +313,54 @@ impl WebhookOutbox {
         let now = unix_now();
         let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let before = entries.len();
+        // TTL — свойство самой записи: протухшее выбрасываем у любого адресата.
         entries.retain(|entry| now.saturating_sub(entry.created_at) < OUTBOX_MAX_AGE_SECONDS);
-        if entries.len() > OUTBOX_MAX_ENTRIES {
-            let excess = entries.len() - OUTBOX_MAX_ENTRIES;
-            entries.drain(..excess);
+        // ⛔ Потолок применялся ко ВСЕМУ вектору и вытеснял старейшие записи
+        // без разбора: backlog мёртвого приёмника выбрасывал ещё не доставленные
+        // события ЖИВОГО, хотя «durable-очередь» обещала доставку. При
+        // переполнении вытесняем старейшую запись того адресата, у которого
+        // записей больше — то есть платит тот, кто накопил.
+        let mut evicted = 0usize;
+        while entries.len() > self.max_entries {
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for entry in entries.iter() {
+                *counts.entry(entry.url.as_str()).or_default() += 1;
+            }
+            let worst = counts
+                .iter()
+                .max_by_key(|(_url, count)| *count)
+                .map(|(url, _)| (*url).to_owned());
+            drop(counts);
+            let Some(worst) = worst else { break };
+            // Вектор хранится в порядке поступления: первая запись адресата —
+            // самая старая.
+            if let Some(index) = entries.iter().position(|entry| entry.url == worst) {
+                entries.remove(index);
+                evicted += 1;
+            } else {
+                break;
+            }
         }
         let changed = entries.len() != before;
-        if entries.len() != before {
-            // ⛔ Только `warn!` в журнале: оператор видел здоровые
-            // `/api/status`, пока живой приёмник терял исходы из-за backlog'а
-            // мёртвого соседа. Счётчик теперь виден в `durability()`.
+        if changed {
+            // ⛔ Раньше это уходило только в `warn!`: оператор видел здоровый
+            // `/api/status`, пока живой приёмник терял часть исходов из-за
+            // backlog'а мёртвого соседа.
             self.dropped.fetch_add(
                 (before - entries.len()) as u64,
                 std::sync::atomic::Ordering::Relaxed,
             );
             tracing::warn!(
-                "webhook-очередь: выброшено {} записей (возраст > {} сут или больше {} записей)",
+                event = "webhook.outbox.pruned",
+                dropped = before - entries.len(),
+                evicted_over_cap = evicted,
+                cap = self.max_entries,
+                ttl_days = OUTBOX_MAX_AGE_SECONDS / 86_400,
+                "webhook-очередь: выброшено {} записей (возраст > {} сут или больше {} записей у адресата)",
                 before - entries.len(),
                 OUTBOX_MAX_AGE_SECONDS / 86_400,
-                OUTBOX_MAX_ENTRIES
+                self.max_entries
             );
         }
         drop(entries);
@@ -646,6 +679,46 @@ mod tests {
         assert_eq!(
             mode, 0o600,
             "права файла очереди обязаны стать 0600, получено {mode:o}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ⛔ Потолок применялся ко всему вектору: backlog мёртвого приёмника
+    /// выбрасывал ещё не доставленные события живого.
+    #[test]
+    fn the_cap_evicts_the_receiver_that_hoarded_events() {
+        let dir = dir("cap-fair");
+        let mut outbox = WebhookOutbox::load(dir.to_str().unwrap());
+        // Потолок ниже константы: 5001 запись в тесте — это 5001 перезапись файла.
+        outbox.max_entries = 4;
+        // Событие живого приёмника — САМОЕ СТАРОЕ в очереди: глобальный
+        // «выбросить старейшие» снимает именно его, а честный потолок — запись
+        // того, кто накопил.
+        outbox.append("http://live/hook", "{\"n\":\"a\"}", 1);
+        for index in 0..3 {
+            outbox.append("http://dead/hook", &format!("{{\"n\":{index}}}"), 1);
+        }
+        outbox.append("http://live/hook", "{\"n\":\"b\"}", 1);
+
+        let urls: Vec<String> = outbox
+            .pending()
+            .iter()
+            .map(|entry| entry.url.clone())
+            .collect();
+        assert_eq!(
+            urls.iter().filter(|url| *url == "http://live/hook").count(),
+            2,
+            "живой приёмник обязан сохранить свои события: {urls:?}"
+        );
+        assert_eq!(
+            urls.iter().filter(|url| *url == "http://dead/hook").count(),
+            2,
+            "вытеснять должен тот, кто накопил: {urls:?}"
+        );
+        assert_eq!(
+            outbox.durability().dropped,
+            1,
+            "выброс обязан быть посчитан"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

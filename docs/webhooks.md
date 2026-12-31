@@ -83,8 +83,10 @@ tell our events from anyone else's.
 - Events are queued on disk **before** the first attempt: `<state_dir>/webhook-outbox.json`.
   A successful delivery is removed from the queue; an undelivered one survives a restart
   and is re-sent once at startup (previous-run attempts are not repeated in the new run).
-  Entries older than 7 days or beyond 5000 records are dropped with a warning — a receiver
-  that is gone for a week should not grow the file without bound.
+  Entries older than 7 days are dropped with a warning; beyond 5000 records the oldest entry of
+  the receiver holding the most events is dropped first, so a dead endpoint's backlog cannot
+  evict events still waiting for a live one. The count of dropped entries is reported as
+  `webhook_outbox.dropped` in `/api/status`.
 - Delivery is therefore at-least-once: a receiver may see the same event twice if the
   daemon dies after the receiver processed it but before the 2xx was read. Deduplicate on
   `id` + `status`.
