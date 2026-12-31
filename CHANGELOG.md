@@ -3,6 +3,12 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.31
+
+- Webhook outbox cap is now fair between receivers: when the queue exceeds 5000 entries, the oldest
+  entry of the receiver holding the most events is dropped first. The global "drop the oldest"
+  evicted events still waiting for a live endpoint whenever a dead one hoarded a backlog.
+
 ## 0.12.30
 
 - Webhook outbox: a corrupt file that could not be moved aside used to leave `degraded` unset, and the
