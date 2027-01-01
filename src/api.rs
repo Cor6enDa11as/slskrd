@@ -729,8 +729,38 @@ fn readonly_allows(method: &Method, path: &str) -> bool {
                     .strip_prefix("/api/v0/users/")
                     .is_some_and(|rest| rest.ends_with("/directory"))
         }
+        // ⛔ Soulbeet с рекомендованным в доках `read_only`-ключом
+        // останавливает и убирает СВОЙ поиск (`PUT`/`DELETE /api/v0/searches/{id}`)
+        // и отменяет СВОЮ загрузку
+        // (`DELETE /api/v0/transfers/downloads/{user}/{id}`). Без этих трёх
+        // маршрутов он получал 403: поиски копятся, отмена не работает (issue
+        // terry90/soulbeet#346). Это продолжение «читать и заказывать»: файлы и
+        // записи не удаляются сверх того, что и так делает отмена, а
+        // `all/completed` и прочее администрирование остаются закрытыми.
+        Method::PUT => is_v0_search_id(path),
+        Method::DELETE => is_v0_search_id(path) || is_v0_transfer_id(path),
         _ => false,
     }
+}
+
+/// `.../v0/searches/{id}` — ровно один сегмент id, без подпутей.
+fn is_v0_search_id(path: &str) -> bool {
+    path.strip_prefix("/api/v0/searches/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// `.../v0/transfers/downloads/{user}/{id}` — отмена ОДНОЙ передачи.
+/// `all/completed` (и вообще `all`) — не per-user отмена, он администратору.
+fn is_v0_transfer_id(path: &str) -> bool {
+    path.strip_prefix("/api/v0/transfers/downloads/")
+        .is_some_and(|rest| {
+            let mut parts = rest.split('/');
+            matches!(
+                (parts.next(), parts.next(), parts.next()),
+                (Some(user), Some(id), None)
+                    if !user.is_empty() && !id.is_empty() && user != "all"
+            )
+        })
 }
 
 fn forbidden_readonly() -> Response {
@@ -6871,6 +6901,38 @@ mod v0_hardening_tests {
             assert!(
                 !readonly_allows(&Method::POST, path),
                 "управление обязано быть закрыто: {path}"
+            );
+        }
+        // Остановка/уборка СВОЕГО поиска и отмена СВОЕЙ загрузки — часть цикла
+        // «читать и заказывать»: с read_only-ключом soulbeet иначе получал 403
+        // на PUT/DELETE поиска и на отмену (terry90/soulbeet#346).
+        assert!(readonly_allows(&Method::PUT, "/api/v0/searches/abc"));
+        assert!(readonly_allows(&Method::DELETE, "/api/v0/searches/abc"));
+        assert!(readonly_allows(
+            &Method::DELETE,
+            "/api/v0/transfers/downloads/peer_1/dl-1"
+        ));
+        // Отмена — только per-user и только по одному файлу.
+        for path in [
+            "/api/v0/transfers/downloads/all/completed",
+            "/api/v0/transfers/downloads/peer_1",
+            "/api/v0/transfers/downloads/peer_1/dl-1/extra",
+            "/api/v0/transfers/downloads/",
+        ] {
+            assert!(
+                !readonly_allows(&Method::DELETE, path),
+                "отмена одной передачи не должна открывать {path}"
+            );
+        }
+        // И поиск — только сам id, без подпутей и без пустого хвоста.
+        for path in ["/api/v0/searches/", "/api/v0/searches/abc/extra"] {
+            assert!(
+                !readonly_allows(&Method::PUT, path),
+                "остановка поиска не должна открывать {path}"
+            );
+            assert!(
+                !readonly_allows(&Method::DELETE, path),
+                "удаление поиска не должно открывать {path}"
             );
         }
         // Остальные методы запрещены без разбора пути: DELETE — это удаление.
