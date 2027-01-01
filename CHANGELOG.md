@@ -3,6 +3,13 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## 0.12.32
+
+- `read_only` API keys may stop/delete their own searches (`PUT`/`DELETE /api/v0/searches/{id}`) and
+  cancel a single download (`DELETE /api/v0/transfers/downloads/{user}/{id}`). Soulbeet, which the
+  docs recommend a `read_only` key to, sends all three and got `403 forbidden_for_read_only_key`:
+  searches piled up and cancel did not work.
+
 ## 0.12.31
 
 - Webhook outbox cap is now fair between receivers: when the queue exceeds 5000 entries, the oldest
