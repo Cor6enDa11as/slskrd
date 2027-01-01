@@ -41,9 +41,11 @@ an API key cannot sign into the web UI's admin actions (see below).
   a wrong password and a wrong code give the same `bad_credentials`. `reset-password`
   over SSH clears the factor — a lost phone must not lock the recovery path.
 - **API key roles** — `read_only` (default for `[api_keys.*]`) allows reading and ordering
-  downloads; deletes, queue control, peer bans, credentials and key management return
-  `403 forbidden_for_read_only_key`. Optional `cidr` limits a key to source networks.
-  Keys are compared in constant time.
+  downloads, plus finishing what it started: stopping/removing its own searches
+  (`PUT`/`DELETE /api/v0/searches/{id}`) and cancelling a single download
+  (`DELETE /api/v0/transfers/downloads/{user}/{id}`). File deletes, queue control, peer bans,
+  credentials and key management return `403 forbidden_for_read_only_key`. Optional `cidr`
+  limits a key to source networks. Keys are compared in constant time.
 - **Safe defaults** — `http_bind` defaults to loopback; binding to a non-loopback address
   without any key is refused at startup, and so is a non-loopback bind while the web
   login still uses the built-in `admin`/`admin` pair (set `web_password` or
@@ -83,8 +85,8 @@ In scope:
   a client can never name a path outside the staging root.
 - A client on the same LAN/tailnet without credentials — sees only `/`, `/healthz`,
   `/api/session`, `/api/login`, `/api/logout`; everything else needs a key or session.
-- A leaked `read_only` key — can search and order downloads, cannot delete, reconfigure or
-  take over the admin account.
+- A leaked `read_only` key — can search, order and cancel downloads, cannot delete files,
+  reconfigure or take over the admin account.
 - A leaked `api_token` — full API access, but cannot change web credentials or key
   management; rotate the key if it leaks.
 

@@ -26,7 +26,7 @@ Two kinds of credential, checked in this order:
 | --- | --- |
 | public | `GET /`, `GET /healthz`, `GET /api/session`, `POST /api/login`, `POST /api/logout` |
 | session only (403 to any key) | `POST /api/credentials`, `GET /api/apikey`, `POST /api/apikey/rotate` |
-| `read_only` key | every `GET` except `GET /api/apikey`, plus `POST /api/searches`, `/api/fetch`, `/api/downloads`, `/api/v0/searches`, `/api/v0/transfers/downloads/batches`, `/api/v0/transfers/downloads/{user}`, `/api/users/{name}/folder-order`, `/api/v0/users/{user}/directory` |
+| `read_only` key | every `GET` except `GET /api/apikey`, plus `POST /api/searches`, `/api/fetch`, `/api/downloads`, `/api/v0/searches`, `/api/v0/transfers/downloads/batches`, `/api/v0/transfers/downloads/{user}`, `/api/users/{name}/folder-order`, `/api/v0/users/{user}/directory`, `PUT`/`DELETE /api/v0/searches/{id}`, `DELETE /api/v0/transfers/downloads/{user}/{id}` |
 | administrator | everything else |
 
 A `read_only` key hitting a mutating route gets `403 forbidden_for_read_only_key` **before**
@@ -129,14 +129,14 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 | GET | `/api/v0/files/downloads/directories` | staging directories under `v0_download_dir` |
 | POST | `/api/v0/searches` | `{id, searchText}` → create search |
 | GET | `/api/v0/searches` | all searches as slskd `Search[]` (`id, searchText, state, fileCount, responseCount, createdAt, startedAt, endedAt, isComplete`); no `responses` — as slskd's `ListAsync` (`WithoutResponses()`) |
-| GET/PUT/DELETE | `/api/v0/searches/{id}` | status / stop / delete; `?includeResponses=true` embeds the `responses` array (same objects as `/responses`), off by default so polling stays small |
+| GET/PUT/DELETE | `/api/v0/searches/{id}` | status / stop / delete; stop and delete are allowed for a `read_only` key (a client stops and cleans up its own searches); `?includeResponses=true` embeds the `responses` array (same objects as `/responses`), off by default so polling stays small |
 | GET | `/api/v0/searches/{id}/responses` | `{id, responses:[{username, files:[…], queueLength, lockedFileCount}]}` |
 | GET | `/api/v0/transfers/downloads` | all downloads grouped by user |
 | POST | `/api/v0/transfers/downloads/batches` | order a batch (`{id, files}`) — allowed for `read_only` |
 | POST | `/api/v0/transfers/downloads/{user}` | order files from one peer — slskd body is a bare `[{filename,size}]`; answers `201 {enqueued, failed}`; allowed for `read_only` |
 | GET | `/api/v0/transfers/downloads/{user}` | one peer's downloads as `{username, directories:[{directory, fileCount, files}]}` (`404` if none) |
 | DELETE | `/api/v0/transfers/downloads/all/completed` | slskd "clear completed": `204`, removes only terminal records (`succeeded`/`failed`/`cancelled`); active ones and files stay — `?files=true` is our extension that also deletes `download_dir/<id>` |
-| GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it |
+| GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it; cancel is allowed for a `read_only` key (a client cancels its own download) |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |
 | GET | `/api/v0/users/{name}/browse` | the peer's whole listing as slskd's `UserRootDir`: `{directories:[{name, fileCount, files}], directoryCount, lockedDirectories, lockedDirectoryCount}` — an object, not a bare array, because `slskd_api.users.browse()` parses it that way; `404` if blacklisted, `503 browse_failed` (`retryable`) if the peer does not answer |

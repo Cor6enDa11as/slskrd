@@ -123,9 +123,12 @@ Client sends the key as `X-API-Key: <key>` or `Authorization: Bearer <key>`.
 - `POST /api/searches`, `/api/fetch`, `/api/downloads`, `/api/v0/searches`,
   `/api/v0/transfers/downloads/batches`, `/api/v0/transfers/downloads/{user}`,
   `/api/users/{name}/folder-order` and `/api/v0/users/{user}/directory` — i.e. reading a peer's
-  listing and ordering a file or a folder is what "read and order" means for this role.
+  listing and ordering a file or a folder is what "read and order" means for this role;
+- `PUT`/`DELETE /api/v0/searches/{id}` and `DELETE /api/v0/transfers/downloads/{user}/{id}` —
+  stop or clean up its own search and cancel one of its own downloads: that is how a client
+  (Soulbeet does) finishes the cycle it started.
 
-`read_only` may **not** delete files, cancel/retry/pause downloads, reorder the queue, ban
+`read_only` may **not** delete files, retry/pause downloads, reorder the queue, ban
 peers, or touch credentials/keys — those answer `403 forbidden_for_read_only_key`.
 
 CIDR is matched against the TCP peer address. Behind a reverse proxy that address is the
