@@ -122,7 +122,7 @@ pub(super) fn create_transfer_directory(
             root_path.join(&base)
         } else {
             // `Название [id8-2]`, `… [id8-3]` — метка остаётся в хвосте.
-            root_path.join(base.replace(&format!("]"), &format!("-{attempt}]")))
+            root_path.join(base.replace("]", &format!("-{attempt}]")))
         };
         match std::fs::create_dir(&candidate) {
             Ok(()) => {
