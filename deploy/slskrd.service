@@ -19,10 +19,13 @@ RestartPreventExitStatus=3
 
 # Guard rails, not tuning.
 #
-# ⛔ Memory is the only limit worth setting here: the daemon idles at ~5 MB and
-# peaked at 15.5 MB under a wide search, so 256M is a runaway stop-cran that
-# still leaves 16x headroom. A memory ceiling fails loudly and safely — the
-# process is OOM-killed and systemd restarts it with crash-safe state.
+# ⛔ Memory ceiling only: the daemon idles at ~5 MB measured, but account for the
+# real 250 MB anon spike seen on 30.12.2026 (cgroup OOM-kill), hence 1G = x4
+# head room. A memory ceiling fails loudly and safely — the process is OOM-killed
+# and systemd restarts it with crash-safe state.
+# ⛔ No MemoryHigh: it counts the file cache too. Large FLAC downloads pushed the
+# cgroup to 170 MB of page cache with only ~8 MB anon, and MemoryHigh=192M fired
+# 3352 times, throttling every write.
 #
 # ⛔ Thread and descriptor limits are the opposite: they fail SILENTLY. A search
 # runs one thread per peer connection (256 KiB stack) and measured 361 threads
@@ -32,8 +35,7 @@ RestartPreventExitStatus=3
 # These two are therefore a predictability floor for systems whose defaults are
 # unusually low, not a knob: they are set high enough to never be the reason a
 # search under-delivers.
-MemoryHigh=192M
-MemoryMax=256M
+MemoryMax=1G
 TasksMax=4096
 LimitNOFILE=65536
 

@@ -32,8 +32,8 @@ ceiling instead of taking the machine down.
 
 | Limit | Value | Why |
 | --- | --- | --- |
-| `MemoryMax` | 256 MB | the daemon idles at ~5 MB and peaked at **15.5 MB** under a wide search, so this is a runaway stop, not a working limit |
-| `MemoryHigh` | 192 MB | soft limit: the kernel throttles before it kills |
+| `MemoryMax` | 1 GB | idle ~5 MB, but a real **250 MB anon spike** was caught by a cgroup OOM-kill on 30.12.2026, so 1 GB is a stop-cran with 4× head room, not a working limit |
+| ~~`MemoryHigh`~~ | not set | ⛔ it counts the **page cache**: FLAC downloads kept the cgroup at ~170 MB of cache with ~8 MB anon, and 192 MB High fired 3352 times, throttling writes — never set it below the cache you expect |
 | `TasksMax` | 4096 | ⛔ **one thread per peer connection** (256 KiB stack each): a single wide search measured **361 threads**. This is a floor for systems with unusually low defaults, not a tuning knob — the value shipped before (256) was 16× below the distro default and made searches silently lose peers |
 | `LimitNOFILE` | 65536 | one descriptor per peer connection, with head room |
 
