@@ -25,12 +25,14 @@ services:
       dockerfile: Dockerfile
     image: ${SLSKRD_IMAGE:-slskrd:local}
     restart: ${SLSKRD_RESTART:-unless-stopped}
-    # Guard rails: memory is the real ceiling (measured: 15.5 MB at a 361-thread
-    # peak, so 256m is a stop-cran with 16x head room). pids_limit is a floor,
-    # not tuning — one thread per peer connection means a tight value makes
-    # searches silently lose peers.
-    mem_limit: 256m
-    memswap_limit: 320m
+    # Guard rails: memory ceiling only (idle ~5 MB, but a real 250 MB anon spike
+    # was seen on 30.12.2026, so 1g = x4 head room). No MemoryHigh equivalent: it
+    # would count the page cache, and large FLAC downloads kept the cgroup at
+    # ~170 MB of cache while anon stayed ~8 MB. pids_limit is a floor, not tuning
+    # — one thread per peer connection means a tight value makes searches
+    # silently lose peers.
+    mem_limit: 1g
+    memswap_limit: 1080m
     pids_limit: 4096
     ports:
       - "127.0.0.1:${SLSKRD_HTTP_PORT:-5030}:5030"
