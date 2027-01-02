@@ -22,7 +22,8 @@ use crate::store::Store;
 #[path = "engine_review.rs"]
 mod review_fixes;
 use review_fixes::{
-    fail_start, finish_completed, retry_candidates, retry_query, transfer_directory,
+    create_transfer_directory, existing_transfer_directory, fail_start, finish_completed,
+    retry_candidates, retry_query, transfer_directory,
 };
 
 /// Команда вместе с меткой постановки в очередь.
@@ -341,7 +342,8 @@ fn discover_resumable_partials(
             // A legacy record has no reliable vendor filename identity. Its
             // mutable catalog size is deliberately not a fallback: guessing
             // it could attach another transfer's partial to this record.
-            let directory_path = download_root.join(&record.id);
+            let directory_path = existing_transfer_directory(&download_root, &record.id)
+                .unwrap_or_else(|| download_root.join(&record.id));
             let directory_meta = std::fs::symlink_metadata(&directory_path).ok()?;
             if !directory_meta.file_type().is_dir() {
                 return None;
@@ -464,7 +466,8 @@ fn salvage_full_size_partials(
         {
             continue;
         }
-        let directory = root.join(&record.id);
+        let directory =
+            existing_transfer_directory(&root, &record.id).unwrap_or_else(|| root.join(&record.id));
         // Same symlink hygiene as resume discovery: a symlinked id entry is
         // not a transfer directory.
         let Ok(directory_meta) = std::fs::symlink_metadata(&directory) else {
@@ -820,7 +823,9 @@ impl Engine {
         let protected: std::collections::HashSet<_> = candidates
             .iter()
             .filter_map(|(id, size, _)| {
-                let directory = std::path::Path::new(&config.download_dir).join(id);
+                let directory =
+                    existing_transfer_directory(std::path::Path::new(&config.download_dir), id)
+                        .unwrap_or_else(|| std::path::Path::new(&config.download_dir).join(id));
                 crate::partial_identity::part_path_for(
                     &state.download(id)?.user,
                     &state.download(id)?.remote_path,
@@ -2158,18 +2163,33 @@ fn observe_remote_queue(state: &State, download: &soulseek_rs::types::Download) 
     if !matches!(download.status, DownloadStatus::Queued) || position.is_none() {
         return;
     }
-    let Some(id) = std::path::Path::new(&download.download_directory)
+    let Some(dir_name) = std::path::Path::new(&download.download_directory)
         .file_name()
         .and_then(|n| n.to_str())
     else {
         return;
     };
-    if state.download(id).is_some_and(|record| {
-        record.user == download.username && record.remote_path == download.filename
-    }) {
-        state.note_remote_queued(id);
-        state.note_remote_queue_position(id, position);
-    }
+    // Каталог загрузки называется `<трек> [<id8>]`, а не голым id, поэтому
+    // ищем запись по метке в хвосте (совместимость со старыми UUID-каталогами —
+    // там метка и есть весь id).
+    let Some(id) = state
+        .downloads()
+        .into_iter()
+        .filter(|record| {
+            record.user == download.username && record.remote_path == download.filename
+        })
+        .find(|record| {
+            record.id == dir_name
+                || transfer_directory("/", &record.id, &record.remote_path)
+                    .file_name()
+                    .is_some_and(|name| name == dir_name)
+        })
+        .map(|record| record.id)
+    else {
+        return;
+    };
+    state.note_remote_queued(&id);
+    state.note_remote_queue_position(&id, position);
 }
 
 /// Полный удалённый путь файла внутри папки пира. Soulseek-пути с
@@ -3369,6 +3389,7 @@ fn start_download_claimed(
                 .unwrap_or_else(|_| std::path::PathBuf::from(&config.download_dir))
                 .to_string_lossy(),
             &id,
+            remote_path,
         );
         let live_paused = client.get_all_downloads().into_iter().any(|download| {
             download.username == user
@@ -3396,15 +3417,18 @@ fn start_download_claimed(
             fail_start(state, store, &id, &reason);
             reason
         })?;
-    let transfer_dir = transfer_directory(&trusted_root.to_string_lossy(), &id);
-    std::fs::create_dir_all(&transfer_dir).map_err(|error| {
-        let reason = format!(
-            "создать каталог загрузки {}: {error}",
-            transfer_dir.display()
-        );
-        fail_start(state, store, &id, &reason);
-        reason
-    })?;
+    let transfer_dir =
+        match create_transfer_directory(&trusted_root.to_string_lossy(), &id, remote_path) {
+            Ok(path) => path,
+            Err(error) => {
+                let reason = format!(
+                    "создать каталог загрузки в {}: {error}",
+                    trusted_root.display()
+                );
+                fail_start(state, store, &id, &reason);
+                return Err(reason);
+            }
+        };
     let transfer_dir = transfer_dir.to_string_lossy().into_owned();
     let vendor_size = state
         .download(&id)
@@ -4334,7 +4358,9 @@ fn remove_download_dir(download_root: &str, id: &str) -> Result<bool, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("каталог загрузок {download_root}: {error}")),
     };
-    match std::fs::canonicalize(root.join(id)) {
+    // Каталог загрузки теперь `<трек> [<id8>]`; старые записи лежат в `root/<id>`.
+    let target = existing_transfer_directory(&root, id).unwrap_or_else(|| root.join(id));
+    match std::fs::canonicalize(&target) {
         Ok(real) if real.starts_with(&root) && real.is_dir() => {
             std::fs::remove_dir_all(&real)
                 .map_err(|error| format!("удалить каталог {}: {error}", real.display()))?;
@@ -5422,6 +5448,12 @@ const MAX_PEERS: usize = 128;
 ///
 /// 0 значит «пир не сообщил»; значения выше порога — мусор, их тоже не отдаём,
 /// чтобы сортировка не выносила такого пира наверх.
+/// Тестовый доступ к поиску каталога загрузки по id (см. `review_fixes`).
+#[cfg(test)]
+pub(crate) fn existing_transfer_dir_for_test(root: &str, id: &str) -> Option<std::path::PathBuf> {
+    existing_transfer_directory(std::path::Path::new(root), id)
+}
+
 pub(crate) fn peer_speed_bytes(raw: u32) -> Option<u64> {
     let bytes = u64::from(raw);
     (bytes > 0 && bytes <= MAX_PLAUSIBLE_PEER_SPEED).then_some(bytes)

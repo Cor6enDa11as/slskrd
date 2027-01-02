@@ -3,6 +3,13 @@
 Human-readable history. Releases also carry generated GitHub notes; this file keeps the
 "what changed and why it matters" view. Newest first.
 
+## Unreleased
+
+- Download folders are named after the track: `download_dir/<track> [<id8>]` instead of a bare
+  UUID, so the file manager shows what was downloaded. The 8-char id suffix stays unique, a
+  `.slskrd-transfer` marker inside the folder records the full id, and legacy UUID folders are
+  still recognised (resume, salvage, delete, queue positions).
+
 ## 0.12.32
 
 - `read_only` API keys may stop/delete their own searches (`PUT`/`DELETE /api/v0/searches/{id}`) and

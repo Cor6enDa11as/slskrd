@@ -3,8 +3,140 @@ use super::*;
 use crate::state::{peer_rank, DownloadRecord, PeerStats};
 use std::collections::BTreeMap;
 
-pub(super) fn transfer_directory(root: &str, id: &str) -> std::path::PathBuf {
-    std::path::Path::new(root).join(id)
+/// Человекочитаемое имя каталога загрузки: `<название файла у пира> [<8 симв. id>]`.
+///
+/// ⛔ Раньше каталог назывался голым UUID (`download_dir/<id>`): владелец в
+/// файловом менеджере видел стену из `00f9cc56-…` и не понимал, что скачал.
+/// Хвост `[id8]` при этом обязателен: по нему каталог находится, и он же
+/// разводит одноимённые файлы разных загрузок.
+pub(super) fn transfer_dir_base(id: &str, remote_path: &str) -> String {
+    let tail = remote_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(remote_path);
+    let stem = tail
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or(tail);
+    format!("{} [{}]", sanitize_dir_component(stem), id_tag(id))
+}
+
+/// Короткая метка загрузки (первые 8 символов id).
+fn id_tag(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// Убрать из компонента пути то, что нельзя в имени файла или что может
+/// сыграть роль пути. Имя приходит от пира, поэтому режем всё опасное.
+fn sanitize_dir_component(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    let mut name: String = trimmed.chars().take(80).collect();
+    if name.is_empty() {
+        name = "download".to_owned();
+    }
+    name
+}
+
+/// Имя маркера, по которому каталог находят: полный id записи. Восемь символов
+/// в имени каталога не уникальны (uuid v4 их совпадение хоть и маловероятно,
+/// но два id могут делить префикс), поэтому владение проверяем по маркеру.
+const TRANSFER_MARKER: &str = ".slskrd-transfer";
+
+fn write_marker(dir: &std::path::Path, id: &str) -> std::io::Result<()> {
+    std::fs::write(dir.join(TRANSFER_MARKER), id)
+}
+
+/// Существующий каталог этой загрузки (включая `… [id8-2]` при коллизии имён).
+///
+/// Ищем по метке в хвосте имени, а владение сверяем по маркеру: одного префикса
+/// id мало, два разных id могут начинаться одинаково.
+pub(super) fn existing_transfer_directory(
+    root: &std::path::Path,
+    id: &str,
+) -> Option<std::path::PathBuf> {
+    // Старые загрузки лежат в `download_dir/<id>` (голый uuid) — их тоже узнаём.
+    let legacy = root.join(id);
+    if legacy.is_dir() {
+        return Some(legacy);
+    }
+    let tag = format!("[{}", id_tag(id));
+    std::fs::read_dir(root).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?.to_owned();
+        let start = name.rfind(&tag)?;
+        let after = &name[start + tag.len()..];
+        let closed = after.strip_prefix(']').is_some()
+            || after.strip_suffix(']').is_some_and(|digits| {
+                digits
+                    .strip_prefix('-')
+                    .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            });
+        if !closed || !entry.path().is_dir() {
+            return None;
+        }
+        // Маркер пишется при создании; старые/чужие каталоги без маркера не
+        // отбрасываем, а отвергаем только явно чужой (другой полный id).
+        let marker_ok = std::fs::read_to_string(entry.path().join(TRANSFER_MARKER))
+            .map_or(true, |owner| owner.trim() == id);
+        marker_ok.then(|| entry.path())
+    })
+}
+
+pub(super) fn transfer_directory(root: &str, id: &str, remote_path: &str) -> std::path::PathBuf {
+    let root_path = std::path::Path::new(root);
+    if let Some(existing) = existing_transfer_directory(root_path, id) {
+        return existing;
+    }
+    root_path.join(transfer_dir_base(id, remote_path))
+}
+
+/// Создать каталог загрузки, не перетирая чужой с тем же именем трека.
+///
+/// Коллизия возможна, когда два пира отдают один и тот же basename: uuid в
+/// хвосте делает её почти невозможной, но проверка бесплатна — `mkdir`
+/// атомарно отвечает `AlreadyExists`, и мы просто берём следующий суффикс.
+pub(super) fn create_transfer_directory(
+    root: &str,
+    id: &str,
+    remote_path: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    let root_path = std::path::Path::new(root);
+    if let Some(existing) = existing_transfer_directory(root_path, id) {
+        return Ok(existing);
+    }
+    let base = transfer_dir_base(id, remote_path);
+    for attempt in 0..64u32 {
+        let candidate = if attempt == 0 {
+            root_path.join(&base)
+        } else {
+            // `Название [id8-2]`, `… [id8-3]` — метка остаётся в хвосте.
+            root_path.join(base.replace("]", &format!("-{attempt}]")))
+        };
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                write_marker(&candidate, id)?;
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("не удалось занять имя каталога загрузки для {base}"),
+    ))
 }
 
 pub(super) fn fail_start(state: &State, store: &Store, id: &str, reason: &str) {
@@ -330,12 +462,68 @@ mod tests {
             locked_file_count: 0,
         }
     }
+    /// Человекочитаемое имя каталога: `<трек> [<id8>]`, с разведением коллизий.
+    #[test]
+    fn transfer_directory_is_named_after_the_track() {
+        let f = Fixture::new();
+        let root = f.dir.as_path();
+        let a = create_transfer_directory(
+            root.to_str().unwrap(),
+            "c0ffee00-0000-0000-0000-000000000001",
+            "Music\\Korn\\01 Blind.flac",
+        )
+        .unwrap();
+        let b = create_transfer_directory(
+            root.to_str().unwrap(),
+            "c0ffee00-0000-0000-0000-000000000002",
+            "Music\\Korn\\01 Blind.flac",
+        )
+        .unwrap();
+        assert_eq!(
+            a.file_name().unwrap().to_str().unwrap(),
+            "01 Blind [c0ffee00]"
+        );
+        assert_eq!(
+            b.file_name().unwrap().to_str().unwrap(),
+            "01 Blind [c0ffee00-1]"
+        );
+        assert_ne!(a, b);
+        // Повтор для той же записи возвращает УЖЕ созданный каталог (тот же id).
+        let again = create_transfer_directory(
+            root.to_str().unwrap(),
+            "c0ffee00-0000-0000-0000-000000000001",
+            "Music\\Korn\\01 Blind.flac",
+        )
+        .unwrap();
+        assert_eq!(again, a);
+        // Поиск по метке находит каталог даже при коллизии.
+        assert_eq!(
+            existing_transfer_directory(root, "c0ffee00-0000-0000-0000-000000000002"),
+            Some(b)
+        );
+    }
+
+    #[test]
+    fn transfer_directory_strips_path_separators_from_remote_names() {
+        assert_eq!(
+            transfer_dir_base("deadbeef-0000", "a/b\\c:d*e?.flac"),
+            "c_d_e_ [deadbeef]"
+        );
+        assert_eq!(
+            transfer_dir_base("deadbeef-0000", "  ..  .flac"),
+            "download [deadbeef]"
+        );
+    }
+
     #[test]
     fn each_transfer_has_an_isolated_output_directory() {
-        let first = transfer_directory("/downloads", "id-a");
-        let second = transfer_directory("/downloads", "id-b");
+        let first = transfer_directory("/downloads", "id-a-uuid", "music\\song-a.flac");
+        let second = transfer_directory("/downloads", "id-b-uuid", "music\\song-a.flac");
         assert_ne!(first, second);
-        assert_eq!(first, std::path::PathBuf::from("/downloads/id-a"));
+        assert_eq!(
+            first,
+            std::path::PathBuf::from("/downloads/song-a [id-a-uui]")
+        );
     }
     #[test]
     fn unrelated_suffix_file_is_not_accepted() {
@@ -348,8 +536,10 @@ mod tests {
     #[test]
     fn same_basename_in_other_transfer_is_not_accepted() {
         let f = Fixture::new();
-        let mine = transfer_directory(f.dir.to_str().unwrap(), "id");
-        let other = transfer_directory(f.dir.to_str().unwrap(), "other");
+        let mine =
+            create_transfer_directory(f.dir.to_str().unwrap(), "id", "Music\\song.flac").unwrap();
+        let other = create_transfer_directory(f.dir.to_str().unwrap(), "other", "Music\\song.flac")
+            .unwrap();
         std::fs::create_dir_all(&mine).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("song.flac"), b"fLaC1234").unwrap();
@@ -368,8 +558,8 @@ mod tests {
     #[test]
     fn failed_transfer_directory_is_removed() {
         let f = Fixture::new();
-        let dir = transfer_directory(f.dir.to_str().unwrap(), "id");
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir =
+            create_transfer_directory(f.dir.to_str().unwrap(), "id", "Music\\song.flac").unwrap();
         // Усечённый файл: проверка размера не пройдёт.
         std::fs::write(dir.join("song.flac"), b"fLaC").unwrap();
         finish_completed(

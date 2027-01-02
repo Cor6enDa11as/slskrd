@@ -12,6 +12,33 @@ use soulseek_rs::{Client, ClientSettings, ClientVersion, PeerAddress};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Имя каталога загрузки в тестах — то же, что в движке (`<трек> [<id8>]`).
+fn test_transfer_dir_name(id: &str, remote_path: &str) -> String {
+    let tail = remote_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(remote_path);
+    let stem = tail.rsplit_once('.').map(|(s, _)| s).unwrap_or(tail);
+    format!("{stem} [{}]", &id[..id.len().min(8)])
+}
+
+/// Найти реальный каталог загрузки по id (в тесте создаётся движком).
+fn find_transfer_dir(root: &str, id: &str) -> PathBuf {
+    let candidates = std::fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect::<Vec<_>>();
+    candidates
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains(&format!("[{}", &id[..id.len().min(8)])))
+        })
+        .unwrap_or_else(|| panic!("каталог загрузки {id} не найден в {root}"))
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
@@ -217,7 +244,7 @@ fn first_transfer_persists_corrected_identity_and_recovers_actual_partial() {
     let prefix = vec![37u8; 40];
     socket.write_all(&prefix).unwrap();
     socket.flush().unwrap();
-    let directory = Path::new(&config.download_dir).join(&id);
+    let directory = find_transfer_dir(&config.download_dir, &id);
     let partial = crate::partial_identity::part_path_for(
         &peer.username,
         "corrected.bin",
@@ -335,7 +362,7 @@ fn startup_restore_pump_and_vendor_resume_use_the_same_nonzero_offset() {
     let prefix_len = 40usize;
     let prefix: Vec<u8> = (0..prefix_len).map(|n| n as u8).collect();
     let tail: Vec<u8> = (prefix_len..total as usize).map(|n| n as u8).collect();
-    let transfer_dir = download_root.join(id);
+    let transfer_dir = download_root.join(test_transfer_dir_name(id, filename));
     fs::create_dir_all(&transfer_dir).unwrap();
     let partial = crate::partial_identity::part_path_for(
         "engine_resume_peer",
@@ -497,7 +524,7 @@ fn salvage_fixture(
     size: u64,
     payload: &[u8],
 ) -> (PathBuf, PathBuf) {
-    let directory = root.join(id);
+    let directory = root.join(test_transfer_dir_name(id, remote_path));
     fs::create_dir_all(&directory).unwrap();
     let name = remote_path.rsplit(['\\', '/']).next().unwrap();
     let manifest = directory.join(format!(
