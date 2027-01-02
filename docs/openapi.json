@@ -835,7 +835,7 @@
           "downloads"
         ],
         "summary": "Отменить загрузку",
-        "description": "Отменяет передачу. `?files=true` также удаляет каталог `download_dir/<id>`.",
+        "description": "Отменяет передачу. `?files=true` также удаляет каталог загрузки `<трек> [<id8>]`.",
         "parameters": [
           {
             "name": "id",
@@ -2804,7 +2804,7 @@
           "v0"
         ],
         "summary": "slskd: очистить завершённые загрузки",
-        "description": "Ручка slskd «очистить завершённые» (`ClearCompletedDownloads`): `204`, тело не читается. Снимаются только терминальные записи (`succeeded`, `failed`, `cancelled`); активные не трогаются — их сначала отменяют. Файлы по умолчанию НЕ удаляются: в slskd это soft delete записи (`Removed = true`), и здесь повторяется это поведение. `files=true` — наше расширение: удалить и каталог `download_dir/<id>` (только внутри `download_dir`).",
+        "description": "Ручка slskd «очистить завершённые» (`ClearCompletedDownloads`): `204`, тело не читается. Снимаются только терминальные записи (`succeeded`, `failed`, `cancelled`); активные не трогаются — их сначала отменяют. Файлы по умолчанию НЕ удаляются: в slskd это soft delete записи (`Removed = true`), и здесь повторяется это поведение. `files=true` — наше расширение: удалить и каталог загрузки `<трек> [<id8>]` (только внутри `download_dir`).",
         "parameters": [
           {
             "name": "files",

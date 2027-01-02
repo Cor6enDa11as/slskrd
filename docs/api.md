@@ -81,7 +81,7 @@ documented "local owner" mode, refused for non-loopback binds.
 | POST | `/api/downloads/{id}/resume` | — | back to the queue |
 | POST | `/api/downloads/{id}/priority` | `{priority: 0..9}` | higher starts earlier |
 | POST | `/api/downloads/cancel` | `{id}` or `{ids:[…]}` | cancel without the path parameter |
-| POST | `/api/downloads/delete` | `{ids:[…], files?}` or `{all:true, status?, files?}` | delete records; **`files` defaults to `false`** — deleting directories requires an explicit `files:true`, which removes `download_dir/<id>` (v0 files under `v0_download_dir/<destination>` are NOT touched) |
+| POST | `/api/downloads/delete` | `{ids:[…], files?}` or `{all:true, status?, files?}` | delete records; **`files` defaults to `false`** — deleting directories requires an explicit `files:true`, which removes the transfer directory `<track> [<id8>]` (v0 files under `v0_download_dir/<destination>` are NOT touched) |
 | GET | `/api/queue` | — | pending order with priorities |
 | POST | `/api/queue/reorder` | `{ids:[…]}` | full reorder inside the queue |
 
@@ -135,7 +135,7 @@ letter is lowered (`SearchText` → `searchText`), so `apiKey` keeps its shape. 
 | POST | `/api/v0/transfers/downloads/batches` | order a batch (`{id, files}`) — allowed for `read_only` |
 | POST | `/api/v0/transfers/downloads/{user}` | order files from one peer — slskd body is a bare `[{filename,size}]`; answers `201 {enqueued, failed}`; allowed for `read_only` |
 | GET | `/api/v0/transfers/downloads/{user}` | one peer's downloads as `{username, directories:[{directory, fileCount, files}]}` (`404` if none) |
-| DELETE | `/api/v0/transfers/downloads/all/completed` | slskd "clear completed": `204`, removes only terminal records (`succeeded`/`failed`/`cancelled`); active ones and files stay — `?files=true` is our extension that also deletes `download_dir/<id>` |
+| DELETE | `/api/v0/transfers/downloads/all/completed` | slskd "clear completed": `204`, removes only terminal records (`succeeded`/`failed`/`cancelled`); active ones and files stay — `?files=true` is our extension that also deletes the transfer directory `<track> [<id8>]` |
 | GET/DELETE | `/api/v0/transfers/downloads/{user}/{id}` | one transfer / cancel it; cancel is allowed for a `read_only` key (a client cancels its own download) |
 | GET | `/api/v0/transfers/downloads/{user}/{id}/position` | remote queue position |
 | GET | `/api/v0/users/{name}/status` | `Online` / `Away` / `Offline` via the network |

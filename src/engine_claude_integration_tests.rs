@@ -36,9 +36,7 @@ async fn queued_autopick_returns_before_slot_release_and_same_worker_pumps_once(
     assert!(!record.started());
     assert_eq!(f.state.pending_snapshot()[0].0, id);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
-    assert!(!std::path::Path::new(&f.config.download_dir)
-        .join(&id)
-        .exists());
+    assert!(crate::engine::existing_transfer_dir_for_test(&f.config.download_dir, &id).is_none());
     dispatch_barrier(&engine).await;
     f.state
         .update_download("holder", |r| r.status = "failed".into());
@@ -50,9 +48,7 @@ async fn queued_autopick_returns_before_slot_release_and_same_worker_pumps_once(
     dispatch_barrier(&engine).await;
     engine.shutdown().await.unwrap();
     assert_eq!(starts.load(Ordering::SeqCst), 2);
-    assert!(std::path::Path::new(&f.config.download_dir)
-        .join(&id)
-        .is_dir());
+    assert!(crate::engine::existing_transfer_dir_for_test(&f.config.download_dir, &id).is_some());
     assert_eq!(
         f.state.download(&id).unwrap().query.as_deref(),
         Some("song")
